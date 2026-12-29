@@ -27,8 +27,8 @@ no comments.
 The lexer reads each maximal run of ASCII letters, digits and underscores as
 one word. A word starting with a digit must consist entirely of digits.
 Names are case-sensitive. The exact words `const`, `whisper`, `if`, `else`,
-`int32`, `int64`, `bool`, `true` and `false` are reserved. `relic` is an
-ordinary name. `fn` introduces a function at the start of a statement and
+`int32`, `int64`, `bool`, `true` and `false` are reserved. `relic` and `fn`
+are ordinary names. `func` introduces a function at the start of a statement and
 is an ordinary name elsewhere. The punctuation and operators below are
 exhaustive. The arrow `->` and two-character comparisons are single tokens
 with no intervening whitespace. A lone `!` is invalid.
@@ -40,7 +40,7 @@ ASCII character classes. `name` excludes the reserved words.
 ```text
 file        = statement*
 statement   = "const" name ":" type "=" expression ";"
-            | "fn" name "(" ")" "->" type "{" expression "}"
+            | "func" name "(" ")" "->" type "{" expression "}"
             | "whisper" "(" expression ")" ";"
 type        = "int32" | "int64" | "bool"
 expression  = sum (comparison sum)?
@@ -84,7 +84,7 @@ Top-level statements execute in source order.
 
 - `const` evaluates its initializer once and binds the resulting relic to
   an immutable name. Its type must exactly match the annotation.
-- `fn` declares a parameterless function. A declaration does not execute
+- `func` declares a parameterless function. A declaration does not execute
   its body. The body must be one expression whose type exactly matches the
   explicit return type after `->`. Neither the expression nor the declaration
   takes a semicolon. All bodies are type-checked, including unused ones.
@@ -118,7 +118,7 @@ declared return type. Calls are operands in constant initializers, `whisper`
 expressions and function bodies. Functions cannot be used as values.
 
 ```cult
-fn answer() -> int32 { int32(42) }
+func answer() -> int32 { int32(42) }
 whisper(answer());
 ```
 

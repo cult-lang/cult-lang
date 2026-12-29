@@ -199,11 +199,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn func_preserves_the_answer_module_byte_for_byte() {
+        let program = crate::check(include_str!("../examples/answer.cult")).unwrap();
+        // Output of the same example before the declaration keyword changed.
+        let expected: &[&[u8]] = &[
+            b"\0asm\x01\0\0\0",
+            &[1, 12, 3, 0x60, 1, 0x7f, 0, 0x60, 0, 0, 0x60, 0, 1, 0x7f],
+            b"\x02\x0f\x01\x03env\x07whisper\0\0",
+            &[3, 3, 2, 1, 2],
+            b"\x07\x08\x01\x04main\0\x01",
+            &[10, 13, 2],
+            &[6, 0, 0x10, 2, 0x10, 0, 0x0b], // main: call answer; call whisper
+            &[4, 0, 0x41, 42, 0x0b],         // answer: i32.const 42
+        ];
+        assert_eq!(emit(&program), expected.concat());
+    }
+
+    #[test]
     fn private_results_share_signatures_and_calls_follow_imports_and_main() {
         let program = crate::check(
-            "fn n()->int64{int64(1)}
-             fn ok()->bool{n()==int64(1)}
-             fn answer()->int32{if ok() {int32(42)} else {int32(0)}}
+            "func n()->int64{int64(1)}
+             func ok()->bool{n()==int64(1)}
+             func answer()->int32{if ok() {int32(42)} else {int32(0)}}
              whisper(answer());",
         )
         .unwrap();
