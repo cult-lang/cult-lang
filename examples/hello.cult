@@ -1,3 +1,3 @@
-const a = 10;
-const b = a + 5;
-whisper(b - 3);
+const a: int32 = int32(10);
+const b: int32 = a + int32(5);
+whisper(b - int32(3));
