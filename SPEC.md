@@ -3,10 +3,10 @@
 This initial draft describes the language implemented by Cult 0.1.0. The last
 two sections describe the current compiler and WebAssembly host interface.
 See [BRAINSTORM.md](BRAINSTORM.md) for proposals, including aggregate types,
-typed pointers and function relics. Those features are outside this version.
+typed pointers and explicit-capture closures. Those features are outside this version.
 
 An **expression** evaluates to a **relic** (a typed value). A `const` binds a
-name to a relic, and `whisper` sends one to the host. For example, this valid
+name to a relic, and `whisper` sends a scalar to the host. For example, this valid
 program sends the `int32` value −2147483648 followed by the `bool` value `true`:
 
 ```cult
@@ -28,10 +28,10 @@ no comments.
 
 The lexer reads each maximal run of ASCII letters, digits and underscores as
 one word. A word starting with a digit must consist entirely of digits.
-Names are case-sensitive. The exact words `const`, `whisper`, `if`, `else`,
+Names are case-sensitive. The exact words `const`, `whisper`, `invoke`, `if`, `else`,
 `int32`, `int64`, `bool`, `unit`, `true` and `false` are reserved. `relic` and `fn`
-are ordinary names. `func` introduces a function at the start of a file-scope declaration and
-is an ordinary name elsewhere. The punctuation and operators below are
+are ordinary names. `func` introduces a function at the start of a file-scope declaration
+or a function type in an annotation. Elsewhere it is an ordinary name. The punctuation and operators below are
 exhaustive. The arrow `->` and two-character comparisons are single tokens
 with no intervening whitespace. A lone `!` is invalid.
 
@@ -53,10 +53,13 @@ parameters  = parameter ("," parameter)*
 parameter   = name ":" type
 arguments   = expression ("," expression)*
 type        = "int32" | "int64" | "bool"
+            | "func" "(" types? ")" "->" type
+types       = type ("," type)*
 expression  = sum (comparison sum)?
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum         = operand (("+" | "-") operand)*
 operand     = integer | "true" | "false" | name | name "(" arguments? ")"
+            | "invoke" "(" expression ("," expression)* ")"
             | "(" expression ")" | "-" operand
             | block | "if" expression block "else" block
 integer     = ("int32" | "int64") "(" "-"? digits ")"
@@ -75,12 +78,29 @@ There are no type aliases, casts or implicit conversions.
 | `int32` | `int32(0)`, `int32(-7)` | −2147483648 through 2147483647 |
 | `int64` | `int64(123)`, `int64(-9223372036854775808)` | −9223372036854775808 through 9223372036854775807 |
 | `bool` | `true`, `false` | Exactly these two values |
+| `func(T1, ..., Tn) -> R` | A pure function name, e.g. `add` | Noncapturing functions of that signature |
 
 `true` and `false` are the only boolean literals. `bool` is a type name
 and cannot be used as a constructor.
 
-`unit` explicitly declares that a function has no result. It has no literal
-and cannot be a constant type, parameter type or expression value.
+`unit` explicitly declares that a named function has no result. It has no literal
+and cannot be a constant type, parameter type, function relic result or expression value.
+
+### Function relics
+
+The type `func(int32, int32) -> int32` describes a pure function accepting
+two `int32` values and returning one `int32`. Write only types inside the
+parentheses of a function type. The ordered parameter types and the result
+must match **exactly**, recursively. Parameter names play no role. Parameters
+and results can themselves be function types. For example, `func() -> func(bool) -> int64`
+takes no arguments and returns a function that takes one `bool`.
+
+An earlier pure function's bare name denotes the function itself. Reading it
+does not execute its body. Bind, pass, return or select these values using the
+same rules as other relics. A `unit` helper may accept function relics. Until
+effects are part of function types, `unit` functions (including `main`) cannot
+be used as relics. There are no anonymous functions, captures or recursive types.
+Operators, including equality, and `whisper` require scalar operands.
 
 The parentheses of an integer literal contain only an optional minus sign
 and one sequence of decimal digits. Leading zeros are allowed. The signed
@@ -100,9 +120,11 @@ implicit entry point or initialization code.
 
 `const` evaluates its initializer once per declaration execution and binds
 an immutable value of the exact annotated type. The compiler evaluates
-each **global** constant once, in source order, using the checked scalar
+each **global** constant once, in source order, using the checked pure
 operations. Global initializers support the full expression grammar,
-including earlier globals, earlier scalar functions, local blocks and `if`.
+including earlier globals, pure function references, direct calls, `invoke`,
+local blocks and `if`. A callable global stores the selected function's identity
+in the compiler. A scalar produced by `invoke` is folded like any other scalar.
 Both arms are checked; only the selected arm is evaluated. The same signed
 wrapping rules apply at compile time and runtime. Functions may read earlier
 globals directly. No capture or runtime storage is needed.
@@ -111,8 +133,8 @@ globals directly. No capture or runtime storage is needed.
 return type. No semicolon follows the closing brace. Every body is checked,
 including unused ones.
 
-- A scalar function has a pure block with a final expression of the declared
-  type. A scalar call produces a value and cannot stand alone as a statement.
+- A pure function has a block with a final expression of the declared
+  type. A pure call produces a value and cannot stand alone as a statement.
 - A `unit` body executes zero or more statements in order. It can interleave
   typed local `const` declarations, `whisper(expression);` and direct calls
   to earlier `unit` helpers. A call completes before the next statement.
@@ -123,7 +145,7 @@ including unused ones.
 
 ### Blocks and lexical scope
 
-Scalar function bodies, both arms of an `if` and explicit block operands share the
+Pure function bodies, both arms of an `if` and explicit block operands share the
 same grammar. A block evaluates zero or more typed `const` declarations in
 order, then exactly one **final expression**. Each declaration ends in `;`.
 The final expression is mandatory and has no semicolon. Its value and type
@@ -139,7 +161,8 @@ Resolve reads and call targets from the innermost scope outward. A child
 scope may shadow an enclosing binding, including a parameter or earlier
 top-level declaration. A shadowing initializer can still refer to the outer
 binding, including a global constant.
-Calling a constant or parameter is an error even when it hides a function.
+Directly calling a constant or parameter is an error even when it hides a function.
+Use `invoke` if that binding has a function type.
 
 ```cult
 func adjust(x: int32) -> int32 {
@@ -157,7 +180,9 @@ the new `x` (6), and the subtraction reads the parameter again.
 **Unused constants, functions and parameters are errors.** Start at `main`.
 In each reached unit function follow every `whisper` argument and every
 unit call, including its arguments. Follow each constant read to its initializer
-and each scalar call to the function result, repeating transitively. Count all
+and each pure call **or function reference** to the function result, repeating
+transitively. Follow the target and arguments of `invoke`. A reference counts
+when stored in a live binding, passed or returned. Count all
 arguments, conditions and both arms of each reached `if`, even with a
 literal condition. For a block, start at its final expression. Follow a
 local initializer only when its binding is reached. Reads and calls in dead
@@ -179,8 +204,8 @@ func main() -> unit { whisper(false); }
 
 ## Expressions
 
-Expressions are pure. A bare name reads a constant or parameter. An expression
-call must name an earlier scalar function. Functions cannot be used as values.
+Expressions are pure. A bare name reads a constant, parameter or pure function.
+A direct expression call `f(args)` must name an earlier pure function.
 Function declarations and calls require parentheses, including `()` for zero
 parameters or arguments. Separate items with commas. Trailing commas are
 invalid.
@@ -188,15 +213,27 @@ invalid.
 Each call must supply exactly one expression per parameter in declaration
 order. Each expression must have the exact Cult type of its parameter.
 Check every call, including calls in unused bodies and unselected branches.
-Evaluate the arguments once each, left to right, in the caller's scope.
+For a function relic, use `invoke(target, args...)`. The target can be any
+expression with a function type, including a name, block, `if`, direct call
+or another `invoke`. For zero arguments use `invoke(target)`. Evaluate the
+target once, then the arguments once each, left to right, in the caller's scope.
+Direct calls use the same argument order. Arity and argument positions exclude the target.
 Bind their values to the corresponding parameters for this call, then
-evaluate the body. Scalar calls return their result and can appear anywhere
+evaluate the body. Pure calls return their result and can appear anywhere
 an expression is allowed, including inside other arguments.
 
 ```cult
 func add(a: int32, b: int32) -> int32 { a + b }
-func answer() -> int32 { add(int32(40), int32(2)) }
-func main() -> unit { whisper(answer()); }
+func subtract(a: int32, b: int32) -> int32 { a - b }
+func choose(condition: bool) -> func(int32, int32) -> int32 {
+    if condition { add } else { subtract }
+}
+const operation: func(int32, int32) -> int32 = choose(true);
+const answer: int32 = invoke(operation, int32(40), int32(2));
+func main() -> unit {
+    whisper(answer);
+    whisper(invoke(choose(false), int32(40), int32(2)));
+}
 ```
 
 Parentheses group expressions. Binary operands evaluate left to right.
@@ -206,7 +243,7 @@ Operator precedence, from tightest to loosest:
 2. Binary `+` and `-` add and subtract integers of the same width, preserving
    that width. They associate left: `int32(10) - int32(3) - int32(2)` gives 5.
 3. Comparisons produce `bool`. `==` and `!=` test equality and inequality
-   for operands of the same type, including `bool`. `<`, `<=`, `>` and `>=`
+   for operands of the same scalar type, including `bool`. `<`, `<=`, `>` and `>=`
    compare signed integers of the same width. Comparisons cannot chain.
    Grouping allows a comparison result as an operand, as in `(true != false) == true`.
 
@@ -236,6 +273,9 @@ inside `func main() -> unit { ... }`.
 | `const x: unit = true;` | Invalid constant type (E0039) |
 | `true` | Trailing scalar value in a unit body (E0041) |
 | `main();` | Only the host can call `main` (E0037) |
+| `whisper(invoke(false));` | Target has type `bool` (E0045) |
+| `const f: func() -> unit = main;` | Function relics must have a value result (E0025) |
+| `whisper(invoke(main));` | Entry function used as a relic (E0025) |
 
 The second table shows file-scope declarations. Where omitted, append
 `func main() -> unit {}`.
@@ -250,22 +290,27 @@ The second table shows file-scope declarations. Where omitted, append
 | `func f(_x: bool) -> bool { true } func main() -> unit { whisper(f(false)); }` | Unused parameter (E0033) |
 | `func main() -> int32 { int32(1) }` | Wrong entry signature (E0035) |
 | `func log() -> unit {} const flag: bool = log();` | Unit call in a global initializer (E0043) |
+| `func b() -> bool { true } const f: func() -> bool = b; const x: bool = f();` | Direct call on a relic (E0024) |
+| `func b() -> bool { true } const f: func() -> int32 = b;` | Different result types (E0014) |
 
 ## Compiler limits and diagnostics
 
 The 0.1.0 parser allows 64 levels of recursive expression nesting (E0008).
-Grouping, unary negation, entering a call argument, an explicit block operand
-or an `if` condition or branch each add one level. A function body starts at
+Grouping, unary negation, entering a call argument or `invoke` target, an
+explicit block operand or an `if` condition or branch each add one level.
+A function body starts at
 depth zero. All initializers and the final expression in a block share its
 depth. Sibling arguments have the same depth. A flat chain of additions or
-subtractions adds none.
+subtractions adds none. Each type annotation independently permits up to 64
+nested `func` types along any path through parameters or results (E0008).
 
-Global evaluation permits 64 simultaneous scalar calls, excluding the
-initializer itself. A file shares a budget of 1,000,000 checked operations
+Global evaluation permits 64 simultaneous pure calls, direct and indirect
+combined, excluding the initializer itself. A file shares a budget of 1,000,000 checked operations
 and local slots. Each initializer and each entered call charges its full
 operation count (including skipped branch instructions) plus its local slot
-count. Calls in skipped arms incur no callee cost. Exceeding either bound
-rejects the initializer with E0044. These limits do not apply to runtime calls.
+count, including any temporary used to save an `invoke` target. Calls in
+skipped arms incur no callee cost. Exceeding either bound rejects the
+initializer with E0044. These limits do not apply to runtime calls.
 
 The compiler tokenizes the file, parses it, then checks names and types.
 It stops at the first error in these stages. On success it reports all
@@ -278,7 +323,7 @@ one-based line and character column, highlighted source and help.
 - `cult build <file> [-o path]` checks before emitting Wasm. By default it
   replaces the input extension with `.wasm`. It refuses to overwrite the
   source. Failure preserves prior output.
-- `cult fix <file>` handles only unused constants (E0001) and unused **scalar**
+- `cult fix <file>` handles only unused constants (E0001) and unused **pure**
   functions (E0021). It removes unused chains in one pass, including local
   constants. Deleting an enclosing declaration
   also removes all declarations inside it. The compiler preserves shared
@@ -303,16 +348,28 @@ just an empty `main` has no imports.
 | `int32` | `i32` | `env.whisper: (i32) -> ()` |
 | `int64` | `i64` | `env.whisper_int64: (i64) -> ()` |
 | `bool` | `i32`: `0` for `false`, `1` for `true` | `env.whisper_bool: (i32) -> ()` |
+| `func(...) -> R` | `i32` index in a private `funcref` table | None |
 
 Relics use these representations directly. Global reads become literal
 instructions. Local constants use Wasm locals in the enclosing function.
-Scalar functions return one Wasm value and `unit` functions return none.
+Pure functions return one Wasm value and `unit` functions return none.
 All helpers are private. Parameters occupy the first local indices
 in declaration order, starting at zero. Remaining locals are grouped by Wasm
 type (`i32`, then `i64`) with distinct slots for shadowed bindings.
 Functions with identical ordered Wasm parameter and result types share a
-type entry. This does not change the distinction
-between `bool` and `int32` in Cult. Calls use direct `call`
-instructions. General export and import declarations are future work. The
+type entry. Cult checks `bool`, `int32` and each structural function type
+before lowering them to `i32`.
+
+Direct calls use `call`. A module with emitted function references or
+`invoke` instructions declares one private table. Each distinct referenced
+function gets one dense slot in first-reference order across helper bodies
+and then `main`. An active element segment initializes those slots when
+present. References confined to folded initializers need no slot.
+`invoke` uses `call_indirect` with the lowered signature and table zero.
+For a nonempty argument list the compiler saves the target in a distinct
+typed local, evaluates the arguments and reloads the target above them.
+There are no wrappers or argument arrays.
+
+General export and import declarations are future work. The
 module needs no linear memory, heap, garbage collector or linked runtime.
 The host controls output formatting; see the [Node example](examples/run.mjs).
