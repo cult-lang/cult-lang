@@ -1,0 +1,8 @@
+func make_adder(base: int32) -> closure(int32) func(int32) -> int32 {
+    closure(base: int32) func(n: int32) -> int32 { base + n }
+}
+
+func main() -> unit {
+    const add10: closure(int32) func(int32) -> int32 = make_adder(int32(10));
+    whisper(invoke(add10, int32(32)));
+}

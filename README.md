@@ -72,14 +72,42 @@ once before the arguments. Use `invoke(target)` for zero arguments.
 [Signatures](SPEC.md#function-relics) match exactly, including nested
 parameter and result types such as `func(func(bool) -> bool) -> bool`.
 Unit helpers may accept function relics. Only pure functions can be used as
-values. `main`, unit helpers and closures are excluded. `whisper` takes
+values. `main` and unit helpers are excluded. `whisper` takes
 only scalars.
+
+### Closures
+
+The [closures example](examples/closures.cult) returns a callable that keeps
+its own copy of `base` after `make_adder` returns:
+
+```cult
+func make_adder(base: int32) -> closure(int32) func(int32) -> int32 {
+    closure(base: int32) func(n: int32) -> int32 { base + n }
+}
+
+func main() -> unit {
+    const add10: closure(int32) func(int32) -> int32 = make_adder(int32(10));
+    whisper(invoke(add10, int32(32)));
+}
+```
+
+`closure` is reserved. List the capture types in the annotation and each
+`name: type` in the expression. The order is part of the type, including
+when passing a closure or choosing one with `if`. Use `invoke` to supply
+the ordinary arguments. Closures are pure and must return a value.
+
+[Captures](SPEC.md#closures) are explicit copies of 1–256 visible locals,
+parameters or enclosing captures. Scalars and plain `func` values are
+supported. A nested closure can copy one of these from its enclosing closure.
+Capturing a whole closure or capturing by reference is unsupported. Use
+earlier globals and named functions directly. For zero captures, use a
+named pure function and a plain `func` type.
 
 ### Globals and blocks
 
 Functions can read earlier global constants. The compiler evaluates globals
 at compile time and emits their values as literals. Initializers can use
-blocks, conditionals, function relics, direct pure calls and `invoke`.
+blocks, conditionals, function relics, closures, direct pure calls and `invoke`.
 [Evaluation limits](SPEC.md#compiler-limits-and-diagnostics) bound the work.
 Global initializers cannot call unit helpers or `whisper`.
 
@@ -128,6 +156,8 @@ target/debug/cult build examples/offset.cult
 node examples/run.mjs examples/offset.wasm
 target/debug/cult build examples/relics.cult
 node examples/run.mjs examples/relics.wasm
+target/debug/cult build examples/closures.cult
+node examples/run.mjs examples/closures.wasm
 ```
 
 [hello.cult](examples/hello.cult) prints `12` (**75 bytes** of Wasm).
@@ -136,6 +166,7 @@ node examples/run.mjs examples/relics.wasm
 `calculate.cult` and `offset.cult` each print `40` (**87 bytes** each).
 `relics.cult` prints `5` (**158 bytes**). Change `choose(true)` to
 `choose(false)` to print `-1`.
+`closures.cult` prints `42` (**128 bytes**).
 `typed.cult` prints the following (**135 bytes**). Adding one to the largest
 `int64` wraps to the smallest `int64`.
 
@@ -144,7 +175,7 @@ node examples/run.mjs examples/relics.wasm
 true
 ```
 
-The six scalar examples retain their exact Wasm bytes.
+The six scalar examples and `relics.cult` retain their exact Wasm bytes.
 
 | Command | Effect |
 | --- | --- |
@@ -181,7 +212,7 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0005 | Duplicate constant or function name in the same scope, including a local redeclaring a parameter |
 | E0006 | Malformed decimal literal, e.g. `12x` |
 | E0007 | Literal outside the signed range of its explicit width |
-| E0008 | Excessive expression or function type nesting |
+| E0008 | Excessive expression or function type nesting, capture count or function layout |
 | E0009 | Missing constant type annotation |
 | E0010 | Missing or unsupported type name or integer width |
 | E0011 | Bare integer without a width |
@@ -219,6 +250,10 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0044 | Global evaluation limit exceeded |
 | E0045 | Missing or noncallable `invoke` target |
 | E0046 | Function relic used as an operator operand |
+| E0047 | Empty, duplicate or unsupported capture, or missing outer binding |
+| E0048 | Outer binding requires an explicit capture |
+| E0049 | Capture type differs from the outer binding |
+| E0050 | Unused capture |
 
 `cult fix` removes unused pure functions and constants together (E0021 and E0001),
 including chains of unused locals. It preserves statements reachable from
@@ -226,7 +261,9 @@ including chains of unused locals. It preserves statements reachable from
 An unused unit helper requires manual review and blocks edits. Locals and parameters
 must contribute to the function result or a statement even in unused functions. A parameter
 read only by a dead local is unused and blocks all edits. Update the body
-or change the signature and calls manually.
+or change the signature and calls manually. Each closure's own captures,
+parameters and locals are checked even when the closure is unused. An
+unused capture blocks edits; `cult fix` never rewrites a capture list.
 [Other errors also block edits](SPEC.md#compiler-limits-and-diagnostics).
 
 ## Compiler and host
@@ -244,8 +281,11 @@ or change the signature and calls manually.
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
 
 The encoder emits `call` for direct calls and typed `call_indirect` for
-`invoke`. Function relics are `i32` indices into a private `funcref` table.
-They need no linear memory, heap or wrapper. The encoder preserves parameter
+`invoke`. Plain function relics are `i32` indices into a private `funcref`
+table. Closures carry that index followed by inline capture values. Their
+private functions take the captures first. Returning or selecting a closure
+uses Wasm multi-value results. No linear memory, heap, GC or linked runtime
+is needed. The encoder preserves parameter
 order and groups each function's remaining locals by Wasm type. It uses
 native arithmetic and signed ordering, and emits `if` blocks with a result type. The
 [Node adapter](examples/run.mjs)
@@ -276,8 +316,8 @@ modules, inspect imports and exports, verify silent instantiation and compare tw
 ## Later
 
 [BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and the roadmap.
-Noncapturing function relics are implemented. Explicit-capture closures
-are the next separate stage. Typed effects, general exports and imports,
+Noncapturing function relics and explicit by-value closures are implemented.
+Typed effects, general exports and imports,
 and mutation remain future work. Typed errors today are
 compiler diagnostics. For future Cult
 programs, a `Result`-like sum type
