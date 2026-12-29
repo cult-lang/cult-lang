@@ -55,9 +55,10 @@ mod tests {
 
     #[test]
     fn removes_adjacent_functions_and_constants_without_touching_live_calls() {
-        let live = "fn live()->bool{true}";
-        let source =
-            format!("{live}fn dead()->bool{{\r\n live()\r\n}}const x:bool=dead();whisper(live());");
+        let live = "func live()->bool{true}";
+        let source = format!(
+            "{live}func dead()->bool{{\r\n live()\r\n}}const x:bool=dead();whisper(live());"
+        );
         let errors = check(&source).unwrap_err();
         assert_eq!(errors.len(), 2);
         let fixed = remove_unused(&source, &errors).unwrap();

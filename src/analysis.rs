@@ -291,9 +291,9 @@ mod tests {
     fn calls_and_local_reads_use_independent_indices() {
         use Op::*;
         let p = check(
-            "fn first() -> int64 { int64(1) }
+            "func first() -> int64 { int64(1) }
              const a: int64 = first();
-             fn next() -> int64 { first() + first() }
+             func next() -> int64 { first() + first() }
              const b: int64 = next() - a;
              whisper(b);",
         )
@@ -323,25 +323,25 @@ mod tests {
     #[test]
     fn only_previous_functions_are_callable_and_constants_cannot_be_captured() {
         for (source, error) in [
-            ("fn f()->bool{f()}", Error::UndefinedFunction("f".into())),
+            ("func f()->bool{f()}", Error::UndefinedFunction("f".into())),
             (
-                "fn g()->bool{f()} fn f()->bool{true}",
+                "func g()->bool{f()} func f()->bool{true}",
                 Error::UndefinedFunction("f".into()),
             ),
             (
-                "const x:bool=f(); fn f()->bool{true}",
+                "const x:bool=f(); func f()->bool{true}",
                 Error::UndefinedFunction("f".into()),
             ),
             (
-                "fn f()->bool{true} fn f()->bool{false}",
+                "func f()->bool{true} func f()->bool{false}",
                 Error::Duplicate("f".into()),
             ),
             (
-                "fn f()->bool{true} const f:bool=false;",
+                "func f()->bool{true} const f:bool=false;",
                 Error::Duplicate("f".into()),
             ),
             (
-                "const f:bool=true; fn f()->bool{false}",
+                "const f:bool=true; func f()->bool{false}",
                 Error::Duplicate("f".into()),
             ),
             (
@@ -349,11 +349,11 @@ mod tests {
                 Error::NotCallable("f".into()),
             ),
             (
-                "fn f()->bool{true} whisper(f);",
+                "func f()->bool{true} whisper(f);",
                 Error::FunctionValue("f".into()),
             ),
             (
-                "const f:bool=true; fn g()->bool{if true {false} else {f}}",
+                "const f:bool=true; func g()->bool{if true {false} else {f}}",
                 Error::Capture("f".into()),
             ),
         ] {
@@ -373,7 +373,7 @@ mod tests {
             (Type::Bool, "false"),
         ] {
             for expected in [Type::Bool, Type::Int32, Type::Int64] {
-                let source = format!("fn f()->{found}{{{value}}} fn g()->{expected}{{f()}}");
+                let source = format!("func f()->{found}{{{value}}} func g()->{expected}{{f()}}");
                 if found == expected {
                     check(&format!("{source} whisper(g());")).unwrap();
                 } else {
@@ -389,10 +389,10 @@ mod tests {
 
     #[test]
     fn usage_reaches_both_arms_but_skips_dead_functions_and_initializers() {
-        let source = "fn yes()->bool{true} fn no()->bool{false}
-                      fn dead()->bool{no()} const a:bool=dead();
-                      fn both()->bool{if true {yes()} else {no()}}
-                      fn _other()->bool{yes()} const b:bool=both(); whisper(b);";
+        let source = "func yes()->bool{true} func no()->bool{false}
+                      func dead()->bool{no()} const a:bool=dead();
+                      func both()->bool{if true {yes()} else {no()}}
+                      func _other()->bool{yes()} const b:bool=both(); whisper(b);";
         let errors = check(source).unwrap_err();
         let names = errors
             .iter()
