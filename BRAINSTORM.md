@@ -49,6 +49,12 @@ export fn main() -> i32 { square(7) }
 - Produce byte-identical output on repeated builds with the same inputs and settings.
 - Exercise the remaining first-stage features in focused tests, including a call to a host import. Reject invalid programs with source-located errors.
 
+### Proposed next compiler milestone: `int32` and `bool`
+
+The current compiler uses Wasm `i32` implicitly. The next step could expose `int32` and `bool` (possibly `boolean`) in Cult source. This proposal is unimplemented and open to revision.
+
+Support explicit type annotations and infer types from integer literals and `true` or `false`. Keep `bool` distinct from `int32` even though Wasm stores booleans as `i32` values `0` and `1`. Reject mixed-type operations and implicit coercions. Start with equality between values of the same type and ordering comparisons between integers, both returning `bool`. Consider `int64` later.
+
 ## Strict checks and fixes
 
 Treat unused constants, variables, and imports, unreachable code, and implicit type coercions as errors. Require explicit mutation and pointer operations.
@@ -82,6 +88,12 @@ Automatic fixes must be deterministic, behavior-preserving, and idempotent: runn
 - Should exports count as used even without internal references? Should `_` or an underscore prefix mark intentionally unused bindings?
 - Who owns allocated memory, who frees it, and which lifetime errors can the compiler detect?
 - How should composition read in source, and which closure environments may outlive their enclosing function?
+
+## Future direction: lightweight concurrent tasks
+
+Explore cheap-to-spawn tasks inspired by Go goroutines. An eventual host or runtime scheduler could run many tasks cooperatively on one OS thread. True parallelism could follow where Wasm shared memory and atomics or other host support are available.
+
+Decide semantics before syntax. Tie task lifetimes and cancellation to an enclosing scope. Pass messages or explicitly synchronize access to shared data. Ownership rules must keep pointers valid for as long as tasks use them, without relying on garbage collection.
 
 ## Future direction: architecture-driven development
 
