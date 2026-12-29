@@ -1,7 +1,7 @@
 use crate::diagnostic::{Diagnostic, Error};
 
 /// Only constants and pure functions are eligible. Unused unit helpers
-/// and unused parameters veto the entire edit, even inside dead code.
+/// and unused parameters or captures veto the entire edit, even inside dead code.
 pub fn remove_unused(source: &str, errors: &[Diagnostic]) -> Option<String> {
     let mut fixed = String::new();
     let mut cursor = 0;
@@ -43,6 +43,31 @@ pub fn remove_unused(source: &str, errors: &[Diagnostic]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::check;
+
+    #[test]
+    fn dead_closure_deletions_cover_nested_spans_but_captures_can_veto() {
+        let src = "func old()->bool{true}\r\nfunc main()->unit{\r\n\
+                   \tconst x:bool=old();\r\n\
+                   \tconst gone:closure(bool)func()->bool=closure(x:bool)func()->bool{\r\n\
+                   \t\tconst dead:bool=true; x\r\n\t};\r\n\
+                   \tconst y:bool=false;\r\n\
+                   \twhisper(invoke(closure(y:bool)func()->bool{const a:bool=true;y}));\r\n}";
+        let fixed = remove_unused(src, &check(src).unwrap_err()).unwrap();
+        assert_eq!(
+            fixed,
+            "func main()->unit{\r\n\tconst y:bool=false;\r\n\
+                            \twhisper(invoke(closure(y:bool)func()->bool{y}));\r\n}"
+        );
+        check(&fixed).unwrap();
+        let bad = src.replace("true; x", "x; true");
+        let errors = check(&bad).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.error == Error::UnusedCapture("x".into()))
+        );
+        assert_eq!(remove_unused(&bad, &errors), None);
+    }
 
     #[test]
     fn dead_references_do_not_retain_functions_or_hide_unused_parameters() {

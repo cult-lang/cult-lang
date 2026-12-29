@@ -6,16 +6,54 @@ pub enum Type {
     Int32,
     Int64,
     Bool,
-    /// Structural source signature. The representation of the callable
-    /// (and eventually its capture layout) belongs to lowering.
+    /// Structural source signature, including the ordered environment.
     Func(Rc<Signature>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Signature {
+    pub captures: Vec<Type>,
     pub params: Vec<Type>,
     /// `None` is the explicit `unit` result, allowed only on declarations.
     pub result: Option<Type>,
+}
+
+impl Type {
+    pub fn captures(&self) -> &[Type] {
+        match self {
+            Type::Func(sig) => &sig.captures,
+            _ => &[],
+        }
+    }
+
+    /// First the scalar or callable slot, then one component per capture.
+    pub fn components(&self) -> impl Iterator<Item = &Type> {
+        std::iter::once(self).chain(self.captures())
+    }
+
+    pub fn width(&self) -> u32 {
+        1 + self.captures().len() as u32
+    }
+}
+
+impl Signature {
+    pub const MAX_INPUTS: u32 = 1000;
+
+    pub fn inputs(&self) -> impl Iterator<Item = &Type> {
+        self.captures
+            .iter()
+            .chain(self.params.iter().flat_map(Type::components))
+    }
+}
+
+fn type_list(f: &mut fmt::Formatter<'_>, types: &[Type]) -> fmt::Result {
+    for (i, ty) in types.iter().enumerate() {
+        if i > 0 {
+            f.write_str(", ")?;
+        }
+        write!(f, "{ty}")?;
+    }
+    Ok(())
 }
 
 impl fmt::Display for Type {
@@ -25,13 +63,13 @@ impl fmt::Display for Type {
             Self::Int64 => f.write_str("int64"),
             Self::Bool => f.write_str("bool"),
             Self::Func(sig) => {
-                f.write_str("func(")?;
-                for (i, ty) in sig.params.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{ty}")?;
+                if !sig.captures.is_empty() {
+                    f.write_str("closure(")?;
+                    type_list(f, &sig.captures)?;
+                    f.write_str(") ")?;
                 }
+                f.write_str("func(")?;
+                type_list(f, &sig.params)?;
                 write!(f, ") -> {}", sig.result.as_ref().expect("pure signature"))
             }
         }
@@ -87,8 +125,37 @@ mod tests {
     use super::{Literal, Operator::*, Signature, Type::*};
 
     #[test]
+    fn closure_layout_is_ordered_and_compared_before_lowering() {
+        let callable = |captures| {
+            Func(
+                Signature {
+                    captures,
+                    params: vec![Bool],
+                    result: Some(Int64),
+                }
+                .into(),
+            )
+        };
+        let ty = callable(vec![Int32, Bool, callable(vec![])]);
+        assert_eq!(ty.width(), 4);
+        assert_eq!(
+            ty.to_string(),
+            "closure(int32, bool, func(bool) -> int64) func(bool) -> int64"
+        );
+        assert_eq!(ty, callable(vec![Int32, Bool, callable(vec![])]));
+        assert_ne!(ty, callable(vec![Bool, Int32, callable(vec![])]));
+        assert_ne!(ty, callable(vec![Int32, Bool, Int32]));
+        assert_ne!(ty, callable(vec![]));
+        assert_eq!(Eq.result(&ty), None);
+    }
+
+    #[test]
     fn signatures_distinguish_source_types_order_arity_and_result() {
-        let signature = |params, result| Signature { params, result };
+        let signature = |params, result| Signature {
+            captures: vec![],
+            params,
+            result,
+        };
         let original = signature(vec![Bool, Int32], Some(Bool));
         assert_ne!(original, signature(vec![Int32, Bool], Some(Bool)));
         assert_ne!(original, signature(vec![Bool], Some(Bool)));
@@ -101,6 +168,7 @@ mod tests {
         let nested = |arg| {
             let inner = Func(
                 Signature {
+                    captures: vec![],
                     params: vec![arg],
                     result: Some(Int64),
                 }
@@ -108,6 +176,7 @@ mod tests {
             );
             Func(
                 Signature {
+                    captures: vec![],
                     params: vec![inner.clone(), Bool],
                     result: Some(inner),
                 }

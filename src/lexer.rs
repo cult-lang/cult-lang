@@ -7,6 +7,7 @@ pub enum Kind<'a> {
     Const,
     Whisper,
     Invoke,
+    Closure,
     Unit,
     If,
     Else,
@@ -67,6 +68,7 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                     "const" => Kind::Const,
                     "whisper" => Kind::Whisper,
                     "invoke" => Kind::Invoke,
+                    "closure" => Kind::Closure,
                     "unit" => Kind::Unit,
                     "if" => Kind::If,
                     "else" => Kind::Else,
@@ -108,6 +110,15 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
 mod tests {
     use super::*;
     use Kind::*;
+
+    #[test]
+    fn closure_is_reserved_but_func_stays_contextual() {
+        let tokens = lex("closure closure2 func").unwrap();
+        assert_eq!(tokens[0].kind, Closure);
+        assert_eq!(tokens[0].span, Span { start: 0, end: 7 });
+        assert_eq!(tokens[1].kind, Name("closure2"));
+        assert_eq!(tokens[2].kind, Name("func"));
+    }
 
     #[test]
     fn nested_blocks_preserve_braces_and_contextual_names() {
