@@ -1,2 +1,4 @@
 func answer() -> int32 { int32(42) }
-whisper(answer());
+func main() -> unit {
+    whisper(answer());
+}

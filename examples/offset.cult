@@ -1,0 +1,10 @@
+const offset: int32 = int32(10);
+
+func add(a: int32, b: int32) -> int32 {
+    a + b + offset
+}
+
+func main() -> unit {
+    const result: int32 = add(int32(10), int32(20));
+    whisper(result);
+}

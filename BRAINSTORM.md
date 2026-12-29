@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 3 are implemented.
+The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 4 are implemented.
 
 ## Agreed goals
 
@@ -23,10 +23,10 @@ Every declaration must state its type. Every integer literal must state its own 
 ```cult
 const n: int64 = int64(10);
 const ready: bool = n >= int64(5);
-whisper(if ready { n } else { int64(0) });
+func main() -> unit { whisper(if ready { n } else { int64(0) }); }
 ```
 
-The exact source types are `int32`, `int64` and `bool`. No aliases, implicit conversions, widening or narrowing. Integer literal syntax accepts only signed decimal digits. `true` and `false` explicitly denote `bool`. Wasm provides native `i32` and `i64`; `bool` uses `i32` zero or one while remaining a distinct Cult type.
+The scalar types are `int32`, `int64` and `bool`. The return annotation `unit` means no result. No aliases, implicit conversions, widening or narrowing. Integer literal syntax accepts only signed decimal digits. `true` and `false` explicitly denote `bool`. Wasm provides native `i32` and `i64`; `bool` uses `i32` zero or one while remaining a distinct Cult type.
 
 Operators have fixed signatures. Arithmetic and signed ordering require integers of the same width. Equality compares two relics of the same type, including booleans. Comparisons produce `bool`. An `if` requires a `bool` condition, an `else`, and two expressions of exactly the same type. Check every initializer against its declared type.
 
@@ -80,10 +80,10 @@ For every milestone, update the specification, add unit tests for each affected 
 
 1. **Parameterless functions (implemented).** Require an explicit return type and one pure expression. Call earlier functions directly. See the [scope rules](SPEC.md#statements-and-name-scope) and [answer.cult](examples/answer.cult), which prints `42` in 69 bytes of Wasm.
 2. **Typed parameters (implemented).** Require each parameter's type. Check argument count, order and exact types at every call. See [add.cult](examples/add.cult), which prints `30` in 78 bytes of Wasm.
-3. **Local constants and lexical scope (implemented).** Function bodies, `if` arms and nested [blocks](SPEC.md#blocks-and-lexical-scope) accept typed immutable constants and require a final expression. Check shadowing, exact types and transitive usage. See [calculate.cult](examples/calculate.cult), which prints `40` in 87 bytes of Wasm.
-4. **No-result functions and statement sequences.** Specify an explicit `unit` or equivalent no-result type and multi-statement bodies. Check evaluation order and the declared result.
+3. **Local constants and lexical scope (implemented).** Scalar function bodies, `if` arms and nested [blocks](SPEC.md#blocks-and-lexical-scope) accept typed immutable constants and require a final expression. Check shadowing, exact types and transitive usage. See [calculate.cult](examples/calculate.cult), which prints `40` in 87 bytes of Wasm.
+4. **Explicit `main`, no-result functions and statement sequences (implemented).** Require one host-called `func main() -> unit`. Unit bodies interleave local constants, `whisper` and direct unit calls. Evaluate immutable scalar globals at compile time with bounded pure calls. See [offset.cult](examples/offset.cult), which prints `40` in 87 bytes of Wasm.
 5. **Typed effects.** Require explicit effect declarations and reject undeclared effects through chains of calls. Establish these checks before adding general host imports.
-6. **Explicit Wasm exports.** Let a program expose a typed entry point and callbacks. Verify their names and signatures and keep other functions private.
+6. **General Wasm exports.** Extend the fixed `main` export with explicit declarations for other functions such as callbacks. Verify their names and signatures and keep other functions private.
 7. **Explicit typed host imports.** Declare each import's module, name, signature and effects. Check calls against those declarations and inspect the emitted import table.
 8. **Linear memory and typed pointers.** Start with read-only static data in Wasm linear memory. Specify its layout, pointer types and bounds before adding general allocation.
 9. **UTF-8 string literals.** Represent a literal by a pointer and byte length. Test empty strings and multibyte characters across the host boundary.
@@ -112,7 +112,7 @@ Purity does not guarantee totality. A pure computation may fail to terminate or 
 3. **Functional features:** add function values and composition helpers, sum types and pattern matching, then closures.
 4. **Host integration:** build a custom host when concrete capability needs emerge.
 
-First-class function relics, closures with explicit captures and an explicit `main` are separate future stages. Milestone 3 retains direct calls and the compiler-generated entry point.
+Milestone 4 keeps direct calls. First-class function relics and closures with explicit captures are separate future stages. Reading a compile-time global needs no closure environment.
 
 ### Future function milestone acceptance criteria
 
@@ -120,11 +120,12 @@ This separate example sketches future syntax, including multiplication, effects 
 
 ```text
 func square(x: int32) -> int32 effects() { x * x }
-export func main() -> int32 effects() { square(int32(7)) }
+export func answer() -> int32 effects() { square(int32(7)) }
+func main() -> unit effects() {}
 ```
 
 - Compile this example to a tiny, standalone `.wasm` file with no imports or linked runtime. Record its byte size as a regression baseline.
-- Validate the binary and call its exported `main` in a browser or Wasmtime. It must return `49`.
+- Validate the binary and call its exported `answer` in a browser or Wasmtime. It must return `49`.
 - Produce byte-identical output on repeated builds with the same inputs and settings.
 - Exercise the remaining first-stage features in focused tests, including a call to a host import. Reject invalid programs with source-located errors.
 
@@ -157,7 +158,7 @@ Automatic fixes must be deterministic, behavior-preserving, and idempotent: runn
 
 ## Open design questions
 
-- Should exports count as used even without internal references? Should `_` or an underscore prefix mark intentionally unused bindings?
+- Should future exports count as used without internal references, as `main` does today? Should `_` or an underscore prefix mark intentionally unused bindings?
 - Who owns allocated memory, who frees it, and which lifetime errors can the compiler detect?
 - How should composition read in source, and which closure environments may outlive their enclosing function?
 

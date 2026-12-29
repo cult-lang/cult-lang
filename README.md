@@ -1,38 +1,51 @@
 # Cult
 
-Cult compiles one source file directly to WebAssembly. Every constant has a
-declared type, and every integer literal specifies its width. This
-[example](examples/typed.cult) uses all three types:
+Cult compiles one source file directly to WebAssembly. Each program declares
+exactly one `func main() -> unit`. The host calls that export to run the
+program. Instantiation runs no code. Here [offset.cult](examples/offset.cult)
+prints `40`:
 
 ```cult
-const n: int32 = int32(12);
-const large: int64 = int64(9223372036854775807);
-const ready: bool = n >= int32(10);
-const answer: int64 = if ready { large + int64(1) } else { int64(0) };
-whisper(answer);
-whisper(ready);
+const offset: int32 = int32(10);
+
+func add(a: int32, b: int32) -> int32 {
+    a + b + offset
+}
+
+func main() -> unit {
+    const result: int32 = add(int32(10), int32(20));
+    whisper(result);
+}
+```
+
+**Migrating from the prototype:** Move top-level `whisper` calls and other
+executable code into `main`. Only `const` and `func` declarations belong at
+file scope. Cult code cannot call `main`. A `unit` function returns no value
+and can interleave typed local constants, `whisper` and direct calls to earlier
+`unit` helpers. End each statement with `;`. An empty body is valid.
+
+```cult
+func show(n: int64) -> unit {
+    whisper(n);
+    const ready: bool = n >= int64(10);
+    whisper(ready);
+}
+func main() -> unit { show(int64(12)); }
 ```
 
 [Functions](examples/add.cult) require an explicit type for each parameter
-and the result. A [function body](examples/calculate.cult) can bind local
-constants before its final expression. End each `const` with `;` and leave
-the final expression and closing brace without a semicolon:
-
-```cult
-func calculate(a: int32, b: int32) -> int32 {
-    const sum: int32 = a + b;
-    sum + int32(10)
-}
-whisper(calculate(int32(10), int32(20)));
-```
-
-Call earlier functions from other functions, constant initializers or
-`whisper`. Arguments evaluate left to right and must match the parameter
+and the result. `unit` is a return type only. Scalar functions return `int32`,
+`int64` or `bool`. Use their results in expressions; discarding one is an error.
+Arguments evaluate left to right and must match the parameter
 count, order and types exactly. Use `()` for [zero arguments](examples/answer.cult).
-Trailing commas are invalid. A function can read its own immutable parameters
-but cannot capture top-level constants. Pass those values as arguments.
+Trailing commas are invalid.
 
-Function bodies, `if` arms and nested `{ ... }` expressions are pure
+Functions can read earlier global constants. The compiler evaluates globals
+at compile time, including blocks, conditionals and earlier scalar calls,
+and emits the values as literals. [Evaluation limits](SPEC.md#compiler-limits-and-diagnostics)
+bound the work. Global initializers cannot call unit helpers or `whisper`.
+
+[Scalar function bodies](examples/calculate.cult), `if` arms and nested `{ ... }` expressions are pure
 [blocks](SPEC.md#blocks-and-lexical-scope). Each needs a result and allows
 only typed, immutable `const` declarations before it. Parameters share the
 function body's scope. A child block can shadow an outer name. The new binding
@@ -41,11 +54,13 @@ prints `6` and then `5`:
 
 ```cult
 const x: int32 = int32(5);
-whisper({ const x: int32 = x + int32(1); x });
-whisper(x);
+func main() -> unit {
+    whisper({ const x: int32 = x + int32(1); x });
+    whisper(x);
+}
 ```
 
-**Breaking change:** Cult has no inferred types. The old prototype's
+Cult has no inferred types. The old prototype's
 `const n = 12;` and `whisper(12);` are errors. Write `const n: int32 = int32(12);`
 and `whisper(int32(12));`. Neither `const n = int32(12);` nor
 `const n: int32 = 12;` supplies both required types.
@@ -71,12 +86,14 @@ target/debug/cult build examples/add.cult
 node examples/run.mjs examples/add.wasm
 target/debug/cult build examples/calculate.cult
 node examples/run.mjs examples/calculate.wasm
+target/debug/cult build examples/offset.cult
+node examples/run.mjs examples/offset.wasm
 ```
 
 [hello.cult](examples/hello.cult) prints `12` (**75 bytes** of Wasm).
 `answer.cult` prints `42` (**69 bytes**).
 `add.cult` prints `30` (**78 bytes**).
-`calculate.cult` prints `40` (**87 bytes**).
+`calculate.cult` and `offset.cult` each print `40` (**87 bytes** each).
 `typed.cult` prints the following (**135 bytes**). Adding one to the largest
 `int64` wraps to the smallest `int64`.
 
@@ -85,11 +102,15 @@ node examples/run.mjs examples/calculate.wasm
 true
 ```
 
+The five original examples keep their module sizes: their executable code
+and local declarations now live in the explicit `main` at the same Wasm
+function index. `offset.cult` adds a compile-time global and a local result.
+
 | Command | Effect |
 | --- | --- |
 | `cult check <file>` | Check the source without writing any files. |
 | `cult build <file> [-o path]` | Check and emit a binary. The default path replaces the source extension with `.wasm`. |
-| `cult fix <file>` | Remove unused constants and functions in place and recheck before saving. |
+| `cult fix <file>` | Remove unused constants and scalar functions in place and recheck before saving. |
 
 Success exits with `0`, compiler or file errors with `1`, and incorrect command
 syntax with `2`. A failed build leaves any previous output intact. The CLI writes
@@ -97,7 +118,7 @@ to a temporary file beside the destination and renames it on success.
 
 ## Diagnostics and fixes
 
-For `whisper(int32(1));` followed by an unused declaration, the compiler reports:
+For `func main() -> unit { whisper(int32(1)); }` followed by an unused declaration, the compiler reports:
 
 ```text
 error[E0001]: unused constant `limit`
@@ -138,18 +159,30 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0023 | Body differs from declared return type |
 | E0024 | Constant or parameter called as a function |
 | E0025 | Function used as a value |
-| E0026 | Function reads a top-level constant |
+| E0026 | Retired: functions can read earlier global constants |
 | E0027, E0028 | Retired: parameters and arguments were previously unsupported |
 | E0029 | Missing `: type` annotation on a parameter |
 | E0030 | Duplicate parameter name |
 | E0031 | Wrong number of arguments |
 | E0032 | Argument differs from its parameter type |
 | E0033 | Unused parameter, including `_` or `_`-prefixed names |
+| E0034 | Missing `main` |
+| E0035 | Wrong `main` signature |
+| E0036 | Multiple `main` functions |
+| E0037 | Direct call to `main` |
+| E0038 | Top-level executable statement |
+| E0039 | `unit` used outside a return annotation |
+| E0040 | Statement or unit call in a scalar expression |
+| E0041 | Invalid statement or trailing value in a unit body |
+| E0042 | Discarded scalar call result |
+| E0043 | Impure global initializer |
+| E0044 | Global evaluation limit exceeded |
 
-`cult fix` removes unused functions and constants together (E0021 and E0001),
-including chains of unused locals. It keeps every dependency of `whisper`,
-including arguments and both branches of an `if`. Locals and parameters
-must contribute to the function result even in unused functions. A parameter
+`cult fix` removes unused scalar functions and constants together (E0021 and E0001),
+including chains of unused locals. It preserves statements reachable from
+`main` and their dependencies, including arguments and both branches of an `if`.
+An unused unit helper requires manual review and blocks edits. Locals and parameters
+must contribute to the function result or a statement even in unused functions. A parameter
 read only by a dead local is unused and blocks all edits. Update the body
 or change the signature and calls manually.
 [Other errors also block edits](SPEC.md#compiler-limits-and-diagnostics).
@@ -163,6 +196,7 @@ or change the signature and calls manually.
 | [parser](src/parser.rs) | Build the statement and expression tree and check signed literal bounds. |
 | [types](src/types.rs) | Define types, literals, function signatures and operator rules. |
 | [analysis](src/analysis.rs) | Resolve names, check types and usage, and produce typed stack operations. |
+| [eval](src/eval.rs) | Evaluate global initializers with bounded work and call depth. |
 | [codegen](src/codegen.rs) | Encode the Wasm binary sections and instructions directly in Rust. |
 | [fix](src/fix.rs) | Apply safe declaration deletions using their original spans. |
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
@@ -192,15 +226,15 @@ CLI routing and truncated inputs.
 Run `cargo test --test cli` for [end-to-end tests](tests/cli.rs) of diagnostics,
 file preservation, fixes, deterministic output and module size. The
 [test adapter](tests/host.mjs) uses Node's standard WebAssembly engine to validate
-modules, inspect imports and exports, call `main` and capture output.
+modules, inspect imports and exports, verify silent instantiation and compare two calls to `main`.
 `cargo test` runs both suites. Only the integration tests require Node.
 
 ## Later
 
 [BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and the roadmap.
-Milestone 3 covers local constants and lexical scope. Function relics,
-closures, explicit entry points, general statement bodies, effects and
-mutation remain future work. Typed errors today are
+Milestone 4 is complete: explicit `main`, `unit` bodies and immutable globals.
+Typed effects, general exports and imports, function relics, explicit-capture
+closures and mutation remain future work. Typed errors today are
 compiler diagnostics. For future Cult
 programs, a `Result`-like sum type
 with explicit propagation could carry typed failures without repeated Go-style
