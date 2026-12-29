@@ -7,11 +7,16 @@ pub fn remove_unused(source: &str, errors: &[Diagnostic]) -> Option<String> {
     let mut cursor = 0;
     for diagnostic in errors {
         let declaration = match &diagnostic.error {
-            Error::Unused { declaration, .. } | Error::UnusedFunction { declaration, .. } => {
-                declaration
-            }
+            Error::Unused { declaration, .. }
+            | Error::UnusedLocal { declaration, .. }
+            | Error::UnusedFunction { declaration, .. } => declaration,
             _ => return None,
         };
+        // An enclosing unused declaration already removed this entire subtree.
+        // Check the error kind first: even a nested unused parameter vetoes edits.
+        if declaration.end <= cursor {
+            continue;
+        }
         let mut start = declaration.start;
         let mut end = declaration.end;
         // Include indentation and the line ending only for standalone declarations.
@@ -35,6 +40,59 @@ pub fn remove_unused(source: &str, errors: &[Diagnostic]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::check;
+
+    #[test]
+    fn enclosing_deletions_cover_nested_declarations_without_skipping_siblings() {
+        let source = concat!(
+            "func old()->bool{const ignored:bool=false; true}\r\n",
+            "const outer:bool={const a:bool=true; const b:bool=a; b};\r\n",
+            "func live(p:bool)->bool{\r\n",
+            "\tconst shared:bool=p;\r\n",
+            "\tconst dead:bool={const mid:bool={const inner:bool=shared; inner}; mid};\r\n",
+            "\tconst next:bool=dead;\r\n",
+            "\tif shared {const unused:bool=true; shared} else {false}\r\n",
+            "}\r\nwhisper(live(true));",
+        );
+        let errors = check(source).unwrap_err();
+        let names: Vec<_> = errors
+            .iter()
+            .map(|d| &source[d.span.start..d.span.end])
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "old", "ignored", "outer", "a", "b", "dead", "mid", "inner", "next", "unused"
+            ]
+        );
+        let fixed = remove_unused(source, &errors).unwrap();
+        assert_eq!(
+            fixed,
+            concat!(
+                "func live(p:bool)->bool{\r\n",
+                "\tconst shared:bool=p;\r\n",
+                "\tif shared { shared} else {false}\r\n",
+                "}\r\nwhisper(live(true));",
+            )
+        );
+        check(&fixed).unwrap();
+        assert_eq!(remove_unused(&fixed, &[]).unwrap(), fixed);
+    }
+
+    #[test]
+    fn unused_parameter_in_a_dead_nested_chain_blocks_all_deletions() {
+        for call in ["", "whisper(f(true));"] {
+            let source = format!(
+                "func f(p:bool)->bool{{const dead:bool={{const x:bool=p; x}}; true}}{call}"
+            );
+            let errors = check(&source).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d.error == Error::UnusedParameter("p".into()))
+            );
+            assert_eq!(remove_unused(&source, &errors), None);
+        }
+    }
 
     #[test]
     fn unused_parameters_block_even_whole_declaration_deletions() {

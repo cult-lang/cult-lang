@@ -86,6 +86,12 @@ fn examples_are_compact_deterministic_and_executable() {
             "30\n",
         ),
         (
+            include_str!("../examples/calculate.cult"),
+            87,
+            &["whisper"],
+            "40\n",
+        ),
+        (
             "func small() -> int32 { int32(21) }
              const n: int32 = small() + small();
              whisper(n);
@@ -113,6 +119,51 @@ fn examples_are_compact_deterministic_and_executable() {
         assert_eq!(module, fs::read(case.0.join("again.wasm")).unwrap());
         assert_eq!(case.execute(imports), expected);
     }
+}
+
+#[test]
+fn mixed_function_locals_and_nested_shadows_execute_in_lexical_scope() {
+    let case = Case::new(
+        "const value:int32=int32(7);
+         func bump(x:int32)->int32{x+int32(1)}
+         func choose(x:int64,flag:bool,n:int32,y:int64)->int64{
+             const value:int64=x-y;
+             const count:int32=bump({const n:int32=n+int32(1); n});
+             const ok:bool=if flag {count>n} else {false};
+             if {const flag:bool=ok; flag} {
+                 const x:int64=x+value;
+                 {const x:int64=x+int64(2); x} - x + value
+             } else {
+                 const x:int64=y-x;
+                 x-value
+             }
+         }
+         const result:int32={const value:int32=bump(value); value+int32(10)};
+         whisper(result+value);
+         whisper(choose(int64(9007199254740993),true,value,int64(2)));
+         whisper(choose(int64(15),false,result,int64(5)));
+         whisper({const bump:int32=bump(value); bump==int32(8)});
+         whisper(bump(value));",
+    );
+    case.cult(&["check", "main.cult"], 0);
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(
+        case.execute(&["whisper", "whisper_int64", "whisper_bool"]),
+        "25\n9007199254740993\n-20\ntrue\n8\n"
+    );
+}
+
+#[test]
+fn function_local_indices_cross_127_after_parameters() {
+    let mut source =
+        String::from("func many(w:int64,n:int32)->int64{const wide:int64=w; const n0:int32=n;");
+    for i in 1..=130 {
+        source.push_str(&format!("const n{i}:int32=n{}+int32(1);", i - 1));
+    }
+    source.push_str("if n130==int32(135){wide}else{-wide}} whisper(many(int64(9),int32(5)));");
+    let case = Case::new(&source);
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper_int64"]), "9\n");
 }
 
 #[test]
@@ -421,6 +472,7 @@ fn a_type_error_in_an_unselected_arm_blocks_fix_and_highlights_that_arm() {
 #[test]
 fn invalid_programs_are_never_fixed_or_built() {
     let nested = format!("whisper({}true{});", "(".repeat(65), ")".repeat(65));
+    let blocks = format!("whisper({}true{});", "{".repeat(10_000), "}".repeat(10_000));
     let calls = format!(
         "whisper({}true{});",
         "f(".repeat(10_000),
@@ -436,6 +488,7 @@ fn invalid_programs_are_never_fixed_or_built() {
         ("whisper(int32(-2147483649));", "E0007", 15),
         ("whisper(int64(9223372036854775808));", "E0007", 15),
         (nested.as_str(), "E0008", 74),
+        (blocks.as_str(), "E0008", 74),
         (calls.as_str(), "E0008", 139),
         ("const y = int64(1);", "E0009", 9),
         ("const y: i64 = int64(1);", "E0010", 10),
@@ -453,7 +506,30 @@ fn invalid_programs_are_never_fixed_or_built() {
         ("whisper(bool(1));", "E0020", 9),
         ("func f()->bool{true};", "E0003", 21),
         ("func f()->bool{true;}", "E0003", 20),
-        ("func f()->bool{const y:bool=true; y}", "E0003", 16),
+        ("func f()->bool{const y:bool=true;}", "E0003", 34),
+        ("func f()->bool{const y:bool=true; y=false}", "E0003", 36),
+        ("whisper({const y:bool=true; y;});", "E0003", 30),
+        ("func f()->bool{const y:bool=y; y}", "E0004", 29),
+        (
+            "func f()->bool{const y:bool=z; const z:bool=true; y}",
+            "E0004",
+            29,
+        ),
+        (
+            "whisper(if true{const y:bool=true; y}else{y});",
+            "E0004",
+            43,
+        ),
+        ("whisper({const y:bool=true; y}==y);", "E0004", 33),
+        ("func f(p:bool)->bool{const p:bool=true; p}", "E0005", 28),
+        (
+            "func f()->bool{const y:bool=true; const y:bool=false; y}",
+            "E0005",
+            41,
+        ),
+        ("func f()->bool{const y=true; y}", "E0009", 23),
+        ("func f()->bool{const y:bool=int32(1); y}", "E0014", 29),
+        ("func f()->bool{const y:bool=x; y}", "E0026", 29),
         ("func f()->bool{whisper(true);}", "E0003", 16),
         ("func f()->bool{func g()->bool{true}}", "E0003", 21),
         ("export func f()->bool{true}", "E0003", 1),
@@ -547,6 +623,75 @@ fn invalid_programs_are_never_fixed_or_built() {
             assert!(!case.0.join("main.wasm").exists());
         }
     }
+}
+
+#[test]
+fn parameters_used_only_by_dead_locals_prevent_even_overlapping_edits() {
+    for call in ["", "whisper(f(true));"] {
+        let source = format!(
+            "const old:bool=true;\nfunc f(p:bool)->bool{{const x:bool={{const y:bool=p; y}}; false}}\n{call}"
+        );
+        let case = Case::new(&source);
+        let errors = case.cult(&["check", "main.cult"], 1);
+        assert!(errors.contains("error[E0033]: unused parameter `p`"));
+        assert_eq!(errors.matches("unused local constant").count(), 2);
+        assert_eq!(case.cult(&["fix", "main.cult"], 1), errors);
+        assert_eq!(case.source(), source);
+    }
+}
+
+#[test]
+fn fix_handles_dead_nested_calls_and_keeps_shared_local_and_global_dependencies() {
+    let source = concat!(
+        "func id(x:int32)->int32{x}\n",
+        "func dead(x:int32)->int32{const unused:int32=x; id(x)}\n",
+        "func pick(n:int32)->int32{\n",
+        "  const shared:int32=id(n);\n",
+        "  const old:int32=dead({const inner:int32=shared; inner});\n",
+        "  if false {const n:int32=shared; n} else {const gone:int32=old;shared}\n",
+        "}\n",
+        "const value:int32=int32(7);\n",
+        "const extra:int32=int32(8);\n",
+        "whisper(pick(value)+{const a:int32=dead(extra);const b:int32=a;id(value)});",
+    );
+    let case = Case::new(source);
+    let errors = case.cult(&["check", "main.cult"], 1);
+    assert_eq!(
+        errors
+            .lines()
+            .filter(|s| s.starts_with("error["))
+            .collect::<Vec<_>>(),
+        [
+            "error[E0021]: unused function `dead`",
+            "error[E0001]: unused local constant `unused`",
+            "error[E0001]: unused local constant `old`",
+            "error[E0001]: unused local constant `inner`",
+            "error[E0001]: unused local constant `gone`",
+            "error[E0001]: unused constant `extra`",
+            "error[E0001]: unused local constant `a`",
+            "error[E0001]: unused local constant `b`",
+        ]
+    );
+    assert_eq!(case.cult(&["build", "main.cult"], 1), errors);
+    assert!(!case.0.join("main.wasm").exists());
+    for _ in 0..2 {
+        case.cult(&["fix", "main.cult"], 0);
+        assert_eq!(
+            case.source(),
+            concat!(
+                "func id(x:int32)->int32{x}\n",
+                "func pick(n:int32)->int32{\n",
+                "  const shared:int32=id(n);\n",
+                "  if false {const n:int32=shared; n} else {shared}\n",
+                "}\n",
+                "const value:int32=int32(7);\n",
+                "whisper(pick(value)+{id(value)});",
+            )
+        );
+    }
+    case.cult(&["check", "main.cult"], 0);
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper"]), "14\n");
 }
 
 #[test]

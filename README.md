@@ -14,12 +14,16 @@ whisper(ready);
 ```
 
 [Functions](examples/add.cult) require an explicit type for each parameter
-and the result. The body is one pure expression. Omit the semicolon after both
-the expression and the closing brace:
+and the result. A [function body](examples/calculate.cult) can bind local
+constants before its final expression. End each `const` with `;` and leave
+the final expression and closing brace without a semicolon:
 
 ```cult
-func add(a: int32, b: int32) -> int32 { a + b }
-whisper(add(int32(10), int32(20)));
+func calculate(a: int32, b: int32) -> int32 {
+    const sum: int32 = a + b;
+    sum + int32(10)
+}
+whisper(calculate(int32(10), int32(20)));
 ```
 
 Call earlier functions from other functions, constant initializers or
@@ -27,7 +31,19 @@ Call earlier functions from other functions, constant initializers or
 count, order and types exactly. Use `()` for [zero arguments](examples/answer.cult).
 Trailing commas are invalid. A function can read its own immutable parameters
 but cannot capture top-level constants. Pass those values as arguments.
-Parameter names must be unique within each function and shadow top-level names.
+
+Function bodies, `if` arms and nested `{ ... }` expressions are pure
+[blocks](SPEC.md#blocks-and-lexical-scope). Each needs a result and allows
+only typed, immutable `const` declarations before it. Parameters share the
+function body's scope. A child block can shadow an outer name. The new binding
+is visible after its declaration until that block ends. For example, this
+prints `6` and then `5`:
+
+```cult
+const x: int32 = int32(5);
+whisper({ const x: int32 = x + int32(1); x });
+whisper(x);
+```
 
 **Breaking change:** Cult has no inferred types. The old prototype's
 `const n = 12;` and `whisper(12);` are errors. Write `const n: int32 = int32(12);`
@@ -53,11 +69,14 @@ target/debug/cult build examples/answer.cult
 node examples/run.mjs examples/answer.wasm
 target/debug/cult build examples/add.cult
 node examples/run.mjs examples/add.wasm
+target/debug/cult build examples/calculate.cult
+node examples/run.mjs examples/calculate.wasm
 ```
 
 [hello.cult](examples/hello.cult) prints `12` (**75 bytes** of Wasm).
 `answer.cult` prints `42` (**69 bytes**).
 `add.cult` prints `30` (**78 bytes**).
+`calculate.cult` prints `40` (**87 bytes**).
 `typed.cult` prints the following (**135 bytes**). Adding one to the largest
 `int64` wraps to the smallest `int64`.
 
@@ -94,11 +113,11 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 
 | Code | Error |
 | --- | --- |
-| E0001 | Unused constant |
+| E0001 | Unused top-level or local constant |
 | E0002 | Invalid character |
 | E0003 | Unexpected token or end of file |
 | E0004 | Undefined name, including use before declaration or self-reference |
-| E0005 | Duplicate constant or function name |
+| E0005 | Duplicate constant or function name in the same scope, including a local redeclaring a parameter |
 | E0006 | Malformed decimal literal, e.g. `12x` |
 | E0007 | Literal outside the signed range of its explicit width |
 | E0008 | Excessive expression nesting |
@@ -127,10 +146,12 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0032 | Argument differs from its parameter type |
 | E0033 | Unused parameter, including `_` or `_`-prefixed names |
 
-`cult fix` removes unused functions and constants together (E0021 and E0001).
-It keeps every dependency of `whisper`, including argument expressions and
-both branches of an `if`. An unused parameter blocks all edits, even in an
-unused function. Update the body or change the signature and calls manually.
+`cult fix` removes unused functions and constants together (E0021 and E0001),
+including chains of unused locals. It keeps every dependency of `whisper`,
+including arguments and both branches of an `if`. Locals and parameters
+must contribute to the function result even in unused functions. A parameter
+read only by a dead local is unused and blocks all edits. Update the body
+or change the signature and calls manually.
 [Other errors also block edits](SPEC.md#compiler-limits-and-diagnostics).
 
 ## Compiler and host
@@ -147,8 +168,8 @@ unused function. Update the body or change the signature and calls manually.
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
 
 The encoder emits direct calls to private functions, preserves parameter
-order and groups `main` locals by Wasm type. It uses native arithmetic and
-signed ordering, and emits `if` blocks with a result type. The
+order and groups each function's remaining locals by Wasm type. It uses
+native arithmetic and signed ordering, and emits `if` blocks with a result type. The
 [Node adapter](examples/run.mjs)
 implements the [host ABI](SPEC.md#webassembly-host-abi) and calls `main`.
 It prints `int32` as a signed `Number`, `int64` as a full decimal `BigInt`
@@ -176,9 +197,10 @@ modules, inspect imports and exports, call `main` and capture output.
 
 ## Later
 
-[BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and possible
-future milestones. Next for functions: local constants and lexical scope.
-Loops and pointers are outside this version. Typed errors today are
+[BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and the roadmap.
+Milestone 3 covers local constants and lexical scope. Function relics,
+closures, explicit entry points, general statement bodies, effects and
+mutation remain future work. Typed errors today are
 compiler diagnostics. For future Cult
 programs, a `Result`-like sum type
 with explicit propagation could carry typed failures without repeated Go-style
