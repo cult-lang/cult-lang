@@ -27,6 +27,20 @@ pub enum Error {
     OutOfRange(Type),
     TooDeep,
     TypeTooDeep,
+    CaptureLimit,
+    LayoutLimit,
+    ExpectedFunc,
+    EmptyCapture,
+    CaptureClosure,
+    InvalidCapture(String),
+    CaptureRequired(String),
+    DuplicateCapture(String),
+    CaptureMismatch {
+        name: String,
+        expected: Type,
+        found: Type,
+    },
+    UnusedCapture(String),
     MissingAnnotation,
     ExpectedType,
     BareInteger,
@@ -197,6 +211,62 @@ impl Diagnostic {
                 "E0008",
                 "function type nested too deeply".into(),
                 "use at most 64 nested function types in an annotation",
+            ),
+            Error::CaptureLimit => (
+                "E0008",
+                "closure environment too large".into(),
+                "use at most 256 captures per closure",
+            ),
+            Error::LayoutLimit => (
+                "E0008",
+                "function layout too large".into(),
+                "use at most 1000 parameter components and 50000 total local slots including parameters",
+            ),
+            Error::ExpectedFunc => (
+                "E0003",
+                "expected `func` after closure captures".into(),
+                "write `closure(...) func(...) -> result`",
+            ),
+            Error::EmptyCapture => (
+                "E0047",
+                "a closure requires at least one capture".into(),
+                "use a named pure function and a plain `func` type for an empty environment",
+            ),
+            Error::CaptureClosure => (
+                "E0047",
+                "cannot capture a closure".into(),
+                "capture a scalar or a noncapturing function by value",
+            ),
+            Error::InvalidCapture(name) => (
+                "E0047",
+                format!("cannot capture `{name}`: expected a visible local or parameter"),
+                "capture an existing local binding by value; use earlier globals and functions directly",
+            ),
+            Error::DuplicateCapture(name) => (
+                "E0047",
+                format!("duplicate capture `{name}`"),
+                "list each captured name exactly once",
+            ),
+            Error::CaptureRequired(name) => (
+                "E0048",
+                format!("outer binding `{name}` requires an explicit capture"),
+                "list the name and type in each intervening closure's capture list",
+            ),
+            Error::CaptureMismatch {
+                name,
+                expected,
+                found,
+            } => (
+                "E0049",
+                format!(
+                    "capture `{name}` declared as `{expected}` but outer binding has type `{found}`"
+                ),
+                "match the type of the nearest binding exactly",
+            ),
+            Error::UnusedCapture(name) => (
+                "E0050",
+                format!("unused capture `{name}`"),
+                "use the capture in the result or update the capture list and closure types manually",
             ),
             Error::MissingAnnotation => (
                 "E0009",

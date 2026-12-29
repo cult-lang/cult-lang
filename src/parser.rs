@@ -31,6 +31,14 @@ pub struct Block<'a> {
 }
 
 #[derive(Debug)]
+pub struct Closure<'a> {
+    pub captures: Vec<Parameter<'a>>,
+    pub params: Vec<Parameter<'a>>,
+    pub result: Type,
+    pub body: Block<'a>,
+}
+
+#[derive(Debug)]
 pub enum Item<'a> {
     Const(Constant<'a>),
     Function {
@@ -66,6 +74,7 @@ pub enum ExprKind<'a> {
     Name(Name<'a>),
     Call(Name<'a>, Vec<Expr<'a>>),
     Neg(Box<Expr<'a>>),
+    Closure(Box<Closure<'a>>),
     // A flat chain keeps even long sequences of + and - iterative and left associative.
     Chain(Box<Expr<'a>>, Vec<(Operator, Expr<'a>)>),
     Compare(Box<Expr<'a>>, Operator, Box<Expr<'a>>),
@@ -153,19 +162,39 @@ impl<'a> Parser<'_, 'a> {
             Kind::Int64 => Type::Int64,
             Kind::BoolType => Type::Bool,
             Kind::Unit => return Err(self.error(Error::UnitType)),
-            Kind::Name("func") => {
+            Kind::Name("func") | Kind::Closure => {
                 if depth >= 64 {
                     return Err(self.error(Error::TypeTooDeep));
                 }
+                let captures = if self.peek().kind == Kind::Closure {
+                    self.captures(|p| p.capture_type(depth + 1))?
+                } else {
+                    Vec::new()
+                };
                 self.advance();
                 self.expect('(')?;
-                let (params, _) = self.list(|p| p.ty(depth + 1))?;
-                self.arrow()?;
-                if self.peek().kind == Kind::Unit {
-                    return Err(self.error(Error::UnitRelic));
-                }
-                let result = Some(self.ty(depth + 1)?);
-                return Ok(Type::Func(Signature { params, result }.into()));
+                let mut width = captures.len() as u32;
+                let (params, _) = self.list(|p| {
+                    let span = p.peek().span;
+                    let ty = p.ty(depth + 1)?;
+                    width += ty.width();
+                    if width > Signature::MAX_INPUTS {
+                        return Err(Diagnostic {
+                            span,
+                            error: Error::LayoutLimit,
+                        });
+                    }
+                    Ok(ty)
+                })?;
+                let result = Some(self.pure_result(depth + 1)?);
+                return Ok(Type::Func(
+                    Signature {
+                        captures,
+                        params,
+                        result,
+                    }
+                    .into(),
+                ));
             }
             _ => return Err(self.error(Error::ExpectedType)),
         };
@@ -173,22 +202,87 @@ impl<'a> Parser<'_, 'a> {
         Ok(ty)
     }
 
-    fn parameter(&mut self) -> Result<Parameter<'a>, Diagnostic> {
-        let name = self.name()?;
-        if self.peek().kind != Kind::Symbol(':') {
-            return Err(self.error(Error::MissingParameterType));
+    fn pure_result(&mut self, depth: usize) -> Result<Type, Diagnostic> {
+        self.arrow()?;
+        if self.peek().kind == Kind::Unit {
+            return Err(self.error(Error::UnitRelic));
         }
+        self.ty(depth)
+    }
+
+    fn capture_type(&mut self, depth: usize) -> Result<Type, Diagnostic> {
+        if self.peek().kind == Kind::Closure {
+            return Err(self.error(Error::CaptureClosure));
+        }
+        self.ty(depth)
+    }
+
+    // Both forms require a nonempty environment followed by contextual `func`.
+    fn captures<T>(
+        &mut self,
+        item: impl Fn(&mut Self) -> Result<T, Diagnostic>,
+    ) -> Result<Vec<T>, Diagnostic> {
         self.advance();
+        self.expect('(')?;
+        if self.peek().kind == Kind::Symbol(')') {
+            return Err(self.error(Error::EmptyCapture));
+        }
+        let mut count = 0;
+        let (captures, _) = self.list(|p| {
+            count += 1;
+            if count > 256 {
+                return Err(p.error(Error::CaptureLimit));
+            }
+            item(p)
+        })?;
+        if self.peek().kind != Kind::Name("func") {
+            return Err(self.error(Error::ExpectedFunc));
+        }
+        Ok(captures)
+    }
+
+    fn parameter(&mut self) -> Result<Parameter<'a>, Diagnostic> {
+        let name = self.typed_name()?;
         Ok(Parameter {
             name,
             ty: self.ty(0)?,
         })
     }
 
+    fn typed_name(&mut self) -> Result<Name<'a>, Diagnostic> {
+        let name = self.name()?;
+        if self.peek().kind != Kind::Symbol(':') {
+            return Err(self.error(Error::MissingParameterType));
+        }
+        self.advance();
+        Ok(name)
+    }
+
+    fn closure(&mut self, depth: usize) -> Result<Closure<'a>, Diagnostic> {
+        let captures = self.captures(|p| {
+            let name = p.typed_name()?;
+            Ok(Parameter {
+                name,
+                ty: p.capture_type(0)?,
+            })
+        })?;
+        self.advance();
+        self.expect('(')?;
+        let (params, _) = self.list(Self::parameter)?;
+        let result = self.pure_result(0)?;
+        let body = self.block(depth + 1)?;
+        Ok(Closure {
+            captures,
+            params,
+            result,
+            body,
+        })
+    }
+
     // The caller consumed '('. A comma always requires another item.
     fn list<T>(
         &mut self,
-        item: impl Fn(&mut Self) -> Result<T, Diagnostic>,
+        mut item: impl FnMut(&mut Self) -> Result<T, Diagnostic>,
     ) -> Result<(Vec<T>, Span), Diagnostic> {
         let mut items = Vec::new();
         while !matches!(self.peek().kind, Kind::Symbol(')') | Kind::Eof) {
@@ -386,6 +480,11 @@ impl<'a> Parser<'_, 'a> {
                 self.advance();
                 ExprKind::Literal(Literal::Bool(value))
             }
+            Kind::Closure => {
+                let closure = self.closure(depth)?;
+                span.end = closure.body.span.end;
+                ExprKind::Closure(Box::new(closure))
+            }
             Kind::Symbol('-') => {
                 self.advance();
                 if matches!(self.peek().kind, Kind::Integer(_)) {
@@ -502,6 +601,127 @@ mod tests {
             panic!()
         };
         expr
+    }
+
+    #[test]
+    fn closure_annotations_and_expressions_keep_distinct_spans() {
+        let expr = "closure(func:int32,f:func(int32)->bool) func(n:int32)->bool {invoke(f,func+n)}";
+        let source = format!("const c:closure(int32,func(int32)->bool)func(int32)->bool={expr};");
+        let ast = parse(&lex(&source).unwrap()).unwrap();
+        let Item::Const(c) = &ast[0] else { panic!() };
+        let ExprKind::Closure(literal) = &c.value.kind else {
+            panic!()
+        };
+        let text = |s: Span| &source[s.start..s.end];
+        assert_eq!(
+            c.ty.to_string(),
+            "closure(int32, func(int32) -> bool) func(int32) -> bool"
+        );
+        assert_eq!(text(c.value.span), expr);
+        assert_eq!(text(literal.captures[0].name.span), "func");
+        assert_eq!(text(literal.captures[1].name.span), "f");
+        assert_eq!(text(literal.params[0].name.span), "n");
+        assert_eq!(text(literal.body.span), "{invoke(f,func+n)}");
+        assert_eq!(text(literal.body.result.span), "invoke(f,func+n)");
+        for end in 1..source.len() {
+            let prefix = &source[..end];
+            if let Ok(tokens) = lex(prefix) {
+                let e = parse(&tokens).unwrap_err();
+                assert!(prefix.get(e.span.start..e.span.end).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_capture_lists_and_bodies_point_to_the_offending_token() {
+        for (src, error, token) in [
+            ("const closure:bool=true;", Error::ExpectedName, "closure"),
+            ("const c:closure()func()->bool=x;", Error::EmptyCapture, ")"),
+            (
+                "const c:closure(x:bool)func()->bool=x;",
+                Error::ExpectedType,
+                "x",
+            ),
+            (
+                "const c:closure(bool,)func()->bool=x;",
+                Error::TrailingComma,
+                ",",
+            ),
+            (
+                "const c:closure(bool)fn()->bool=x;",
+                Error::ExpectedFunc,
+                "fn",
+            ),
+            (
+                "const c:closure(closure(bool)func()->bool)func()->bool=x;",
+                Error::CaptureClosure,
+                "closure",
+            ),
+            (
+                "const c:closure(bool)func()->unit=x;",
+                Error::UnitRelic,
+                "unit",
+            ),
+            (
+                "const c:bool=closure()func()->bool{true};",
+                Error::EmptyCapture,
+                ")",
+            ),
+            (
+                "const c:bool=closure(x)func()->bool{x};",
+                Error::MissingParameterType,
+                ")",
+            ),
+            (
+                "const c:bool=closure(x:bool,)func()->bool{x};",
+                Error::TrailingComma,
+                ",",
+            ),
+            (
+                "const c:bool=closure(x:bool)func()->unit{};",
+                Error::UnitRelic,
+                "unit",
+            ),
+            (
+                "const c:bool=closure(x:bool)func()->bool{};",
+                Error::ExpectedOperand,
+                "}",
+            ),
+            (
+                "const c:bool=closure(x:bool)func()->bool{x}();",
+                Error::DirectRelicCall,
+                "(",
+            ),
+        ] {
+            let d = parse(&lex(src).unwrap()).unwrap_err();
+            assert_eq!(d.error, error, "{src}");
+            assert_eq!(&src[d.span.start..d.span.end], token, "{src}");
+        }
+    }
+
+    #[test]
+    fn closure_nesting_and_layout_are_bounded_even_on_unterminated_input() {
+        for (prefix, repeated, error) in [
+            (
+                "const c:bool=",
+                "closure(x:bool)func()->bool{",
+                Error::TooDeep,
+            ),
+            ("const c:", "closure(bool)func()->", Error::TypeTooDeep),
+            ("const c:", "closure(func(", Error::TypeTooDeep),
+            ("const c:closure(", "bool,", Error::CaptureLimit),
+            ("const c:bool=closure(", "x:bool,", Error::CaptureLimit),
+            (
+                "const c:closure(bool)func(",
+                "closure(bool)func()->bool,",
+                Error::LayoutLimit,
+            ),
+        ] {
+            let src = format!("{prefix}{}", repeated.repeat(10_000));
+            assert_eq!(parse(&lex(&src).unwrap()).unwrap_err().error, error);
+        }
+        let src = format!("const c:{}bool=x;", "closure(bool)func()->".repeat(64));
+        parse(&lex(&src).unwrap()).unwrap();
     }
 
     #[test]

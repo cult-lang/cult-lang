@@ -3,6 +3,19 @@ import { readFile } from "node:fs/promises";
 
 const bytes = await readFile(process.argv[2]);
 assert(WebAssembly.validate(bytes));
+// Only types, imports, functions, a private table, exports, elements and code.
+// In particular, no memory, globals, start function or data segments.
+for (let pos = 8; pos < bytes.length;) {
+  const section = bytes[pos++];
+  assert([1, 2, 3, 4, 7, 9, 10].includes(section), `unexpected section ${section}`);
+  let length = 0;
+  let shift = 0;
+  do {
+    length += (bytes[pos] & 127) * 2 ** shift;
+    shift += 7;
+  } while (bytes[pos++] & 128);
+  pos += length;
+}
 const module = await WebAssembly.compile(bytes);
 assert.deepEqual(
   WebAssembly.Module.imports(module),

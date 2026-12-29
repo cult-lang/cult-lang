@@ -29,7 +29,7 @@ pub fn emit(program: &Program) -> Vec<u8> {
             &function.ops,
             &indices,
             &function.locals,
-            function.signature.params.len() as u32,
+            function.signature.inputs().count() as u32,
         );
     }
     section(&mut module, 10, &code);
@@ -48,14 +48,28 @@ fn encode_body(code: &mut Vec<u8>, ops: &[Op], indices: &Indices, locals: &[Type
 #[derive(Hash, PartialEq, Eq)]
 struct WasmSignature {
     params: Vec<u8>,
-    result: Option<u8>,
+    results: Vec<u8>,
 }
 
 impl From<&Signature> for WasmSignature {
     fn from(sig: &Signature) -> Self {
         Self {
-            params: sig.params.iter().map(wasm_type).collect(),
-            result: sig.result.as_ref().map(wasm_type),
+            params: sig.inputs().map(wasm_type).collect(),
+            results: sig
+                .result
+                .iter()
+                .flat_map(Type::components)
+                .map(wasm_type)
+                .collect(),
+        }
+    }
+}
+
+impl WasmSignature {
+    fn block(result: &Type) -> Self {
+        Self {
+            params: Vec::new(),
+            results: result.components().map(wasm_type).collect(),
         }
     }
 }
@@ -77,8 +91,8 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
             entries.push(0x60);
             unsigned(&mut entries, sig.params.len() as u32);
             entries.extend_from_slice(&sig.params);
-            entries.push(u8::from(sig.result.is_some()));
-            entries.extend(sig.result);
+            unsigned(&mut entries, sig.results.len() as u32);
+            entries.extend_from_slice(&sig.results);
             next
         })
     };
@@ -86,6 +100,7 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
     // any declaration following main would be unreachable and rejected.
     let mut targets = Vec::new();
     let mut indirect = Vec::new();
+    let mut blocks = Vec::new();
     let imports = &mut indices.imports;
     for op in program
         .functions
@@ -103,6 +118,7 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
                 });
             }
             Op::Invoke(sig) => indirect.push(sig.as_ref()),
+            Op::If(ty) if ty.width() > 1 => blocks.push(ty),
             _ => {}
         }
     }
@@ -119,7 +135,7 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
             &mut data,
             intern(WasmSignature {
                 params: vec![wasm_type(ty)],
-                result: None,
+                results: Vec::new(),
             }),
         );
     }
@@ -133,6 +149,9 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
     let needs_table = !targets.is_empty() || !indirect.is_empty();
     for sig in indirect {
         intern(sig.into());
+    }
+    for ty in blocks {
+        intern(WasmSignature::block(ty));
     }
     let mut types = Vec::new();
     unsigned(&mut types, indices.types.len() as u32);
@@ -199,7 +218,18 @@ fn instructions(body: &mut Vec<u8>, ops: &[Op], indices: &Indices, locals: &[u32
                 unsigned(body, locals[i as usize]);
             }
             Op::Binary(op, ref ty) => body.push(binary_opcode(op, ty)),
-            Op::If(ref result) => body.extend([0x04, wasm_type(result)]),
+            Op::If(ref result) => {
+                body.push(0x04);
+                if result.width() == 1 {
+                    body.push(wasm_type(result));
+                } else {
+                    // A multi-value block type is a signed s33 type index.
+                    signed(
+                        body,
+                        i64::from(indices.types[&WasmSignature::block(result)]),
+                    );
+                }
+            }
             Op::Else => body.push(0x05),
             Op::End => body.push(0x0b),
             Op::Whisper(ref ty) => {
@@ -274,6 +304,63 @@ fn signed(out: &mut Vec<u8>, mut n: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_value_blocks_use_signed_type_indices_and_ordered_results() {
+        let p = crate::check(
+            "func main()->unit{
+            const x:int64=int64(1); const b:bool=true;
+            whisper(invoke(if b{closure(x:int64,b:bool)func()->int64{if b{x}else{-x}}}
+                           else{closure(x:int64,b:bool)func()->int64{if b{-x}else{x}}}));
+        }",
+        )
+        .unwrap();
+        let ty = &p.main.locals[2];
+        let block = WasmSignature::block(ty);
+        assert_eq!(block.results, [0x7f, 0x7e, 0x7f]);
+        let mut indices = interface(&mut Vec::new(), &p);
+        assert_eq!(indices.types[&block], 3);
+        for (index, expected) in [
+            (64, &[4, 0xc0, 0][..]),
+            (128, &[4, 0x80, 1]),
+            (8192, &[4, 0x80, 0xc0, 0]),
+        ] {
+            indices.types.insert(WasmSignature::block(ty), index);
+            let mut bytes = vec![];
+            instructions(&mut bytes, &[Op::If(ty.clone())], &indices, &[]);
+            assert_eq!(bytes, expected);
+        }
+    }
+
+    #[test]
+    fn noncapturing_example_preserves_pre_closure_bytes() {
+        let expected: &[&[u8]] = &[
+            b"\0asm\x01\0\0\0",
+            &[
+                1, 26, 5, 96, 1, 127, 0, 96, 0, 0, 96, 2, 127, 127, 1, 127, 96, 1, 127, 1, 127, 96,
+                3, 127, 127, 127, 1, 127,
+            ],
+            b"\x02\x0f\x01\x03env\x07whisper\0\0",
+            &[3, 6, 5, 1, 2, 2, 3, 4, 4, 4, 1, 0x70, 0, 2],
+            b"\x07\x08\x01\x04main\0\x01",
+            &[9, 8, 1, 0, 0x41, 0, 0x0b, 2, 2, 3, 10, 69, 5],
+            &[
+                20, 1, 1, 127, 0x41, 1, 0x10, 4, 0x21, 0, 0x20, 0, 0x41, 2, 0x41, 3, 0x10, 5, 0x10,
+                0, 0x0b,
+            ],
+            &[
+                7, 0, 0x20, 0, 0x20, 1, 0x6a, 0x0b, 7, 0, 0x20, 0, 0x20, 1, 0x6b, 0x0b,
+            ],
+            &[12, 0, 0x20, 0, 4, 127, 0x41, 0, 5, 0x41, 1, 0x0b, 0x0b],
+            &[
+                17, 1, 1, 127, 0x20, 0, 0x21, 3, 0x20, 1, 0x20, 2, 0x20, 3, 0x11, 2, 0, 0x0b,
+            ],
+        ];
+        assert_eq!(
+            emit(&crate::check(include_str!("../examples/relics.cult")).unwrap()),
+            expected.concat()
+        );
+    }
 
     #[test]
     fn table_is_dense_private_and_uses_lowered_signature_indices() {
@@ -495,6 +582,7 @@ mod tests {
         for n in (1..=128).chain([128]) {
             program.functions.push(Function {
                 signature: Signature {
+                    captures: vec![],
                     params: vec![Type::Int32; n],
                     result: Some(Type::Int32),
                 }

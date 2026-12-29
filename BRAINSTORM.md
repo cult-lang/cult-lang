@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 4 and noncapturing function relics are implemented.
+The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 4, noncapturing function relics and explicit by-value closures are implemented.
 
 ## Agreed goals
 
@@ -12,7 +12,7 @@ The type rule and language foundation below are agreed design decisions. See the
 
 ## Relics
 
-A **relic** is Cult’s term for a **typed value**. This covers primitive, aggregate, sum, pointer and callable values. Cult currently implements primitive and noncapturing function relics. The term adds no runtime object wrapper or extra metadata. It introduces no keyword or syntax; `relic` remains an ordinary identifier.
+A **relic** is Cult’s term for a **typed value**. This covers primitive, aggregate, sum, pointer and callable values. Cult currently implements primitive values, plain function relics and closures. The term adds no runtime object wrapper or extra metadata. It introduces no keyword or syntax; `relic` remains an ordinary identifier.
 
 An **expression** is source code that evaluates to a relic. For example, `int32(10) + int32(2)` is an expression. Its result is a relic of type `int32` with value 12.
 
@@ -37,7 +37,7 @@ Build a statically typed, expression-oriented systems language. Start with value
 - **Product types** group relics. Keep structs (named fields), arrays (indexed elements of one type) and tuples (positional fields with individually declared types) distinct.
 - **Sum types** hold one of a declared set of alternatives. Add `match` to handle the alternatives in a later stage.
 - **Typed pointers** identify the type of relic at an address. On Wasm32, represent pointers as 32-bit offsets into linear memory. Make address-taking, loads and stores explicit.
-- **First-class function relics** have explicit parameter and result types. For closures, make captures, storage, allocation costs and lifetimes explicit. Escaping closures need a plan for keeping their environments alive without a GC.
+- **First-class function relics** have explicit parameter and result types. Escaping closures carry their environments by value, so their captures remain valid after the creating call returns.
 
 Keep state in structs and behavior in functions. Favor composition of small, pure functions over classes and inheritance. Future module boundaries could make fields private to a module while keeping the full representation visible to the compiler. The syntax for field privacy is open.
 
@@ -61,11 +61,13 @@ func main() -> unit { whisper(calculate(false)); }
 
 The compiler checks exact structural signatures, including nested callable parameters and returns. A function relic can name only a pure function until we have typed effects. A `unit` helper can accept a function relic. Global constants can hold functions and evaluate `invoke` under the usual call depth and work limits.
 
-A direct call compiles to a Wasm `call`. `invoke` evaluates the target first, then each argument, and emits a typed `call_indirect`. Each referenced function occupies one slot in a private `funcref` table. The guest passes a single `i32` index without boxing, generic argument arrays or wrappers.
+A direct call compiles to a Wasm `call`. `invoke` evaluates the target first, then each argument, and emits a typed `call_indirect`. Each referenced function occupies one slot in a private `funcref` table. A plain function value uses a single `i32` index without boxing, generic argument arrays or wrappers.
 
-### Explicit captures (next stage)
+### Explicit captures (implemented)
 
-Keep the source signature separate from the physical layout. For closures, explore listing each immutable capture explicitly and flattening the environment into by-value Wasm parameters, locals and results alongside the function index. Specify how branch choices with different layouts work and test escaping values before accepting captures. Reading a compile-time global needs no environment. Capture syntax and lowering remain unimplemented.
+`closure(int32) func(int32) -> int32` describes a pure callable with one `int32` capture. [Closures](SPEC.md#closures) copy 1–256 explicitly named scalars or plain function relics into an inline environment after the table index. A lifted private function takes those components before its ordinary parameters. Parameters, locals and multi-value results preserve component order. Branches must agree on the complete source type. Globals can hold closures and evaluate `invoke` at compile time.
+
+Nested closures may explicitly copy a scalar or plain function from the enclosing closure. Whole-closure captures and by-reference captures remain unsupported. File-scope constants and earlier functions are directly accessible.
 
 ## Compiler and host
 
@@ -90,7 +92,7 @@ For every milestone, update the specification, add unit tests for each affected 
 3. **Local constants and lexical scope (implemented).** Scalar function bodies, `if` arms and nested [blocks](SPEC.md#blocks-and-lexical-scope) accept typed immutable constants and require a final expression. Check shadowing, exact types and transitive usage. See [calculate.cult](examples/calculate.cult), which prints `40` in 87 bytes of Wasm.
 4. **Explicit `main`, no-result functions and statement sequences (implemented).** Require one host-called `func main() -> unit`. Unit bodies interleave local constants, `whisper` and direct unit calls. Evaluate immutable scalar globals at compile time with bounded pure calls. See [offset.cult](examples/offset.cult), which prints `40` in 87 bytes of Wasm.
    - **Noncapturing function relics (implemented).** [relics.cult](examples/relics.cult) returns and passes a function selected by a condition. It prints `5` in 158 bytes of Wasm.
-   - **Explicit-capture closures (next).** Test capture layout and by-value environments separately before adding effects.
+   - **Explicit-capture closures (implemented).** [closures.cult](examples/closures.cult) returns an adder with a copied `int32` and prints `42` in 128 bytes of Wasm.
 5. **Typed effects.** Require explicit effect declarations and reject undeclared effects through chains of calls. Establish these checks before adding general host imports.
 6. **General Wasm exports.** Extend the fixed `main` export with explicit declarations for other functions such as callbacks. Verify their names and signatures and keep other functions private.
 7. **Explicit typed host imports.** Declare each import's module, name, signature and effects. Check calls against those declarations and inspect the emitted import table.
@@ -118,7 +120,7 @@ Purity does not guarantee totality. A pure computation may fail to terminate or 
 
 1. **Core language:** build on `int32`, `int64`, `bool`, locals, arithmetic, conditionals, imports and exports. Explore 32- and 64-bit floats, functions and basic loops. Include strict checks, diagnostics, safe fixes, and tests.
 2. **Data and memory:** add structs, typed pointers, explicit memory operations, then manual allocation and deallocation once lifetime rules are clear.
-3. **Functional features:** build on function relics with explicit closures, composition helpers, sum types and pattern matching.
+3. **Functional features:** build on function relics and closures with composition helpers, sum types and pattern matching.
 4. **Host integration:** build a custom host when concrete capability needs emerge.
 
 ### Future function milestone acceptance criteria
@@ -167,7 +169,7 @@ Automatic fixes must be deterministic, behavior-preserving, and idempotent: runn
 
 - Should future exports count as used without internal references, as `main` does today? Should `_` or an underscore prefix mark intentionally unused bindings?
 - Who owns allocated memory, who frees it, and which lifetime errors can the compiler detect?
-- How should composition read in source, and which closure environments may outlive their enclosing function?
+- How should composition read in source, and should closures eventually capture other closures by value?
 
 ## Browser roadmap
 

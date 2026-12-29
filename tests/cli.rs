@@ -104,6 +104,12 @@ fn examples_are_compact_deterministic_and_executable() {
             "5\n",
         ),
         (
+            include_str!("../examples/closures.cult"),
+            128,
+            &["whisper"],
+            "42\n",
+        ),
+        (
             "func small() -> int32 { int32(21) }
              func ready() -> bool { small() > int32(0) }
              func wide() -> int64 { int64(9007199254740993) }
@@ -132,6 +138,207 @@ fn examples_are_compact_deterministic_and_executable() {
         assert_eq!(module.len(), size);
         assert_eq!(module, fs::read(case.0.join("again.wasm")).unwrap());
         assert_eq!(case.execute(imports), expected);
+    }
+}
+
+#[test]
+fn closure_instances_escape_pass_through_if_and_compose_in_node() {
+    let case = Case::new(
+        "func add(x:int32)->closure(int32)func(int32)->int32{
+             closure(x:int32)func(n:int32)->int32{x+n}
+         }
+         func pick(a:closure(int32)func(int32)->int32,b:closure(int32)func(int32)->int32,flag:bool)
+             ->closure(int32)func(int32)->int32{if flag{a}else{b}}
+         func show(f:closure(int32)func(int32)->int32,n:int32)->unit{whisper(invoke(f,n));}
+         func main()->unit{
+             const a:closure(int32)func(int32)->int32=add(int32(10));
+             const b:closure(int32)func(int32)->int32=invoke(add,int32(20));
+             const y:int32=int32(5);
+             const sub:closure(int32)func(int32)->int32=closure(y:int32)func(n:int32)->int32{n-y};
+             show(invoke(pick,a,b,false),invoke(a,int32(2)));
+             show(pick(a,b,true),invoke(b,int32(3)));
+             whisper(invoke(if false{a}else{sub},invoke(b,invoke(a,int32(12)))));
+             whisper(invoke(a,int32(0)));
+         }",
+    );
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper"]), "32\n33\n37\n10\n");
+}
+
+#[test]
+fn mixed_closure_globals_and_function_captures_fold_and_execute_identically() {
+    let case = Case::new(
+        "const offset:int64=int64(9);
+         func inc(x:int64)->int64{x+int64(1)}
+         func twice(f:func(int64)->int64,x:int64)->int64{invoke(f,invoke(f,x))}
+         func mix(f:func(int64)->int64, flag:bool, n:int32, big:int64)
+             ->closure(int64,int32,bool,func(int64)->int64)func(int32)->int64{
+             closure(big:int64,n:int32,flag:bool,f:func(int64)->int64)func(k:int32)->int64{
+                 const v:int64=twice(f,big)+offset;
+                 if (k==n)==flag{v}else{-v}
+             }
+         }
+         const g:closure(int64,int32,bool,func(int64)->int64)func(int32)->int64=
+             mix(inc,false,int32(5),int64(9007199254740993));
+         func use_it(c:closure(int64,int32,bool,func(int64)->int64)func(int32)->int64,
+                     k:int32,bias:int64)->int64{
+             const copy:closure(int64,int32,bool,func(int64)->int64)func(int32)->int64=
+                 if k==int32(5){c}else{g};
+             invoke(copy,k)+bias
+         }
+         const folded:int64=invoke(use_it,g,int32(5),int64(2));
+         func main()->unit{
+             whisper(folded);
+             whisper(invoke(use_it,g,int32(5),int64(2)));
+             whisper(use_it(g,int32(9),int64(0)));
+             whisper(use_it(mix(inc,true,int32(5),int64(30)),int32(5),int64(1)));
+         }",
+    );
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(
+        case.execute(&["whisper_int64"]),
+        "-9007199254741002\n-9007199254741002\n9007199254741004\n42\n"
+    );
+}
+
+#[test]
+fn lifted_nested_bodies_and_global_blocks_keep_function_indices_and_scopes() {
+    let case = Case::new(
+        "func plus(n:int32)->int32{n+int32(1)}
+         const get:closure(int32)func()->int32={
+             const v:int32=int32(30);
+             closure(v:int32)func()->int32{v}
+         };
+         func factory(x:int32,f:func(int32)->int32)
+             ->closure(func(int32)->int32,int32)func(int32)->closure(int32,func(int32)->int32,int32)func()->int32{
+             closure(f:func(int32)->int32,x:int32)func(y:int32)->closure(int32,func(int32)->int32,int32)func()->int32{
+                 {const x:int32=x+invoke(get);
+                  closure(y:int32,f:func(int32)->int32,x:int32)func()->int32{invoke(f,x+y)}}
+             }
+         }
+         const inner:closure(int32,func(int32)->int32,int32)func()->int32=
+             invoke(factory(int32(7),plus),int32(4));
+         const answer:int32=invoke(inner);
+         func later()->int32{invoke(invoke(invoke(factory,int32(2),plus),int32(3)))}
+         func main()->unit{
+             whisper(answer);whisper(invoke(inner));whisper(later());
+             const func:int32=int32(6);
+             whisper(invoke(closure(func:int32)func(c:closure(int32)func()->int32,n:int32)->int32{
+                 invoke(c)+func+n
+             },get,int32(1)));
+         }",
+    );
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper"]), "42\n42\n36\n37\n");
+}
+
+#[test]
+fn closure_blocks_results_hidden_parameters_and_slots_cross_127() {
+    let mut src = String::from("func main()->unit{\n");
+    let mut expected = String::new();
+    let mut names = vec![];
+    let mut captures = vec![];
+    for i in 1..=132 {
+        names.push(format!("x{i}"));
+        captures.push(format!("x{i}:int32"));
+        let list = captures.join(",");
+        let sum = names.join("+");
+        let flag = i % 2 == 0;
+        src.push_str(&format!(
+            "const x{i}:int32=int32({i});
+            whisper(invoke(if {flag}{{
+                closure({list})func()->int32{{{sum}}}
+            }}else{{
+                closure({list})func()->int32{{-({sum})}}
+            }}));\n"
+        ));
+        let n = i * (i + 1) / 2;
+        expected.push_str(&format!("{}\n", if flag { n } else { -n }));
+    }
+    src.push('}');
+    let case = Case::new(&src);
+    case.cult(&["build", "main.cult"], 0);
+    let bytes = fs::read(case.0.join("main.wasm")).unwrap();
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(bytes, fs::read(case.0.join("main.wasm")).unwrap());
+    assert_eq!(case.execute(&["whisper"]), expected);
+}
+
+#[test]
+fn invalid_closures_preserve_source_and_existing_output() {
+    let prefix = "const unused:bool=true;
+        func take(c:closure(bool)func()->bool)->bool{invoke(c)}
+        const global:closure(bool)func()->bool={const b:bool=false;closure(b:bool)func()->bool{b}};
+        func main()->unit{
+            const x:int32=int32(1); const b:bool=true;
+            const f:closure(int32)func()->bool=closure(x:int32)func()->bool{x==int32(1)};";
+    for (tail, code, part) in [
+        ("whisper(global());", "E0024", "invoke(target"),
+        ("whisper(f());", "E0024", "invoke(target"),
+        ("whisper(f);", "E0025", "whisper"),
+        ("whisper(f==f);", "E0046", "operators"),
+        ("whisper(invoke(f,true));", "E0031", "expected 0"),
+        ("invoke(f);", "E0042", "discard"),
+        (
+            "whisper(take(f));",
+            "E0032",
+            "closure(int32) func() -> bool",
+        ),
+        (
+            "whisper(invoke(if b{f}else{global}));",
+            "E0018",
+            "closure(bool) func() -> bool",
+        ),
+        ("const a:func()->bool=global;", "E0014", "closure(bool)"),
+        (
+            "const a:closure(int32)func()->bool=closure(x:int32)func()->bool{b};",
+            "E0048",
+            "explicit capture",
+        ),
+        (
+            "const a:closure(int32)func()->bool=closure(x:int32)func()->bool{true};",
+            "E0050",
+            "unused capture",
+        ),
+        (
+            "whisper(invoke(closure(x:bool)func()->bool{x}));",
+            "E0049",
+            "outer binding",
+        ),
+        (
+            "whisper(invoke(closure(f:closure(int32)func()->bool)func()->bool{invoke(f)}));",
+            "E0047",
+            "cannot capture a closure",
+        ),
+        (
+            "whisper(invoke(closure(f:func()->bool)func()->bool{invoke(f)}));",
+            "E0047",
+            "cannot capture a closure",
+        ),
+        (
+            "whisper(invoke(closure(&b:bool)func()->bool{b}));",
+            "E0002",
+            "&",
+        ),
+        (
+            "whisper(invoke(closure(x:int32)func()->bool{whisper(x);}));",
+            "E0040",
+            "pure expression",
+        ),
+    ] {
+        let src = format!("{prefix}{tail}}}");
+        let case = Case::new(&src);
+        let output = case.0.join("main.wasm");
+        fs::write(&output, "previous").unwrap();
+        for command in ["check", "build", "fix"] {
+            let text = case.cult(&[command, "main.cult"], 1);
+            assert!(
+                text.contains(&format!("error[{code}]")) && text.contains(part),
+                "{text}"
+            );
+            assert_eq!(case.source(), src);
+            assert_eq!(fs::read(&output).unwrap(), b"previous");
+        }
     }
 }
 
