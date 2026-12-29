@@ -60,7 +60,19 @@ impl Operator {
 
 #[cfg(test)]
 mod tests {
-    use super::{Operator::*, Type::*};
+    use super::{Literal, Operator::*, Type::*};
+
+    #[test]
+    fn literal_result_types_have_distinct_source_names() {
+        for (value, result, name) in [
+            (Literal::Int32(1), Int32, "int32"),
+            (Literal::Int64(1), Int64, "int64"),
+            (Literal::Bool(true), Bool, "bool"),
+        ] {
+            assert_eq!(value.ty(), result);
+            assert_eq!(result.to_string(), name);
+        }
+    }
 
     #[test]
     fn operator_results_preserve_width_or_produce_bool() {

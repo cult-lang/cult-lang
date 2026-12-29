@@ -1,0 +1,2 @@
+fn answer() -> int32 { int32(42) }
+whisper(answer());

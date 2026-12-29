@@ -1,5 +1,6 @@
 use crate::diagnostic::{Diagnostic, Error};
-use crate::parser::{Expr, ExprKind, Statement};
+use crate::parser::{DeclKind, Expr, ExprKind, Name, Statement};
+use crate::source::Span;
 use crate::types::{Literal, Operator, Type};
 use std::collections::HashMap;
 
@@ -8,6 +9,7 @@ use std::collections::HashMap;
 pub enum Op {
     Literal(Literal),
     Read(u32),
+    Call(u32),
     Binary(Operator, Type),
     If(Type),
     Else,
@@ -17,19 +19,38 @@ pub enum Op {
 }
 
 #[derive(Debug)]
+pub struct Function {
+    pub result: Type,
+    pub ops: Vec<Op>,
+}
+
+#[derive(Debug, Default)]
 pub struct Program {
     pub locals: Vec<Type>,
     pub ops: Vec<Op>,
+    pub functions: Vec<Function>,
+}
+
+// Locals and functions have independent, source-ordered indices.
+#[derive(Clone, Copy)]
+enum Binding {
+    Constant(u32),
+    Function(u32),
+}
+
+struct Scope<'a> {
+    names: &'a HashMap<&'a str, (Binding, Type)>,
+    in_function: bool,
 }
 
 pub fn analyze(statements: &[Statement]) -> Result<Program, Vec<Diagnostic>> {
     let mut names = HashMap::new();
     let mut declarations = Vec::new();
-    let mut locals = Vec::new();
-    let mut ops = Vec::new();
+    let mut program = Program::default();
     for statement in statements {
         match statement {
-            Statement::Const {
+            Statement::Declaration {
+                kind,
                 name,
                 ty,
                 value,
@@ -41,83 +62,148 @@ pub fn analyze(statements: &[Statement]) -> Result<Program, Vec<Diagnostic>> {
                         error: Error::Duplicate(name.text.into()),
                     }]);
                 }
-                // Resolve first: the new name isn't visible in its own initializer.
-                let found = resolve(value, &names, &mut ops).map_err(|e| vec![e])?;
-                if found != *ty {
+                // Resolve before insertion, including bodies that may be unused.
+                let scope = Scope {
+                    names: &names,
+                    in_function: *kind == DeclKind::Function,
+                };
+                let mut body = Vec::new();
+                let ops = if scope.in_function {
+                    &mut body
+                } else {
+                    &mut program.ops
+                };
+                let found = resolve(value, &scope, ops).map_err(|e| vec![e])?;
+                let expected = *ty;
+                if found != expected {
                     return Err(vec![Diagnostic {
                         span: value.span,
-                        error: Error::DeclarationMismatch {
-                            expected: *ty,
-                            found,
+                        error: match kind {
+                            DeclKind::Const => Error::DeclarationMismatch { expected, found },
+                            DeclKind::Function => Error::ReturnMismatch { expected, found },
                         },
                     }]);
                 }
-                let local = declarations.len() as u32;
-                declarations.push((*name, *span));
-                locals.push(*ty);
-                names.insert(name.text, (local, *ty));
-                ops.push(Op::Bind(local));
+                let binding = match kind {
+                    DeclKind::Const => {
+                        let local = program.locals.len() as u32;
+                        program.locals.push(*ty);
+                        program.ops.push(Op::Bind(local));
+                        Binding::Constant(local)
+                    }
+                    DeclKind::Function => {
+                        let index = program.functions.len() as u32;
+                        program.functions.push(Function {
+                            result: *ty,
+                            ops: body,
+                        });
+                        Binding::Function(index)
+                    }
+                };
+                declarations.push((*name, *span, binding));
+                names.insert(name.text, (binding, *ty));
             }
             Statement::Whisper(value) => {
-                let ty = resolve(value, &names, &mut ops).map_err(|e| vec![e])?;
-                ops.push(Op::Whisper(ty));
+                let scope = Scope {
+                    names: &names,
+                    in_function: false,
+                };
+                let ty = resolve(value, &scope, &mut program.ops).map_err(|e| vec![e])?;
+                program.ops.push(Op::Whisper(ty));
             }
         }
     }
 
-    // Each statement ends in Bind or Whisper. Walking backwards, only propagate
-    // reads from values that reach an output, including conditions and both arms.
-    let mut used = vec![false; declarations.len()];
+    let errors = unused(&program, declarations);
+    if errors.is_empty() {
+        Ok(program)
+    } else {
+        Err(errors)
+    }
+}
+
+fn unused(program: &Program, declarations: Vec<(Name, Span, Binding)>) -> Vec<Diagnostic> {
+    // Each statement in main ends in Bind or Whisper. Propagate dependencies
+    // through live expressions only, including conditions and both arms.
+    let mut used = vec![false; program.locals.len()];
+    let mut called = vec![false; program.functions.len()];
     let mut needed = false;
-    for op in ops.iter().rev() {
+    for op in program.ops.iter().rev() {
         match *op {
             Op::Whisper(_) => needed = true,
             Op::Bind(i) => needed = used[i as usize],
             Op::Read(i) if needed => used[i as usize] = true,
+            Op::Call(i) if needed => called[i as usize] = true,
             _ => {}
         }
     }
-    let mut errors = Vec::new();
-    for ((name, span), used) in declarations.iter().zip(used) {
-        if !used {
-            errors.push(Diagnostic {
-                span: name.span,
-                error: Error::Unused {
-                    name: name.text.into(),
-                    declaration: *span,
-                },
-            });
+    // Bodies can only depend on earlier functions, so one reverse pass suffices.
+    for (i, function) in program.functions.iter().enumerate().rev() {
+        if !called[i] {
+            continue;
+        }
+        for op in &function.ops {
+            if let Op::Call(callee) = *op {
+                called[callee as usize] = true;
+            }
         }
     }
-    if !errors.is_empty() {
-        return Err(errors);
+    let mut errors = Vec::new();
+    for (name, declaration, binding) in declarations {
+        let error = match binding {
+            Binding::Constant(i) if !used[i as usize] => Error::Unused {
+                name: name.text.into(),
+                declaration,
+            },
+            Binding::Function(i) if !called[i as usize] => Error::UnusedFunction {
+                name: name.text.into(),
+                declaration,
+            },
+            _ => continue,
+        };
+        errors.push(Diagnostic {
+            span: name.span,
+            error,
+        });
     }
-    Ok(Program { locals, ops })
+    errors
 }
 
-type Names<'a> = HashMap<&'a str, (u32, Type)>;
-
-fn resolve(expr: &Expr, names: &Names, ops: &mut Vec<Op>) -> Result<Type, Diagnostic> {
+fn resolve(expr: &Expr, scope: &Scope, ops: &mut Vec<Op>) -> Result<Type, Diagnostic> {
     match &expr.kind {
         ExprKind::Literal(value) => {
             ops.push(Op::Literal(*value));
             Ok(value.ty())
         }
-        ExprKind::Name(name) => {
-            let Some(&(local, ty)) = names.get(name.text) else {
-                return Err(Diagnostic {
-                    span: name.span,
-                    error: Error::Undefined(name.text.into()),
-                });
+        ExprKind::Name(name) | ExprKind::Call(name) => {
+            let error = |kind: fn(String) -> Error| Diagnostic {
+                span: name.span,
+                error: kind(name.text.into()),
             };
-            ops.push(Op::Read(local));
+            let call = matches!(expr.kind, ExprKind::Call(_));
+            let Some(&(binding, ty)) = scope.names.get(name.text) else {
+                return Err(error(if call {
+                    Error::UndefinedFunction
+                } else {
+                    Error::Undefined
+                }));
+            };
+            ops.push(match (binding, call) {
+                (Binding::Constant(_), true) => return Err(error(Error::NotCallable)),
+                (Binding::Constant(_), false) if scope.in_function => {
+                    return Err(error(Error::Capture));
+                }
+                (Binding::Constant(i), false) => Op::Read(i),
+                (Binding::Function(_), false) => return Err(error(Error::FunctionValue)),
+                (Binding::Function(i), true) => Op::Call(i),
+            });
             Ok(ty)
         }
         ExprKind::Neg(value) => {
             // Reserve the left operand for 0 - value until we know its width.
             let zero = ops.len();
             ops.push(Op::Literal(Literal::Int32(0)));
-            let ty = resolve(value, names, ops)?;
+            let ty = resolve(value, scope, ops)?;
             match ty {
                 Type::Bool => {
                     return Err(Diagnostic {
@@ -132,18 +218,18 @@ fn resolve(expr: &Expr, names: &Names, ops: &mut Vec<Op>) -> Result<Type, Diagno
             Ok(ty)
         }
         ExprKind::Chain(first, rest) => {
-            let ty = resolve(first, names, ops)?;
+            let ty = resolve(first, scope, ops)?;
             for (op, rhs) in rest {
-                binary(first, ty, *op, rhs, names, ops)?;
+                binary(first, ty, *op, rhs, scope, ops)?;
             }
             Ok(ty)
         }
         ExprKind::Compare(left, op, right) => {
-            let ty = resolve(left, names, ops)?;
-            binary(left, ty, *op, right, names, ops)
+            let ty = resolve(left, scope, ops)?;
+            binary(left, ty, *op, right, scope, ops)
         }
         ExprKind::If(condition, yes, no) => {
-            let condition_ty = resolve(condition, names, ops)?;
+            let condition_ty = resolve(condition, scope, ops)?;
             if condition_ty != Type::Bool {
                 return Err(Diagnostic {
                     span: condition.span,
@@ -153,10 +239,10 @@ fn resolve(expr: &Expr, names: &Names, ops: &mut Vec<Op>) -> Result<Type, Diagno
             // Wasm needs the result type before the first arm.
             let header = ops.len();
             ops.push(Op::If(Type::Bool));
-            let expected = resolve(yes, names, ops)?;
+            let expected = resolve(yes, scope, ops)?;
             ops[header] = Op::If(expected);
             ops.push(Op::Else);
-            let found = resolve(no, names, ops)?;
+            let found = resolve(no, scope, ops)?;
             if expected != found {
                 return Err(Diagnostic {
                     span: no.span,
@@ -174,14 +260,14 @@ fn binary(
     expected: Type,
     op: Operator,
     right: &Expr,
-    names: &Names,
+    scope: &Scope,
     ops: &mut Vec<Op>,
 ) -> Result<Type, Diagnostic> {
     let result = op.result(expected).ok_or(Diagnostic {
         span: left.span,
         error: Error::ExpectedInteger,
     })?;
-    let found = resolve(right, names, ops)?;
+    let found = resolve(right, scope, ops)?;
     if found != expected {
         return Err(Diagnostic {
             span: right.span,
@@ -195,10 +281,126 @@ fn binary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{lexer, parser, source::Span};
+    use crate::{lexer, parser};
 
     fn check(source: &str) -> Result<Program, Vec<Diagnostic>> {
         analyze(&parser::parse(&lexer::lex(source).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn calls_and_local_reads_use_independent_indices() {
+        use Op::*;
+        let p = check(
+            "fn first() -> int64 { int64(1) }
+             const a: int64 = first();
+             fn next() -> int64 { first() + first() }
+             const b: int64 = next() - a;
+             whisper(b);",
+        )
+        .unwrap();
+        assert_eq!(p.locals, [Type::Int64; 2]);
+        assert_eq!(p.functions.len(), 2);
+        assert_eq!(p.functions[1].result, Type::Int64);
+        assert_eq!(
+            p.functions[1].ops,
+            [Call(0), Call(0), Binary(Operator::Add, Type::Int64)]
+        );
+        assert_eq!(
+            p.ops,
+            [
+                Call(0),
+                Bind(0),
+                Call(1),
+                Read(0),
+                Binary(Operator::Sub, Type::Int64),
+                Bind(1),
+                Read(1),
+                Whisper(Type::Int64)
+            ]
+        );
+    }
+
+    #[test]
+    fn only_previous_functions_are_callable_and_constants_cannot_be_captured() {
+        for (source, error) in [
+            ("fn f()->bool{f()}", Error::UndefinedFunction("f".into())),
+            (
+                "fn g()->bool{f()} fn f()->bool{true}",
+                Error::UndefinedFunction("f".into()),
+            ),
+            (
+                "const x:bool=f(); fn f()->bool{true}",
+                Error::UndefinedFunction("f".into()),
+            ),
+            (
+                "fn f()->bool{true} fn f()->bool{false}",
+                Error::Duplicate("f".into()),
+            ),
+            (
+                "fn f()->bool{true} const f:bool=false;",
+                Error::Duplicate("f".into()),
+            ),
+            (
+                "const f:bool=true; fn f()->bool{false}",
+                Error::Duplicate("f".into()),
+            ),
+            (
+                "const f:bool=true; whisper(f());",
+                Error::NotCallable("f".into()),
+            ),
+            (
+                "fn f()->bool{true} whisper(f);",
+                Error::FunctionValue("f".into()),
+            ),
+            (
+                "const f:bool=true; fn g()->bool{if true {false} else {f}}",
+                Error::Capture("f".into()),
+            ),
+        ] {
+            let errors = check(source).unwrap_err();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].error, error, "{source}");
+            let span = errors[0].span;
+            assert_eq!(&source[span.start..span.end], "f");
+        }
+    }
+
+    #[test]
+    fn every_body_and_call_requires_an_exact_result_type_even_when_unused() {
+        for (found, value) in [
+            (Type::Int32, "int32(0)"),
+            (Type::Int64, "int64(0)"),
+            (Type::Bool, "false"),
+        ] {
+            for expected in [Type::Bool, Type::Int32, Type::Int64] {
+                let source = format!("fn f()->{found}{{{value}}} fn g()->{expected}{{f()}}");
+                if found == expected {
+                    check(&format!("{source} whisper(g());")).unwrap();
+                } else {
+                    let errors = check(&source).unwrap_err();
+                    assert_eq!(errors.len(), 1);
+                    assert_eq!(errors[0].error, Error::ReturnMismatch { expected, found });
+                    let span = errors[0].span;
+                    assert_eq!(&source[span.start..span.end], "f()");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn usage_reaches_both_arms_but_skips_dead_functions_and_initializers() {
+        let source = "fn yes()->bool{true} fn no()->bool{false}
+                      fn dead()->bool{no()} const a:bool=dead();
+                      fn both()->bool{if true {yes()} else {no()}}
+                      fn _other()->bool{yes()} const b:bool=both(); whisper(b);";
+        let errors = check(source).unwrap_err();
+        let names = errors
+            .iter()
+            .map(|d| &source[d.span.start..d.span.end])
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["dead", "a", "_other"]);
+        assert!(matches!(errors[0].error, Error::UnusedFunction { .. }));
+        assert!(matches!(errors[1].error, Error::Unused { .. }));
     }
 
     #[test]

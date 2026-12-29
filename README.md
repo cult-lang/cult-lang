@@ -13,6 +13,19 @@ whisper(answer);
 whisper(ready);
 ```
 
+[Functions](examples/answer.cult) take no arguments and require an explicit
+return type. The body is one pure expression. Omit the semicolon after both
+the expression and the closing brace:
+
+```cult
+fn answer() -> int32 { int32(42) }
+whisper(answer());
+```
+
+Call earlier functions from other functions, constant initializers or
+`whisper`. Constants and functions share one namespace. A function cannot
+read top-level constants. Calls always require `()`.
+
 **Breaking change:** Cult has no inferred types. The old prototype's
 `const n = 12;` and `whisper(12);` are errors. Write `const n: int32 = int32(12);`
 and `whisper(int32(12));`. Neither `const n = int32(12);` nor
@@ -33,9 +46,12 @@ target/debug/cult build examples/hello.cult
 node examples/run.mjs examples/hello.wasm
 target/debug/cult build examples/typed.cult
 node examples/run.mjs examples/typed.wasm
+target/debug/cult build examples/answer.cult
+node examples/run.mjs examples/answer.wasm
 ```
 
 [hello.cult](examples/hello.cult) prints `12` (**75 bytes** of Wasm).
+`answer.cult` prints `42` (**69 bytes**).
 `typed.cult` prints the following (**135 bytes**). Adding one to the largest
 `int64` wraps to the smallest `int64`.
 
@@ -76,7 +92,7 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0002 | Invalid character |
 | E0003 | Unexpected token or end of file |
 | E0004 | Undefined name, including use before declaration or self-reference |
-| E0005 | Duplicate constant |
+| E0005 | Duplicate constant or function name |
 | E0006 | Malformed decimal literal, e.g. `12x` |
 | E0007 | Literal outside the signed range of its explicit width |
 | E0008 | Excessive expression nesting |
@@ -92,9 +108,18 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0018 | Mismatched branch types |
 | E0019 | Missing `else` |
 | E0020 | `bool` used as a literal constructor |
+| E0021 | Unused function |
+| E0022 | Missing `->` return annotation |
+| E0023 | Body differs from declared return type |
+| E0024 | Constant called as a function |
+| E0025 | Function used as a value |
+| E0026 | Function reads a top-level constant |
+| E0027 | Function parameters |
+| E0028 | Arguments to a parameterless function |
 
-`cult fix` applies only to E0001. See the [unused constant rule](SPEC.md#statements-and-name-scope)
-for how the compiler determines which declarations to keep.
+`cult fix` removes unused functions and constants together (E0021 and E0001).
+It keeps every dependency of `whisper`, including calls in both branches
+of an `if`. [Other errors block edits](SPEC.md#compiler-limits-and-diagnostics).
 
 ## Compiler and host
 
@@ -109,8 +134,9 @@ for how the compiler determines which declarations to keep.
 | [fix](src/fix.rs) | Apply safe declaration deletions using their original spans. |
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
 
-The encoder groups locals by Wasm type, uses native arithmetic and signed
-ordering, and emits `if` blocks with a result type. The [Node adapter](examples/run.mjs)
+The encoder emits direct calls to private functions, groups locals by Wasm
+type, uses native arithmetic and signed ordering, and emits `if` blocks
+with a result type. The [Node adapter](examples/run.mjs)
 implements the [host ABI](SPEC.md#webassembly-host-abi) and calls `main`.
 It prints `int32` as a signed `Number`, `int64` as a full decimal `BigInt`
 via `toString()`, and `bool` as `false` or `true`.
@@ -138,7 +164,9 @@ modules, inspect imports and exports, call `main` and capture output.
 ## Later
 
 [BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and possible
-future milestones. Functions, loops and pointers are outside this version. Typed errors today
-are compiler diagnostics. For future Cult programs, a `Result`-like sum type
+future milestones. Next for functions: explicitly typed parameters and
+argument checking, then local bindings. Loops and pointers are outside this
+version. Typed errors today are compiler diagnostics. For future Cult
+programs, a `Result`-like sum type
 with explicit propagation could carry typed failures without repeated Go-style
 `if err != nil` checks. Error values and propagation syntax remain unimplemented.
