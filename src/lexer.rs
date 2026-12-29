@@ -11,6 +11,7 @@ pub enum Kind<'a> {
     Type(Type),
     Bool(bool),
     Compare(Operator),
+    Arrow,
     Name(&'a str),
     Integer(&'a str),
     Symbol(char),
@@ -33,6 +34,10 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
         };
         let kind = match c {
             c if c.is_ascii_whitespace() => continue,
+            '-' if chars.next_if(|&(_, next)| next == '>').is_some() => {
+                span.end += 1;
+                Kind::Arrow
+            }
             '=' | '!' | '<' | '>' if chars.next_if(|&(_, next)| next == '=').is_some() => {
                 span.end += 1;
                 Kind::Compare(match c {
@@ -133,6 +138,26 @@ mod tests {
             ]
         );
         assert_eq!(tokens[10].span, Span { start: 27, end: 34 });
+    }
+
+    #[test]
+    fn arrow_requires_adjacent_characters_and_fn_is_contextual() {
+        let tokens = lex("fn fn2()->int32 - >").unwrap();
+        assert_eq!(tokens[4].span, Span { start: 8, end: 10 });
+        assert_eq!(
+            tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            [
+                Name("fn"),
+                Name("fn2"),
+                Symbol('('),
+                Symbol(')'),
+                Arrow,
+                Type(crate::types::Type::Int32),
+                Symbol('-'),
+                Compare(Operator::Gt),
+                Eof
+            ]
+        );
     }
 
     #[test]

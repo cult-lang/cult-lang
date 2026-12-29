@@ -73,6 +73,29 @@ fn examples_are_compact_deterministic_and_executable() {
             &["whisper_int64", "whisper_bool"],
             "-9223372036854775808\ntrue\n",
         ),
+        (
+            include_str!("../examples/answer.cult"),
+            69,
+            &["whisper"],
+            "42\n",
+        ),
+        (
+            "fn small() -> int32 { int32(21) }
+             const n: int32 = small() + small();
+             whisper(n);
+             fn ready() -> bool { small() > int32(0) }
+             fn wide() -> int64 { int64(9007199254740993) }
+             fn main() -> int64 {
+                 if ready() { if false { -wide() } else { wide() + int64(2) } } else { int64(0) }
+             }
+             const result: int64 = main();
+             whisper(ready());
+             whisper(result);
+             whisper(-small());",
+            196,
+            &["whisper", "whisper_bool", "whisper_int64"],
+            "42\ntrue\n9007199254740995\n-21\n",
+        ),
     ] {
         let case = Case::new(source);
         case.cult(&["check", "main.cult"], 0);
@@ -84,6 +107,35 @@ fn examples_are_compact_deterministic_and_executable() {
         assert_eq!(module, fs::read(case.0.join("again.wasm")).unwrap());
         assert_eq!(case.execute(imports), expected);
     }
+}
+
+#[test]
+fn contextual_fn_preserves_previous_constant_programs() {
+    let case = Case::new("const fn: bool = true; whisper(fn);");
+    case.cult(&["build", "main.cult"], 0);
+    let original = fs::read(case.0.join("main.wasm")).unwrap();
+    fs::write(
+        case.0.join("main.cult"),
+        "const x: bool = true; whisper(x);",
+    )
+    .unwrap();
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(fs::read(case.0.join("main.wasm")).unwrap(), original);
+}
+
+#[test]
+fn multibyte_function_counts_and_call_indices() {
+    let mut source = String::from("fn f0() -> int64 { int64(0) }\n");
+    for i in 1..=130 {
+        source.push_str(&format!(
+            "fn f{i}() -> int64 {{ f{}() + int64(1) }}\n",
+            i - 1
+        ));
+    }
+    source.push_str("whisper(f130() == int64(130));");
+    let case = Case::new(&source);
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper_bool"]), "true\n");
 }
 
 #[test]
@@ -314,6 +366,26 @@ fn invalid_programs_are_never_fixed_or_built() {
         ("whisper(if true { x } else { false });", "E0018", 30),
         ("whisper(if true { x });", "E0019", 22),
         ("whisper(bool(1));", "E0020", 9),
+        ("fn f()->bool{true};", "E0003", 19),
+        ("fn f()->bool{true;}", "E0003", 18),
+        ("fn f()->bool{const y:bool=true; y}", "E0003", 14),
+        ("fn f()->bool{whisper(true);}", "E0003", 14),
+        ("fn f()->bool{fn g()->bool{true}}", "E0003", 17),
+        ("export fn f()->bool{true}", "E0003", 1),
+        ("fn f()->bool{f()}", "E0004", 14),
+        ("fn f()->bool{g()} fn g()->bool{true}", "E0004", 14),
+        ("whisper(f()); fn f()->bool{true}", "E0004", 9),
+        ("fn x()->bool{true}", "E0005", 4),
+        ("fn f()->int16{int32(1)}", "E0010", 9),
+        ("fn f()->int32{1}", "E0011", 15),
+        ("fn f()->bool{if true {true} else {int32(0)}}", "E0018", 35),
+        ("fn f(){true}", "E0022", 7),
+        ("fn f()->bool{int32(1)}", "E0023", 14),
+        ("whisper(x());", "E0024", 9),
+        ("fn f()->bool{true} whisper(f);", "E0025", 28),
+        ("fn f()->int32{x}", "E0026", 15),
+        ("fn f(n:int32)->int32{n}", "E0027", 6),
+        ("fn f()->int32{int32(1)} whisper(f(x));", "E0028", 35),
     ] {
         let source = format!("const x:int32=int32(1);\n{bad}");
         let case = Case::new(&source);
@@ -371,6 +443,35 @@ fn fix_keeps_transitive_condition_and_branch_dependencies() {
     }
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_int64"]), "3\n");
+}
+
+#[test]
+fn fix_removes_dead_calls_and_constants_together_and_keeps_shared_dependencies() {
+    let live = "fn flag()->bool{false}\r\nfn a()->int32{int32(1)}\r\nfn b()->int32{int32(2)}\r\n\
+                fn choose()->int32{if flag() {a()} else {b()}}\r\nconst n:int32=choose();\r\n";
+    let dead = "fn leaf()->int32{int32(3)}\r\n  fn unused()->int32{\r\n    leaf()+a()\r\n  }\r\n\
+                const x:int32=unused();\r\nconst y:int32=n+x;\r\n";
+    let case = Case::new(&format!("{live}{dead}whisper(n);"));
+    let errors = case.cult(&["build", "main.cult"], 1);
+    assert!(!case.0.join("main.wasm").exists());
+    assert_eq!(
+        errors
+            .lines()
+            .filter(|s| s.starts_with("error["))
+            .collect::<Vec<_>>(),
+        [
+            "error[E0021]: unused function `leaf`",
+            "error[E0021]: unused function `unused`",
+            "error[E0001]: unused constant `x`",
+            "error[E0001]: unused constant `y`",
+        ]
+    );
+    for _ in 0..2 {
+        case.cult(&["fix", "main.cult"], 0);
+        assert_eq!(case.source(), format!("{live}whisper(n);"));
+    }
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper"]), "2\n");
 }
 
 #[test]
