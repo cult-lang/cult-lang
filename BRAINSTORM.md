@@ -82,3 +82,16 @@ Automatic fixes must be deterministic, behavior-preserving, and idempotent: runn
 - Should exports count as used even without internal references? Should `_` or an underscore prefix mark intentionally unused bindings?
 - Who owns allocated memory, who frees it, and which lifetime errors can the compiler detect?
 - How should composition read in source, and which closure environments may outlive their enclosing function?
+
+## Future direction: architecture-driven development
+
+Inspired by the Bindr concept, `cult draw` would launch a visual editor for diagramming service boundaries and connections, typed input and output contracts, databases and their schemas, and queues and their message contracts. This is future tooling, outside the v0.1 language and runtime.
+
+The editor would save the architecture as a machine-readable source of truth. As you edit the diagram, each change would create implementation tasks for an AI agent to work on as you go.
+
+Generate deterministic contract and integration tests directly from the architecture, independently of the agent’s implementation. For example, an order service could specify these expectations:
+
+- **Contract:** An order with quantity `0` returns a validation error.
+- **Integration:** Given an empty database and queue, placing one valid order creates exactly one order row and publishes exactly one `OrderCreated` message with the same order ID.
+
+Run the tests whenever the architecture or implementation changes. Use failures to guide the agent’s next edits. Keep inputs and expected outcomes explicit and runs reproducible. Passing tests provide evidence for the specified cases, not formal proof of correctness.
