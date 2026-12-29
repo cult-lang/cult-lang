@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Only language milestone 1 is implemented in this PR.
+The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 and 2 are implemented. Milestone 3 is next.
 
 ## Agreed goals
 
@@ -78,9 +78,9 @@ Build the language first, in small, independently testable PRs. The goal is to c
 
 For every milestone, update the specification, add unit tests for each affected compiler stage and exercise the change end to end. Include invalid inputs, source diagnostics and fix safety. Validate and execute generated Wasm, compare repeated builds byte for byte and track size on small examples.
 
-1. **Parameterless functions (implemented in this PR).** Require an explicit return type and one pure expression. Call earlier functions directly. See the [scope rules](SPEC.md#statements-and-name-scope) and [answer.cult](examples/answer.cult), which prints `42` in 69 bytes of Wasm.
-2. **Typed parameters (next).** Require each parameter's type. Check argument count, order and exact types at every call.
-3. **Local constants and lexical scope.** Require explicit types, define visibility within blocks and reject out-of-scope reads.
+1. **Parameterless functions (implemented).** Require an explicit return type and one pure expression. Call earlier functions directly. See the [scope rules](SPEC.md#statements-and-name-scope) and [answer.cult](examples/answer.cult), which prints `42` in 69 bytes of Wasm.
+2. **Typed parameters (implemented).** Require each parameter's type. Check argument count, order and exact types at every call. See [add.cult](examples/add.cult), which prints `30` in 78 bytes of Wasm.
+3. **Local constants and lexical scope (next).** Require explicit types, define visibility within blocks and reject out-of-scope reads.
 4. **No-result functions and statement sequences.** Specify an explicit `unit` or equivalent no-result type and multi-statement bodies. Check evaluation order and the declared result.
 5. **Typed effects.** Require explicit effect declarations and reject undeclared effects through chains of calls. Establish these checks before adding general host imports.
 6. **Explicit Wasm exports.** Let a program expose a typed entry point and callbacks. Verify their names and signatures and keep other functions private.

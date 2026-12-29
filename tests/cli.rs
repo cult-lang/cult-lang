@@ -80,6 +80,12 @@ fn examples_are_compact_deterministic_and_executable() {
             "42\n",
         ),
         (
+            include_str!("../examples/add.cult"),
+            78,
+            &["whisper"],
+            "30\n",
+        ),
+        (
             "func small() -> int32 { int32(21) }
              const n: int32 = small() + small();
              whisper(n);
@@ -140,6 +146,60 @@ fn contextual_fn_preserves_previous_constant_programs() {
         assert_eq!(fs::read(case.0.join("main.wasm")).unwrap(), original);
         assert_eq!(case.execute(&["whisper_bool"]), "true\n");
     }
+}
+
+#[test]
+fn mixed_arguments_preserve_order_types_and_caller_bindings() {
+    let case = Case::new(
+        "func sub(a:int32,b:int32)->int32 { a-b }
+         func same(a:bool,b:bool)->bool { a==b }
+         func pick(x:int64,flag:bool,y:int64,n:int32)->int64 {
+             if same(flag,n<int32(0)) { x-y } else { y-x }
+         }
+         func zero()->int32 { int32(0) }
+         func wrap(x:int64,n:int32)->int64 {
+             pick(x, sub(n,zero())>=int32(0), -int64(2), n)
+         }
+         const x:int64=int64(9007199254740993);
+         const flag:bool=same(true,sub(int32(8),int32(5))==int32(3));
+         const n:int32=sub(if flag {int32(10)} else {zero()}, -int32(3)+int32(1));
+         whisper(n);
+         whisper(pick(x,flag,int64(3),-n));
+         whisper(wrap(if same(flag,false) {int64(0)} else {x}, n));
+         whisper(same(flag,sub(n,n)==zero()));",
+    );
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(
+        case.execute(&["whisper", "whisper_int64", "whisper_bool"]),
+        "12\n9007199254740990\n-9007199254740995\ntrue\n"
+    );
+}
+
+#[test]
+fn large_argument_lists_and_distinct_signatures_execute_deterministically() {
+    let mut source = String::new();
+    let mut expected = String::new();
+    let mut params = Vec::new();
+    let mut args = Vec::new();
+    let mut names = Vec::new();
+    for n in 1..=258 {
+        params.push(format!("p{n}:int32"));
+        args.push(format!("int32({n})"));
+        names.push(format!("p{n}"));
+        source.push_str(&format!(
+            "func f{n}({})->int32{{{}}}\nwhisper(f{n}({}));\n",
+            params.join(","),
+            names.join("+"),
+            args.join(",")
+        ));
+        expected.push_str(&format!("{}\n", n * (n + 1) / 2));
+    }
+    let case = Case::new(&source);
+    case.cult(&["build", "main.cult"], 0);
+    let module = fs::read(case.0.join("main.wasm")).unwrap();
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(fs::read(case.0.join("main.wasm")).unwrap(), module);
+    assert_eq!(case.execute(&["whisper"]), expected);
 }
 
 #[test]
@@ -361,6 +421,11 @@ fn a_type_error_in_an_unselected_arm_blocks_fix_and_highlights_that_arm() {
 #[test]
 fn invalid_programs_are_never_fixed_or_built() {
     let nested = format!("whisper({}true{});", "(".repeat(65), ")".repeat(65));
+    let calls = format!(
+        "whisper({}true{});",
+        "f(".repeat(10_000),
+        ")".repeat(10_000)
+    );
     for (bad, code, column) in [
         ("whisper(int32(1) * int32(2));", "E0002", 18),
         ("whisper(true)", "E0003", 14),
@@ -371,6 +436,7 @@ fn invalid_programs_are_never_fixed_or_built() {
         ("whisper(int32(-2147483649));", "E0007", 15),
         ("whisper(int64(9223372036854775808));", "E0007", 15),
         (nested.as_str(), "E0008", 74),
+        (calls.as_str(), "E0008", 139),
         ("const y = int64(1);", "E0009", 9),
         ("const y: i64 = int64(1);", "E0010", 10),
         ("whisper(int128(1));", "E0010", 9),
@@ -407,8 +473,58 @@ fn invalid_programs_are_never_fixed_or_built() {
         ("whisper(x());", "E0024", 9),
         ("func f()->bool{true} whisper(f);", "E0025", 30),
         ("func f()->int32{x}", "E0026", 17),
-        ("func f(n:int32)->int32{n}", "E0027", 8),
-        ("func f()->int32{int32(1)} whisper(f(x));", "E0028", 37),
+        ("func f(n:bool,)->bool{n}", "E0003", 14),
+        ("func f(n:bool)->bool{n} whisper(f(true,));", "E0003", 39),
+        ("func f(n:bool)->bool{n=false}", "E0003", 23),
+        ("func f(n:bool)->bool{n} whisper(n);", "E0004", 33),
+        ("func f(n:bool)->bool{n} func g()->bool{n}", "E0004", 40),
+        ("func f(n:bool)->bool{if true{true}else{f(n)}}", "E0004", 40),
+        (
+            "func f(n:bool)->bool{g(n)} func g(n:bool)->bool{n}",
+            "E0004",
+            22,
+        ),
+        ("func f(n:i64)->int32{n}", "E0010", 10),
+        ("whisper(i64(1));", "E0010", 9),
+        ("func f(n:int32)->int32{n} whisper(f(1));", "E0011", 37),
+        ("func f(n:int32)->int32{n} whisper(f(-2));", "E0011", 37),
+        (
+            "func f(n:int32)->int32{n} whisper(f(int32(x)));",
+            "E0012",
+            43,
+        ),
+        (
+            "func f()->bool{true} func g(f:bool)->bool{f()}",
+            "E0024",
+            43,
+        ),
+        ("func f(n:bool)->bool{n} func g()->bool{f(x)}", "E0026", 42),
+        ("func f(n)->int32{n}", "E0029", 9),
+        ("func f(n:int32,n:bool)->bool{n}", "E0030", 16),
+        ("func f()->int32{int32(1)} whisper(f(x));", "E0031", 35),
+        ("func f(n:int32)->int32{n} whisper(f());", "E0031", 35),
+        (
+            "func f(n:bool)->bool{n} whisper(f(true,false));",
+            "E0031",
+            33,
+        ),
+        (
+            "func f(a:bool)->bool{a} func g()->bool{if false{f()}else{true}}",
+            "E0031",
+            49,
+        ),
+        ("func f(n:bool)->bool{n} whisper(f(x));", "E0032", 35),
+        ("func f(n:int32)->int32{n} whisper(f(true));", "E0032", 37),
+        (
+            "func f(n:int32)->int32{n} whisper(f(int64(1)));",
+            "E0032",
+            37,
+        ),
+        (
+            "func f(x:bool)->bool{x} func g()->bool{if true{true}else{f(int32(1))}}",
+            "E0032",
+            60,
+        ),
     ] {
         let source = format!("const x:int32=int32(1);\n{bad}");
         let case = Case::new(&source);
@@ -431,6 +547,48 @@ fn invalid_programs_are_never_fixed_or_built() {
             assert!(!case.0.join("main.wasm").exists());
         }
     }
+}
+
+#[test]
+fn unused_parameters_block_all_edits_even_in_dead_functions() {
+    for call in ["", "whisper(f(true, false));"] {
+        let source = format!("const dead:bool=true;\nfunc f(x:bool,_y:bool)->bool{{x}}\n{call}");
+        let case = Case::new(&source);
+        let output = case.0.join("main.wasm");
+        fs::write(&output, b"original").unwrap();
+        let errors = case.cult(&["check", "main.cult"], 1);
+        assert!(errors.contains("error[E0001]"));
+        assert_eq!(errors.contains("error[E0021]"), call.is_empty());
+        assert!(errors.ends_with(concat!(
+            "error[E0033]: unused parameter `_y`\n",
+            " --> main.cult:2:15\n",
+            "  |\n",
+            "2 | func f(x:bool,_y:bool)->bool{x}\n",
+            "  |               ^^\n",
+            "  = help: use the parameter in the body or update the declaration and all calls manually\n",
+        )), "{errors}");
+        assert_eq!(case.cult(&["build", "main.cult"], 1), errors);
+        assert_eq!(case.cult(&["fix", "main.cult"], 1), errors);
+        assert_eq!(case.source(), source);
+        assert_eq!(fs::read(output).unwrap(), b"original");
+    }
+}
+
+#[test]
+fn fix_preserves_live_argument_reads_and_nested_calls_in_both_branches() {
+    let live = "func id(n:int32)->int32{n}\nfunc a()->int32{int32(3)}\n\
+                func b()->int32{int32(5)}\nfunc choose(flag:bool)->int32{id(if flag{a()}else{b()})}\n\
+                const flag:bool=false;\nconst fallback:int32=int32(9);\n";
+    let dead = "func old()->int32{int32(1)}\nfunc g(x:int32)->int32{id(old()+x)}\n\
+                const extra:int32=id(a());\nconst unused:int32=g(id(extra));\n";
+    let output = "whisper(id(if true{choose(flag)}else{fallback}));";
+    let case = Case::new(&format!("{live}{dead}{output}"));
+    for _ in 0..2 {
+        case.cult(&["fix", "main.cult"], 0);
+        assert_eq!(case.source(), format!("{live}{output}"));
+    }
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper"]), "5\n");
 }
 
 #[test]
