@@ -5,6 +5,7 @@ use crate::types::{Literal, Operator};
 pub const BUDGET: usize = 1_000_000;
 const MAX_CALLS: usize = 64;
 
+/// One stack component. A closure is a function ID followed by its environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     Scalar(Literal),
@@ -16,7 +17,7 @@ pub fn evaluate(
     locals: usize,
     functions: &[Function],
     fuel: &mut usize,
-) -> Option<Value> {
+) -> Option<Vec<Value>> {
     frame(ops, locals, &[], functions, fuel, 0)
 }
 
@@ -27,7 +28,7 @@ fn frame(
     functions: &[Function],
     fuel: &mut usize,
     depth: usize,
-) -> Option<Value> {
+) -> Option<Vec<Value>> {
     if depth > MAX_CALLS {
         return None;
     }
@@ -37,8 +38,11 @@ fn frame(
     let mut stack = Vec::new();
     let mut call = |i: u32, stack: &mut Vec<Value>| {
         let f = &functions[i as usize];
-        f.signature.result.as_ref()?;
-        let base = stack.len() - f.signature.params.len();
+        let ty = f.signature.result.as_ref()?;
+        // The call operation pays for one result. Charge the additional
+        // components copied back to the caller, even through relay calls.
+        *fuel = fuel.checked_sub(ty.captures().len())?;
+        let base = stack.len() - f.signature.inputs().count();
         let result = frame(
             &f.ops,
             f.locals.len(),
@@ -48,7 +52,8 @@ fn frame(
             depth + 1,
         )?;
         stack.truncate(base);
-        stack.push(result);
+        debug_assert_eq!(result.len(), ty.width() as usize);
+        stack.extend(result);
         Some(())
     };
     let mut skip = 0;
@@ -94,8 +99,7 @@ fn frame(
             Op::Whisper(_) => return None,
         }
     }
-    debug_assert_eq!(stack.len(), 1);
-    stack.pop()
+    Some(stack)
 }
 
 fn binary(op: Operator, left: Literal, right: Literal) -> Literal {
@@ -139,6 +143,54 @@ mod tests {
     use crate::types::{Literal::*, Type};
 
     #[test]
+    fn nested_closure_calls_share_the_global_depth_limit() {
+        let mut body = "x".to_string();
+        for depth in 1..=64 {
+            body = format!(
+                "const c:closure(bool)func()->bool=closure(x:bool)func()->bool{{{body}}};invoke(c)"
+            );
+            if depth >= 63 {
+                let src = format!(
+                    "func run(x:bool)->bool{{{body}}}
+                    const ok:bool=run(true);func main()->unit{{whisper(ok);}}"
+                );
+                if depth == 63 {
+                    check(&src).unwrap();
+                } else {
+                    assert_eq!(check(&src).unwrap_err()[0].error, Error::GlobalLimit);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closure_results_charge_for_each_component_and_preserve_function_ids() {
+        let p = check(
+            "func make(x:int64,b:bool)->closure(int64,bool)func()->int64{
+                            closure(x:int64,b:bool)func()->int64{if b{x}else{-x}}
+                       }
+                       const chosen:closure(int64,bool)func()->int64=make(int64(42),false);
+                       const folded:int64=invoke(chosen);
+                       func main()->unit{whisper(folded);whisper(invoke(make(int64(42),false)));}",
+        )
+        .unwrap();
+        assert_eq!(p.main.ops[0], Op::Literal(Int64(-42)));
+        let init = &p.main.ops[2..5];
+        let mut fuel = 7;
+        assert_eq!(evaluate(init, 0, &p.functions, &mut fuel), None);
+        let mut fuel = 8;
+        assert_eq!(
+            evaluate(init, 0, &p.functions, &mut fuel),
+            Some(vec![
+                Value::Function(1),
+                Value::Scalar(Int64(42)),
+                Value::Scalar(Bool(false))
+            ])
+        );
+        assert_eq!(fuel, 0);
+    }
+
+    #[test]
     fn callable_globals_fold_to_function_ids_and_pure_results() {
         let p = check(
             "func inc(x:int64)->int64{x+int64(1)}
@@ -167,7 +219,7 @@ mod tests {
         let mut fuel = 3;
         assert_eq!(
             evaluate(init, 0, &p.functions, &mut fuel),
-            Some(Value::Scalar(Bool(true)))
+            Some(vec![Value::Scalar(Bool(true))])
         );
         assert_eq!(fuel, 0);
         // A self-reference cannot be written in Cult. Exercise the evaluator
@@ -274,7 +326,7 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(
                 evaluate(&one, 0, &[], &mut fuel),
-                Some(Value::Scalar(Bool(true)))
+                Some(vec![Value::Scalar(Bool(true))])
             );
         }
         assert_eq!(evaluate(&one, 0, &[], &mut fuel), None);

@@ -2,8 +2,8 @@
 
 This initial draft describes the language implemented by Cult 0.1.0. The last
 two sections describe the current compiler and WebAssembly host interface.
-See [BRAINSTORM.md](BRAINSTORM.md) for proposals, including aggregate types,
-typed pointers and explicit-capture closures. Those features are outside this version.
+See [BRAINSTORM.md](BRAINSTORM.md) for proposals, including aggregate types
+and typed pointers. Those features are outside this version.
 
 An **expression** evaluates to a **relic** (a typed value). A `const` binds a
 name to a relic, and `whisper` sends a scalar to the host. For example, this valid
@@ -28,10 +28,11 @@ no comments.
 
 The lexer reads each maximal run of ASCII letters, digits and underscores as
 one word. A word starting with a digit must consist entirely of digits.
-Names are case-sensitive. The exact words `const`, `whisper`, `invoke`, `if`, `else`,
+Names are case-sensitive. The exact words `const`, `whisper`, `invoke`, `closure`, `if`, `else`,
 `int32`, `int64`, `bool`, `unit`, `true` and `false` are reserved. `relic` and `fn`
 are ordinary names. `func` introduces a function at the start of a file-scope declaration
-or a function type in an annotation. Elsewhere it is an ordinary name. The punctuation and operators below are
+or a function type in an annotation, and follows the capture list in a closure.
+Elsewhere it is an ordinary name. The punctuation and operators below are
 exhaustive. The arrow `->` and two-character comparisons are single tokens
 with no intervening whitespace. A lone `!` is invalid.
 
@@ -52,14 +53,17 @@ block       = "{" constant* expression "}"
 parameters  = parameter ("," parameter)*
 parameter   = name ":" type
 arguments   = expression ("," expression)*
-type        = "int32" | "int64" | "bool"
-            | "func" "(" types? ")" "->" type
+type        = component | "closure" "(" component ("," component)* ")" function
+component   = "int32" | "int64" | "bool" | function
+function    = "func" "(" types? ")" "->" type
+capture     = name ":" component
 types       = type ("," type)*
 expression  = sum (comparison sum)?
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum         = operand (("+" | "-") operand)*
 operand     = integer | "true" | "false" | name | name "(" arguments? ")"
             | "invoke" "(" expression ("," expression)* ")"
+            | "closure" "(" capture ("," capture)* ")" "func" "(" parameters? ")" "->" type block
             | "(" expression ")" | "-" operand
             | block | "if" expression block "else" block
 integer     = ("int32" | "int64") "(" "-"? digits ")"
@@ -79,6 +83,7 @@ There are no type aliases, casts or implicit conversions.
 | `int64` | `int64(123)`, `int64(-9223372036854775808)` | −9223372036854775808 through 9223372036854775807 |
 | `bool` | `true`, `false` | Exactly these two values |
 | `func(T1, ..., Tn) -> R` | A pure function name, e.g. `add` | Noncapturing functions of that signature |
+| `closure(C1, ..., Cm) func(T1, ..., Tn) -> R` | See [Closures](#closures) | Pure callable with an ordered inline environment |
 
 `true` and `false` are the only boolean literals. `bool` is a type name
 and cannot be used as a constructor.
@@ -99,7 +104,7 @@ An earlier pure function's bare name denotes the function itself. Reading it
 does not execute its body. Bind, pass, return or select these values using the
 same rules as other relics. A `unit` helper may accept function relics. Until
 effects are part of function types, `unit` functions (including `main`) cannot
-be used as relics. There are no anonymous functions, captures or recursive types.
+be used as relics. There are no recursive types.
 Operators, including equality, and `whisper` require scalar operands.
 
 The parentheses of an integer literal contain only an optional minus sign
@@ -107,6 +112,41 @@ and one sequence of decimal digits. Leading zeros are allowed. The signed
 literal must fit its width before any arithmetic takes place. For example,
 `int32(-2147483648)` is valid. In `-int32(2147483648)` the positive literal
 is already out of range before unary negation.
+
+### Closures
+
+```cult
+func make_adder(base: int32) -> closure(int32) func(int32) -> int32 {
+    closure(base: int32) func(n: int32) -> int32 { base + n }
+}
+
+func main() -> unit {
+    const add10: closure(int32) func(int32) -> int32 = make_adder(int32(10));
+    whisper(invoke(add10, int32(32)));
+}
+```
+
+This prints `42`. Creating a closure copies each listed binding by value in
+written order. The pure body runs when invoked. Each evaluation produces an
+independent value that can outlive the creating call. Use `invoke` with only
+the ordinary arguments. Closures can be constants, parameters, results and
+`if` values. Their types must agree on every capture type in order, every
+parameter type in order and the result type. Names, captured values and body
+identity play no part in type equality. A plain `func` has no environment.
+
+- List at least one capture. Each name must resolve to the nearest visible
+  local constant, parameter or capture of the enclosing body, with exactly
+  the declared type. Only scalars and plain `func` values can be captured.
+  A captured function may itself take or return closures. Capturing an
+  entire closure or taking a reference is unsupported.
+- Captures, ordinary parameters and outermost body locals share a scope.
+  Names must be unique there. Child blocks may shadow them. An outer local
+  or parameter cannot be read across a closure boundary without an explicit
+  capture, even if it shadows a global. A nested closure must capture such a
+  value through each intervening closure.
+- Earlier file-scope constants and pure functions are available directly
+  and cannot be listed as captures. A local binding of a plain function
+  value can be captured and called with `invoke`.
 
 ## Statements and name scope
 
@@ -123,8 +163,9 @@ an immutable value of the exact annotated type. The compiler evaluates
 each **global** constant once, in source order, using the checked pure
 operations. Global initializers support the full expression grammar,
 including earlier globals, pure function references, direct calls, `invoke`,
-local blocks and `if`. A callable global stores the selected function's identity
-in the compiler. A scalar produced by `invoke` is folded like any other scalar.
+local blocks, closures and `if`. A callable global stores the selected function's
+identity and any captured components in the compiler. A scalar produced by
+`invoke` is folded like any other scalar.
 Both arms are checked; only the selected arm is evaluated. The same signed
 wrapping rules apply at compile time and runtime. Functions may read earlier
 globals directly. No capture or runtime storage is needed.
@@ -177,7 +218,7 @@ the new `x` (6), and the subtraction reads the parameter again.
 
 ### Strict usage
 
-**Unused constants, functions and parameters are errors.** Start at `main`.
+**Unused constants, functions, parameters and captures are errors.** Start at `main`.
 In each reached unit function follow every `whisper` argument and every
 unit call, including its arguments. Follow each constant read to its initializer
 and each pure call **or function reference** to the function result, repeating
@@ -188,10 +229,12 @@ literal condition. For a block, start at its final expression. Follow a
 local initializer only when its binding is reached. Reads and calls in dead
 declarations alone never count. There is no exemption for `_` or `_` prefixes.
 
-Additionally, check each function's parameters and locals relative to its
-own result or call statements, even if the function is unused. This check
-cannot make a global or another function live. A parameter read only by
-an unused local is itself unused.
+A reached closure expression uses its listed outer bindings and the dependencies
+of its body result. Additionally, check each function's and closure's parameters,
+captures and locals relative to its own result or call statements, even if
+unused. This independent check cannot make an enclosing binding, a global
+or another function live. A parameter or capture read only by an unused
+local is itself unused.
 
 For example, this program is invalid. Both `a` and `b` are unused because
 the reference to `a` occurs only in the initializer of unused `b`:
@@ -297,24 +340,30 @@ The second table shows file-scope declarations. Where omitted, append
 
 The 0.1.0 parser allows 64 levels of recursive expression nesting (E0008).
 Grouping, unary negation, entering a call argument or `invoke` target, an
-explicit block operand or an `if` condition or branch each add one level.
-A function body starts at
+explicit block operand, a closure body or an `if` condition or branch each add one level.
+A named function body starts at
 depth zero. All initializers and the final expression in a block share its
 depth. Sibling arguments have the same depth. A flat chain of additions or
 subtractions adds none. Each type annotation independently permits up to 64
-nested `func` types along any path through parameters or results (E0008).
+nested callable types along any path through captures, parameters or results
+(E0008). A `closure(...) func(...) -> R` type counts as one level.
+Closures allow 1–256 captures. Signatures allow up to 1,000 parameter
+components including captures. Each Wasm function allows 50,000 total local
+slots including parameters and temporaries after flattening (E0008).
 
 Global evaluation permits 64 simultaneous pure calls, direct and indirect
 combined, excluding the initializer itself. A file shares a budget of 1,000,000 checked operations
 and local slots. Each initializer and each entered call charges its full
 operation count (including skipped branch instructions) plus its local slot
-count, including any temporary used to save an `invoke` target. Calls in
+count, including any temporary used to save an `invoke` target. Reads and
+stores count once per component, and returning a closure to a caller costs
+one additional unit per captured component copied back. Calls in
 skipped arms incur no callee cost. Exceeding either bound rejects the
 initializer with E0044. These limits do not apply to runtime calls.
 
 The compiler tokenizes the file, parses it, then checks names and types.
 It stops at the first error in these stages. On success it reports all
-unused constants (E0001), functions (E0021) and parameters (E0033) in
+unused constants (E0001), functions (E0021), parameters (E0033) and captures (E0050) in
 declaration order. Source diagnostics go to standard error with a stable
 [error code](README.md#diagnostics-and-fixes),
 one-based line and character column, highlighted source and help.
@@ -328,9 +377,9 @@ one-based line and character column, highlighted source and help.
   constants. Deleting an enclosing declaration
   also removes all declarations inside it. The compiler preserves shared
   dependencies and all `whisper` and unit call statements and rechecks before
-  saving in place. Unused unit helpers (also E0021), unused parameters and
+   saving in place. Unused unit helpers (also E0021), unused parameters, unused captures and
   all other errors block edits.
-  It never changes signatures or adds or removes arguments. Running it
+   It never rewrites signatures, capture lists or arguments. Running it
   again leaves the file unchanged.
 
 See the [CLI guide](README.md#try-it) for usage examples and exit codes.
@@ -349,10 +398,15 @@ just an empty `main` has no imports.
 | `int64` | `i64` | `env.whisper_int64: (i64) -> ()` |
 | `bool` | `i32`: `0` for `false`, `1` for `true` | `env.whisper_bool: (i32) -> ()` |
 | `func(...) -> R` | `i32` index in a private `funcref` table | None |
+| `closure(...) func(...) -> R` | `i32` table index followed by the ordered `i32`/`i64` capture components | None |
 
 Relics use these representations directly. Global reads become literal
 instructions. Local constants use Wasm locals in the enclosing function.
-Pure functions return one Wasm value and `unit` functions return none.
+Pure functions return all components of one source value; `unit` functions
+return none. Closure returns use Wasm multi-value signatures. A closure-valued
+`if` uses a signed type index for a no-parameter block with those same results.
+Each closure body becomes a private function taking its captured components
+first, then the flattened ordinary parameters.
 All helpers are private. Parameters occupy the first local indices
 in declaration order, starting at zero. Remaining locals are grouped by Wasm
 type (`i32`, then `i64`) with distinct slots for shadowed bindings.
@@ -366,8 +420,9 @@ function gets one dense slot in first-reference order across helper bodies
 and then `main`. An active element segment initializes those slots when
 present. References confined to folded initializers need no slot.
 `invoke` uses `call_indirect` with the lowered signature and table zero.
-For a nonempty argument list the compiler saves the target in a distinct
-typed local, evaluates the arguments and reloads the target above them.
+For a closure or a nonempty argument list the compiler saves the target
+components in distinct typed locals, loads any hidden capture arguments,
+evaluates the ordinary arguments and reloads the table index above them.
 There are no wrappers or argument arrays.
 
 General export and import declarations are future work. The
