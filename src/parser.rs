@@ -31,16 +31,27 @@ pub struct Block<'a> {
 }
 
 #[derive(Debug)]
-pub enum Statement<'a> {
+pub enum Item<'a> {
     Const(Constant<'a>),
     Function {
         name: Name<'a>,
         params: Vec<Parameter<'a>>,
-        ty: Type,
-        body: Block<'a>,
+        body: FunctionBody<'a>,
         span: Span,
     },
+}
+
+#[derive(Debug)]
+pub enum FunctionBody<'a> {
+    Scalar(Type, Block<'a>),
+    Unit(Vec<Statement<'a>>),
+}
+
+#[derive(Debug)]
+pub enum Statement<'a> {
+    Const(Constant<'a>),
     Whisper(Expr<'a>),
+    Call(Name<'a>, Vec<Expr<'a>>),
 }
 
 #[derive(Debug)]
@@ -62,13 +73,13 @@ pub enum ExprKind<'a> {
     If(Box<Expr<'a>>, Box<Block<'a>>, Box<Block<'a>>),
 }
 
-pub fn parse<'a>(tokens: &[Token<'a>]) -> Result<Vec<Statement<'a>>, Diagnostic> {
+pub fn parse<'a>(tokens: &[Token<'a>]) -> Result<Vec<Item<'a>>, Diagnostic> {
     let mut parser = Parser { tokens };
-    let mut statements = Vec::new();
+    let mut items = Vec::new();
     while parser.peek().kind != Kind::Eof {
-        statements.push(parser.statement()?);
+        items.push(parser.item()?);
     }
-    Ok(statements)
+    Ok(items)
 }
 
 struct Parser<'t, 'a> {
@@ -119,6 +130,9 @@ impl<'a> Parser<'_, 'a> {
     }
 
     fn ty(&mut self) -> Result<Type, Diagnostic> {
+        if self.peek().kind == Kind::Unit {
+            return Err(self.error(Error::UnitType));
+        }
         let Kind::Type(ty) = self.peek().kind else {
             return Err(self.error(Error::ExpectedType));
         };
@@ -162,9 +176,14 @@ impl<'a> Parser<'_, 'a> {
         Ok((items, self.expect(')')?))
     }
 
-    fn statement(&mut self) -> Result<Statement<'a>, Diagnostic> {
+    fn item(&mut self) -> Result<Item<'a>, Diagnostic> {
         match self.peek().kind {
-            Kind::Const => Ok(Statement::Const(self.constant(0)?)),
+            Kind::Const => self.constant(0).map(Item::Const).map_err(|mut diagnostic| {
+                if diagnostic.error == Error::StatementInExpression {
+                    diagnostic.error = Error::GlobalEffect;
+                }
+                diagnostic
+            }),
             // `func` remains a valid name in existing constant declarations.
             Kind::Name("func") => {
                 let start = self.advance().span.start;
@@ -175,17 +194,45 @@ impl<'a> Parser<'_, 'a> {
                     return Err(self.error(Error::MissingReturnType));
                 }
                 self.advance();
-                let ty = self.ty()?;
-                let body = self.block(0)?;
-                let end = body.span.end;
-                Ok(Statement::Function {
+                let unit = self.peek().kind == Kind::Unit;
+                if name.text == "main" && (!params.is_empty() || !unit) {
+                    return Err(Diagnostic {
+                        span: name.span,
+                        error: Error::MainSignature,
+                    });
+                }
+                let (body, end) = if unit {
+                    self.advance();
+                    self.expect('{')?;
+                    let mut statements = Vec::new();
+                    while !matches!(self.peek().kind, Kind::Symbol('}') | Kind::Eof) {
+                        statements.push(self.statement()?);
+                    }
+                    (FunctionBody::Unit(statements), self.expect('}')?.end)
+                } else {
+                    let ty = self.ty()?;
+                    let block = self.block(0)?;
+                    let end = block.span.end;
+                    (FunctionBody::Scalar(ty, block), end)
+                };
+                Ok(Item::Function {
                     name,
                     params,
-                    ty,
                     body,
                     span: Span { start, end },
                 })
             }
+            Kind::Whisper => Err(self.error(Error::TopLevelStatement)),
+            Kind::Name(_) if self.tokens[1].kind == Kind::Symbol('(') => {
+                Err(self.error(Error::TopLevelStatement))
+            }
+            _ => Err(self.error(Error::ExpectedStatement)),
+        }
+    }
+
+    fn statement(&mut self) -> Result<Statement<'a>, Diagnostic> {
+        match self.peek().kind {
+            Kind::Const => Ok(Statement::Const(self.constant(0)?)),
             Kind::Whisper => {
                 self.advance();
                 self.expect('(')?;
@@ -194,7 +241,14 @@ impl<'a> Parser<'_, 'a> {
                 self.expect(';')?;
                 Ok(Statement::Whisper(value))
             }
-            _ => Err(self.error(Error::ExpectedStatement)),
+            Kind::Name(_) if self.tokens[1].kind == Kind::Symbol('(') => {
+                let name = self.name()?;
+                self.advance();
+                let (args, _) = self.list(|p| p.expression(1))?;
+                self.expect(';')?;
+                Ok(Statement::Call(name, args))
+            }
+            _ => Err(self.error(Error::ExpectedUnitStatement)),
         }
     }
 
@@ -224,6 +278,9 @@ impl<'a> Parser<'_, 'a> {
             locals.push(self.constant(depth)?);
         }
         let result = self.expression(depth)?;
+        if matches!(result.kind, ExprKind::Call(..)) && self.peek().kind == Kind::Symbol(';') {
+            return Err(self.error(Error::StatementInExpression));
+        }
         let end = self.expect('}')?.end;
         Ok(Block {
             locals,
@@ -282,6 +339,8 @@ impl<'a> Parser<'_, 'a> {
         let token = self.peek();
         let mut span = token.span;
         let kind = match token.kind {
+            Kind::Unit => return Err(self.error(Error::UnitType)),
+            Kind::Whisper => return Err(self.error(Error::StatementInExpression)),
             Kind::Integer(_) => return Err(self.error(Error::BareInteger)),
             Kind::Type(Type::Bool) => return Err(self.error(Error::ExpectedBoolLiteral)),
             Kind::Type(ty) => {
@@ -392,11 +451,115 @@ mod tests {
     use super::*;
     use crate::lexer::lex;
 
+    fn unit(statements: &str) -> String {
+        format!("func main()->unit{{{statements}}}")
+    }
+
+    fn single_output<'a>(item: &'a Item<'a>) -> &'a Expr<'a> {
+        let Item::Function {
+            body: FunctionBody::Unit(statements),
+            ..
+        } = item
+        else {
+            panic!()
+        };
+        let [Statement::Whisper(expr)] = statements.as_slice() else {
+            panic!()
+        };
+        expr
+    }
+
+    #[test]
+    fn unit_statements_preserve_order_and_call_spans() {
+        let source = unit("print(true); const n:int32=int32(2); whisper(n); finish();");
+        let ast = parse(&lex(&source).unwrap()).unwrap();
+        let [
+            Item::Function {
+                name,
+                body: FunctionBody::Unit(statements),
+                span,
+                ..
+            },
+        ] = ast.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(name.text, "main");
+        assert_eq!(&source[span.start..span.end], source);
+        let [
+            Statement::Call(print, args),
+            Statement::Const(n),
+            Statement::Whisper(value),
+            Statement::Call(finish, empty),
+        ] = statements.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(&source[print.span.start..print.span.end], "print");
+        assert_eq!(&source[args[0].span.start..args[0].span.end], "true");
+        assert_eq!(&source[n.span.start..n.span.end], "const n:int32=int32(2);");
+        assert_eq!(&source[value.span.start..value.span.end], "n");
+        assert_eq!(finish.text, "finish");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn unit_is_return_only_and_statement_bodies_have_no_result() {
+        for (source, error) in [
+            ("const x:unit=true;", Error::UnitType),
+            ("func f(x:unit)->unit{}", Error::UnitType),
+            ("func main()->unit{const x:unit=true;}", Error::UnitType),
+            ("func main()->unit{whisper(unit);}", Error::UnitType),
+            ("func main()->unit{true}", Error::ExpectedUnitStatement),
+            ("func main()->unit{int32(1);}", Error::ExpectedUnitStatement),
+            ("func main()->unit{(f());}", Error::ExpectedUnitStatement),
+            ("func main()->unit{f()}", Error::ExpectedSymbol(';')),
+            ("func main()->unit{f(true,);}", Error::TrailingComma),
+            (
+                "func main()->unit{whisper(false)}",
+                Error::ExpectedSymbol(';'),
+            ),
+            (
+                "func main()->unit{func nested()->unit{}}",
+                Error::ExpectedUnitStatement,
+            ),
+            (
+                "func main()->unit{if true{true}else{false}}",
+                Error::ExpectedUnitStatement,
+            ),
+            (
+                "func main()->unit{whisper({print(); true});}",
+                Error::StatementInExpression,
+            ),
+            (
+                "func main()->unit{const a:bool=whisper(true);}",
+                Error::StatementInExpression,
+            ),
+            (
+                "func main()->unit{whisper(false);",
+                Error::ExpectedSymbol('}'),
+            ),
+            ("func main()->unit{};", Error::ExpectedStatement),
+        ] {
+            assert_eq!(
+                parse(&lex(source).unwrap()).unwrap_err().error,
+                error,
+                "{source}"
+            );
+        }
+    }
+
     #[test]
     fn block_declarations_and_results_keep_separate_spans() {
         let source = "func f()->bool{const x:bool={ true }; if x {const y:bool=x; y} else {false}}";
         let ast = parse(&lex(source).unwrap()).unwrap();
-        let [Statement::Function { body, .. }] = ast.as_slice() else {
+        let [
+            Item::Function {
+                body: FunctionBody::Scalar(_, body),
+                ..
+            },
+        ] = ast.as_slice()
+        else {
             panic!()
         };
         let text = |s: Span| &source[s.start..s.end];
@@ -440,7 +603,7 @@ mod tests {
             ),
             (
                 "const x:bool=true; whisper(x); x",
-                Error::ExpectedOperand,
+                Error::StatementInExpression,
                 "whisper",
             ),
             ("func g()->bool{true} g()", Error::ExpectedSymbol('}'), "g"),
@@ -452,9 +615,9 @@ mod tests {
         ] {
             for source in [
                 format!("func f()->bool{{{contents}}}"),
-                format!("whisper({{{contents}}});"),
-                format!("whisper(if true{{{contents}}}else{{false}});"),
-                format!("whisper(if false{{true}}else{{{contents}}});"),
+                unit(&format!("whisper({{{contents}}});")),
+                unit(&format!("whisper(if true{{{contents}}}else{{false}});")),
+                unit(&format!("whisper(if false{{true}}else{{{contents}}});")),
             ] {
                 let diagnostic = parse(&lex(&source).unwrap()).unwrap_err();
                 assert_eq!(diagnostic.error, error, "{source}");
@@ -469,17 +632,16 @@ mod tests {
 
     #[test]
     fn function_and_call_spans_include_delimiters_but_names_do_not() {
-        let source = "func ready() -> bool { true }\nwhisper(ready ( ));";
+        let source = "func ready() -> bool { true }\nfunc main()->unit{whisper(ready ( ));}";
         let ast = parse(&lex(source).unwrap()).unwrap();
         let [
-            Statement::Function {
+            Item::Function {
                 params,
                 name,
-                ty: Type::Bool,
-                body,
+                body: FunctionBody::Scalar(Type::Bool, body),
                 span,
             },
-            Statement::Whisper(call),
+            main,
         ] = ast.as_slice()
         else {
             panic!("{ast:?}");
@@ -494,6 +656,7 @@ mod tests {
             &source[body.result.span.start..body.result.span.end],
             "true"
         );
+        let call = single_output(main);
         let ExprKind::Call(target, args) = &call.kind else {
             panic!()
         };
@@ -505,9 +668,9 @@ mod tests {
     #[test]
     fn parameter_names_and_argument_expressions_keep_their_own_spans() {
         let source = "func f(a: int64, flag: bool) -> int64 { a }
-                      whisper(f( -n + g(n, true), (x != y) ));";
+                      func main()->unit{whisper(f( -n + g(n, true), (x != y) ));}";
         let ast = parse(&lex(source).unwrap()).unwrap();
-        let [Statement::Function { params, .. }, Statement::Whisper(call)] = ast.as_slice() else {
+        let [Item::Function { params, .. }, main] = ast.as_slice() else {
             panic!("{ast:?}");
         };
         let text = |s: Span| &source[s.start..s.end];
@@ -520,6 +683,7 @@ mod tests {
             (text(params[1].name.span), params[1].ty),
             ("flag", Type::Bool)
         );
+        let call = single_output(main);
         let ExprKind::Call(target, args) = &call.kind else {
             panic!()
         };
@@ -564,12 +728,27 @@ mod tests {
                 Error::ExpectedSymbol('}'),
             ),
             ("func f() -> bool { true };", Error::ExpectedStatement),
-            ("whisper(f(true false));", Error::ExpectedSeparator),
-            ("whisper(f(true,));", Error::TrailingComma),
-            ("whisper(f(,true));", Error::ExpectedOperand),
-            ("whisper(f(true,,false));", Error::ExpectedOperand),
-            ("whisper(f(x: true));", Error::ExpectedSeparator),
-            ("whisper(f(", Error::ExpectedSymbol(')')),
+            (
+                "func main()->unit{whisper(f(true false));}",
+                Error::ExpectedSeparator,
+            ),
+            (
+                "func main()->unit{whisper(f(true,));}",
+                Error::TrailingComma,
+            ),
+            (
+                "func main()->unit{whisper(f(,true));}",
+                Error::ExpectedOperand,
+            ),
+            (
+                "func main()->unit{whisper(f(true,,false));}",
+                Error::ExpectedOperand,
+            ),
+            (
+                "func main()->unit{whisper(f(x: true));}",
+                Error::ExpectedSeparator,
+            ),
+            ("func main()->unit{whisper(f(", Error::ExpectedSymbol(')')),
         ] {
             assert_eq!(
                 parse(&lex(source).unwrap()).unwrap_err().error,
@@ -581,11 +760,9 @@ mod tests {
 
     #[test]
     fn arithmetic_is_a_left_to_right_chain_tighter_than_comparison() {
-        let source = "whisper(int32(9)-int32(4)-(int32(2)+int32(1)) >= int32(2));";
-        let ast = parse(&lex(source).unwrap()).unwrap();
-        let [Statement::Whisper(expr)] = ast.as_slice() else {
-            panic!()
-        };
+        let source = unit("whisper(int32(9)-int32(4)-(int32(2)+int32(1)) >= int32(2));");
+        let ast = parse(&lex(&source).unwrap()).unwrap();
+        let expr = single_output(&ast[0]);
         let ExprKind::Compare(left, Operator::Ge, _) = &expr.kind else {
             panic!()
         };
@@ -610,11 +787,9 @@ mod tests {
             ("int64(-9223372036854775808)", Literal::Int64(i64::MIN)),
             ("int64(9223372036854775807)", Literal::Int64(i64::MAX)),
         ] {
-            let source = format!("whisper({source});");
+            let source = unit(&format!("whisper({source});"));
             let ast = parse(&lex(&source).unwrap()).unwrap();
-            let Statement::Whisper(value) = &ast[0] else {
-                panic!()
-            };
+            let value = single_output(&ast[0]);
             assert!(matches!(value.kind, ExprKind::Literal(n) if n == expected));
         }
         for (ty, n) in [
@@ -628,13 +803,14 @@ mod tests {
                 "-999999999999999999999999999999999999999999999999999",
             ),
         ] {
-            let source = format!("whisper({ty}({n}));");
+            let source = unit(&format!("whisper({ty}({n}));"));
+            let start = source.find(n).unwrap();
             assert_eq!(
                 parse(&lex(&source).unwrap()).unwrap_err(),
                 Diagnostic {
                     span: Span {
-                        start: 14,
-                        end: 14 + n.len()
+                        start,
+                        end: start + n.len()
                     },
                     error: Error::OutOfRange(ty),
                 }
@@ -645,9 +821,9 @@ mod tests {
     #[test]
     fn missing_semicolon_points_at_eof() {
         assert_eq!(
-            parse(&lex("whisper(int32(1))").unwrap()).unwrap_err(),
+            parse(&lex("func main()->unit{whisper(int32(1))").unwrap()).unwrap_err(),
             Diagnostic {
-                span: Span { start: 17, end: 17 },
+                span: Span { start: 35, end: 35 },
                 error: Error::ExpectedSymbol(';'),
             }
         );
@@ -684,10 +860,18 @@ mod tests {
             ("whisper(a < b == c);", 14, 16, Error::ChainedComparison),
             ("whisper(if true { false });", 25, 26, Error::MissingElse),
         ] {
+            let (source, offset) = if source.starts_with("whisper") {
+                (unit(source), "func main()->unit{".len())
+            } else {
+                (source.into(), 0)
+            };
             assert_eq!(
-                parse(&lex(source).unwrap()).unwrap_err(),
+                parse(&lex(&source).unwrap()).unwrap_err(),
                 Diagnostic {
-                    span: Span { start, end },
+                    span: Span {
+                        start: offset + start,
+                        end: offset + end
+                    },
                     error
                 },
                 "{source}"
@@ -711,7 +895,7 @@ mod tests {
                 "-x",
                 "if true { x } else { y }",
             ] {
-                let source = format!("whisper({ty}({argument}));");
+                let source = unit(&format!("whisper({ty}({argument}));"));
                 assert_eq!(
                     parse(&lex(&source).unwrap()).unwrap_err().error,
                     Error::ExpectedDecimal,
@@ -746,7 +930,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                parse(&lex(source).unwrap()).unwrap_err().error,
+                parse(&lex(&unit(source)).unwrap()).unwrap_err().error,
                 error,
                 "{source}"
             );
@@ -766,7 +950,7 @@ mod tests {
                 format!("if true {{ {arm} }} else {{ true }}"),
                 format!("if false {{ false }} else {{ {arm} }}"),
             ] {
-                let source = format!("whisper({expr});");
+                let source = unit(&format!("whisper({expr});"));
                 assert!(parse(&lex(&source).unwrap()).is_err(), "{source}");
             }
         }
@@ -776,9 +960,9 @@ mod tests {
     fn every_truncated_list_and_block_reports_a_valid_span() {
         for source in [
             "func f(x: bool, n: int32) -> bool { x }",
-            "whisper(f(true, g(int32(-1), false)));",
+            "func main()->unit{whisper(f(true, g(int32(-1), false)));}",
             "func f(x: bool) -> bool { const a: bool = {const b: bool=x; b}; a }",
-            "whisper(if {const x:bool=true; x} {false} else {const y:bool=true; y});",
+            "func main()->unit{whisper(if {const x:bool=true; x} {false} else {const y:bool=true; y});}",
         ] {
             parse(&lex(source).unwrap()).unwrap();
             for end in 1..source.len() {
@@ -795,7 +979,13 @@ mod tests {
     #[test]
     fn explicit_blocks_and_initializers_share_the_nesting_limit() {
         for (open, close) in [("{", "}"), ("{const x:bool=", "; x}")] {
-            let nested = |n| format!("whisper({}true{});", open.repeat(n), close.repeat(n));
+            let nested = |n| {
+                unit(&format!(
+                    "whisper({}true{});",
+                    open.repeat(n),
+                    close.repeat(n)
+                ))
+            };
             crate::check(&nested(64)).unwrap();
             for source in [
                 nested(65),
@@ -813,7 +1003,7 @@ mod tests {
     fn call_arguments_share_the_expression_depth_limit() {
         let nested = |n| {
             format!(
-                "func f(x:bool)->bool{{x}} whisper({}true{});",
+                "func f(x:bool)->bool{{x}} func main()->unit{{whisper({}true{});}}",
                 "f(".repeat(n),
                 ")".repeat(n)
             )
@@ -833,12 +1023,16 @@ mod tests {
 
     #[test]
     fn only_recursive_nesting_is_limited() {
-        let nested = format!("whisper({}int32(1){});", "(".repeat(65), ")".repeat(65));
+        let nested = unit(&format!(
+            "whisper({}int32(1){});",
+            "(".repeat(65),
+            ")".repeat(65)
+        ));
         assert_eq!(
             parse(&lex(&nested).unwrap()).unwrap_err().error,
             Error::TooDeep
         );
-        let flat = format!("whisper(int32(0){});", "+int32(1)".repeat(10_000));
+        let flat = unit(&format!("whisper(int32(0){});", "+int32(1)".repeat(10_000)));
         crate::check(&flat).unwrap();
     }
 }

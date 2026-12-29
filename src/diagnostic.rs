@@ -59,7 +59,6 @@ pub enum Error {
     NotCallable(String),
     ParameterNotCallable(String),
     FunctionValue(String),
-    Capture(String),
     MissingParameterType,
     DuplicateParameter(String),
     ArgumentCount {
@@ -74,6 +73,18 @@ pub enum Error {
         found: Type,
     },
     UnusedParameter(String),
+    MissingMain,
+    MainSignature,
+    DuplicateMain,
+    MainCall,
+    TopLevelStatement,
+    UnitType,
+    StatementInExpression,
+    ExpectedUnitStatement,
+    DiscardedResult,
+    GlobalEffect,
+    GlobalLimit,
+    UnusedUnitFunction(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,7 +104,7 @@ impl Diagnostic {
             Error::UnusedLocal { name, .. } => (
                 "E0001",
                 format!("unused local constant `{name}`"),
-                "use the value in the block result or remove the declaration with `cult fix`",
+                "use the value in a result or statement, or remove the declaration with `cult fix`",
             ),
             Error::InvalidToken(c) => (
                 "E0002",
@@ -104,11 +115,9 @@ impl Diagnostic {
                 "E0003",
                 format!("expected `{symbol}`"),
                 match symbol {
-                    ';' => "end `const` and `whisper` with a semicolon",
+                    ';' => "end constants and call statements with a semicolon",
                     '=' => "use `const name: type = expression;`",
-                    '{' | '}' => {
-                        "enclose optional `const` declarations and a final expression without a semicolon in braces"
-                    }
+                    '{' | '}' => "enclose the body or block in braces",
                     _ => "balance parentheses around parameters, arguments and grouped expressions",
                 },
             ),
@@ -129,8 +138,8 @@ impl Diagnostic {
             ),
             Error::ExpectedStatement => (
                 "E0003",
-                "expected `const`, `func` or `whisper`".into(),
-                "end `const` and `whisper` with `;` and `func` declarations with `}`",
+                "expected `const` or `func`".into(),
+                "end `const` with `;` and `func` declarations with `}`",
             ),
             Error::ExpectedOperand => (
                 "E0003",
@@ -144,7 +153,7 @@ impl Diagnostic {
             ),
             Error::UndefinedParameter(name) => (
                 "E0004",
-                format!("undefined parameter or local constant `{name}`"),
+                format!("undefined parameter or constant `{name}`"),
                 "check the spelling and scope or declare the name before this use",
             ),
             Error::UndefinedFunction(name) => (
@@ -244,7 +253,7 @@ impl Diagnostic {
             Error::MissingReturnType => (
                 "E0022",
                 "missing explicit function return type".into(),
-                "write `-> int32`, `-> int64` or `-> bool` after the parameter list",
+                "write `-> int32`, `-> int64`, `-> bool` or `-> unit` after the parameter list",
             ),
             Error::ReturnMismatch { expected, found } => (
                 "E0023",
@@ -265,11 +274,6 @@ impl Diagnostic {
                 "E0025",
                 format!("function `{name}` cannot be used as a value"),
                 "call the function with its arguments in parentheses, using `()` for zero arguments",
-            ),
-            Error::Capture(name) => (
-                "E0026",
-                format!("function cannot capture top-level constant `{name}`"),
-                "pass the value as an argument to a typed parameter",
             ),
             Error::MissingParameterType => (
                 "E0029",
@@ -305,6 +309,66 @@ impl Diagnostic {
                 format!("unused parameter `{name}`"),
                 "use the parameter in the body or update the declaration and all calls manually",
             ),
+            Error::UnusedUnitFunction(name) => (
+                "E0021",
+                format!("unused function `{name}`"),
+                "call this unit helper from a reachable unit body or remove it manually",
+            ),
+            Error::MissingMain => (
+                "E0034",
+                "missing entry function `main`".into(),
+                "declare `func main() -> unit { ... }` at the top level",
+            ),
+            Error::MainSignature => (
+                "E0035",
+                "invalid signature for `main`".into(),
+                "use `func main() -> unit { ... }` with no parameters",
+            ),
+            Error::DuplicateMain => (
+                "E0036",
+                "multiple entry functions named `main`".into(),
+                "keep exactly one `func main() -> unit` and rename other helpers",
+            ),
+            Error::MainCall => (
+                "E0037",
+                "only the host can call `main`".into(),
+                "move shared statements into an earlier unit helper",
+            ),
+            Error::TopLevelStatement => (
+                "E0038",
+                "executable statement at top level".into(),
+                "move this statement into `func main() -> unit { ... }`",
+            ),
+            Error::UnitType => (
+                "E0039",
+                "`unit` is only a function return type".into(),
+                "use `int32`, `int64` or `bool` for values",
+            ),
+            Error::StatementInExpression => (
+                "E0040",
+                "statement where a scalar expression is required".into(),
+                "use `whisper` and unit calls only as statements in a `unit` body",
+            ),
+            Error::ExpectedUnitStatement => (
+                "E0041",
+                "expected a statement in a `unit` body".into(),
+                "use `const`, `whisper(...)` or a direct unit call, each ending in `;`",
+            ),
+            Error::DiscardedResult => (
+                "E0042",
+                "cannot discard a scalar function result".into(),
+                "use the result in an expression or pass it to `whisper`",
+            ),
+            Error::GlobalEffect => (
+                "E0043",
+                "global initializer must be a pure scalar expression".into(),
+                "move `whisper` and unit calls into a `unit` function",
+            ),
+            Error::GlobalLimit => (
+                "E0044",
+                "global evaluation limit exceeded".into(),
+                "simplify the initializer or move the computation into `main`",
+            ),
         };
         let (line, column) = self.span.line_column(source);
         let (text, marker) = self.span.snippet(source);
@@ -322,7 +386,7 @@ mod tests {
 
     #[test]
     fn unused_local_points_at_the_name_and_suggests_a_pure_result() {
-        let source = "whisper({\r\n\tconst old:bool=true;\r\n\tfalse\r\n});";
+        let source = "func main()->unit{whisper({\r\n\tconst old:bool=true;\r\n\tfalse\r\n});}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -332,7 +396,7 @@ mod tests {
                 "  |\n",
                 "2 | \tconst old:bool=true;\n",
                 "  | \t      ^^^\n",
-                "  = help: use the value in the block result or remove the declaration with `cult fix`"
+                "  = help: use the value in a result or statement, or remove the declaration with `cult fix`"
             )
         );
     }
@@ -423,7 +487,6 @@ mod tests {
             (NotCallable("x".into()), "E0024"),
             (ParameterNotCallable("x".into()), "E0024"),
             (FunctionValue("x".into()), "E0025"),
-            (Capture("x".into()), "E0026"),
             (MissingParameterType, "E0029"),
             (DuplicateParameter("x".into()), "E0030"),
             (
@@ -444,6 +507,18 @@ mod tests {
                 "E0032",
             ),
             (UnusedParameter("_x".into()), "E0033"),
+            (UnusedUnitFunction("x".into()), "E0021"),
+            (MissingMain, "E0034"),
+            (MainSignature, "E0035"),
+            (DuplicateMain, "E0036"),
+            (MainCall, "E0037"),
+            (TopLevelStatement, "E0038"),
+            (UnitType, "E0039"),
+            (StatementInExpression, "E0040"),
+            (ExpectedUnitStatement, "E0041"),
+            (DiscardedResult, "E0042"),
+            (GlobalEffect, "E0043"),
+            (GlobalLimit, "E0044"),
         ] {
             let text = Diagnostic { span, error }.render(Path::new("test.cult"), "x");
             assert!(text.starts_with(&format!("error[{code}]: ")), "{text}");
@@ -453,7 +528,7 @@ mod tests {
 
     #[test]
     fn mismatch_highlights_the_whole_argument_and_names_its_position() {
-        let source = "func f(a:bool,b:int64)->int64{if a{b}else{-b}}\nwhisper(f(true, (int32(3) + int32(4))));";
+        let source = "func f(a:bool,b:int64)->int64{if a{b}else{-b}} func main()->unit{\nwhisper(f(true, (int32(3) + int32(4))));\n}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -470,7 +545,7 @@ mod tests {
 
     #[test]
     fn unused_function_highlights_only_the_name_and_suggests_fix() {
-        let source = "func old() -> bool { false }";
+        let source = "func old() -> bool { false }\nfunc main()->unit{}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -487,9 +562,10 @@ mod tests {
 
     #[test]
     fn render_aligns_tabs_and_two_digit_line_numbers_on_crlf_input() {
-        let source = "\r\n".repeat(9) + "\twhisper(missing);\r\n";
+        let source =
+            "func main()->unit{".to_string() + &"\r\n".repeat(9) + "\twhisper(missing);\r\n}";
         let diagnostic = Diagnostic {
-            span: Span { start: 27, end: 34 },
+            span: Span { start: 45, end: 52 },
             error: Error::Undefined("missing".into()),
         };
         assert_eq!(
