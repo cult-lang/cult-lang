@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 and 2 are implemented. Milestone 3 is next.
+The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 3 are implemented.
 
 ## Agreed goals
 
@@ -80,7 +80,7 @@ For every milestone, update the specification, add unit tests for each affected 
 
 1. **Parameterless functions (implemented).** Require an explicit return type and one pure expression. Call earlier functions directly. See the [scope rules](SPEC.md#statements-and-name-scope) and [answer.cult](examples/answer.cult), which prints `42` in 69 bytes of Wasm.
 2. **Typed parameters (implemented).** Require each parameter's type. Check argument count, order and exact types at every call. See [add.cult](examples/add.cult), which prints `30` in 78 bytes of Wasm.
-3. **Local constants and lexical scope (next).** Require explicit types, define visibility within blocks and reject out-of-scope reads.
+3. **Local constants and lexical scope (implemented).** Function bodies, `if` arms and nested [blocks](SPEC.md#blocks-and-lexical-scope) accept typed immutable constants and require a final expression. Check shadowing, exact types and transitive usage. See [calculate.cult](examples/calculate.cult), which prints `40` in 87 bytes of Wasm.
 4. **No-result functions and statement sequences.** Specify an explicit `unit` or equivalent no-result type and multi-statement bodies. Check evaluation order and the declared result.
 5. **Typed effects.** Require explicit effect declarations and reject undeclared effects through chains of calls. Establish these checks before adding general host imports.
 6. **Explicit Wasm exports.** Let a program expose a typed entry point and callbacks. Verify their names and signatures and keep other functions private.
@@ -112,7 +112,7 @@ Purity does not guarantee totality. A pure computation may fail to terminate or 
 3. **Functional features:** add function values and composition helpers, sum types and pattern matching, then closures.
 4. **Host integration:** build a custom host when concrete capability needs emerge.
 
-Leave first-class function values, closures and other larger features for later stages.
+First-class function relics, closures with explicit captures and an explicit `main` are separate future stages. Milestone 3 retains direct calls and the compiler-generated entry point.
 
 ### Future function milestone acceptance criteria
 

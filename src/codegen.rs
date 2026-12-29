@@ -22,17 +22,23 @@ pub fn emit(program: &Program) -> Vec<u8> {
     let imports = interface(&mut module, program);
     let mut code = Vec::new();
     unsigned(&mut code, 1 + program.functions.len() as u32);
-    encode_body(&mut code, &program.ops, &imports, &program.locals);
+    encode_body(&mut code, &program.ops, &imports, &program.locals, 0);
     for function in &program.functions {
-        encode_body(&mut code, &function.ops, &imports, &[]);
+        encode_body(
+            &mut code,
+            &function.ops,
+            &imports,
+            &function.locals,
+            function.signature.params.len() as u32,
+        );
     }
     section(&mut module, 10, &code);
     module
 }
 
-fn encode_body(code: &mut Vec<u8>, ops: &[Op], imports: &[Type], locals: &[Type]) {
+fn encode_body(code: &mut Vec<u8>, ops: &[Op], imports: &[Type], locals: &[Type], params: u32) {
     let mut body = Vec::new();
-    let locals = encode_locals(&mut body, locals);
+    let locals = encode_locals(&mut body, locals, params);
     instructions(&mut body, ops, imports, &locals);
     body.push(0x0b); // end
     unsigned(code, body.len() as u32);
@@ -145,10 +151,10 @@ fn instructions(body: &mut Vec<u8>, ops: &[Op], imports: &[Type], locals: &[u32]
     }
 }
 
-/// Group locals by Wasm width and map declaration order to physical indices.
-fn encode_locals(body: &mut Vec<u8>, locals: &[Type]) -> Vec<u32> {
+/// Group non-parameter locals by Wasm width after the fixed parameter slots.
+fn encode_locals(body: &mut Vec<u8>, locals: &[Type], params: u32) -> Vec<u32> {
     let mut indices = vec![0; locals.len()];
-    let mut next = 0;
+    let mut next = params;
     body.push(0);
     for width in [0x7f, 0x7e] {
         let start = next;
@@ -210,6 +216,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn function_locals_follow_parameters_and_only_locals_are_grouped() {
+        let program = crate::check(
+            "func f(a:int64,b:bool,c:int32)->int64{
+                const x:int64=a;
+                const y:int32=c;
+                const z:bool=b;
+                if z {const w:int64=x; w} else {if y==int32(0){x}else{-x}}
+             }
+             whisper(f(int64(1),true,int32(2)));",
+        )
+        .unwrap();
+        let expected: &[&[u8]] = &[
+            &[2, 2, 0x7f, 2, 0x7e], // y, z, x, w at indices 3..=6
+            &[0x20, 0, 0x21, 5, 0x20, 2, 0x21, 3, 0x20, 1, 0x21, 4],
+            &[0x20, 4, 0x04, 0x7e, 0x20, 5, 0x21, 6, 0x20, 6, 0x05],
+            &[0x20, 3, 0x41, 0, 0x46, 0x04, 0x7e, 0x20, 5, 0x05],
+            &[0x42, 0, 0x20, 5, 0x7d, 0x0b, 0x0b, 0x0b],
+        ];
+        assert!(emit(&program).ends_with(&expected.concat()));
+
+        let mut body = Vec::new();
+        let indices = encode_locals(&mut body, &[Type::Int64, Type::Bool], 127);
+        instructions(&mut body, &[Op::Bind(0), Op::Read(1)], &[], &indices);
+        assert_eq!(body, [2, 1, 0x7f, 1, 0x7e, 0x21, 0x80, 1, 0x20, 127]);
+    }
+
+    #[test]
+    fn blocks_preserve_existing_example_modules_byte_for_byte() {
+        let header = b"\0asm\x01\0\0\0";
+        let whisper = b"\x02\x0f\x01\x03env\x07whisper\0\0";
+        let main = b"\x07\x08\x01\x04main\0\x01";
+        let add: &[&[u8]] = &[
+            header,
+            &[
+                1, 14, 3, 0x60, 1, 0x7f, 0, 0x60, 0, 0, 0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+            ],
+            whisper,
+            &[3, 3, 2, 1, 2],
+            main,
+            &[10, 20, 2, 10, 0, 0x41, 10, 0x41, 20, 0x10, 2, 0x10, 0, 0x0b],
+            &[7, 0, 0x20, 0, 0x20, 1, 0x6a, 0x0b],
+        ];
+        let hello: &[&[u8]] = &[
+            header,
+            &[1, 8, 2, 0x60, 1, 0x7f, 0, 0x60, 0, 0],
+            whisper,
+            &[3, 2, 1, 1],
+            main,
+            &[10, 24, 1, 22, 1, 2, 0x7f, 0x41, 10, 0x21, 0],
+            &[
+                0x20, 0, 0x41, 5, 0x6a, 0x21, 1, 0x20, 1, 0x41, 3, 0x6b, 0x10, 0, 0x0b,
+            ],
+        ];
+        let typed: &[&[u8]] = &[
+            header,
+            &[1, 12, 3, 0x60, 1, 0x7e, 0, 0x60, 1, 0x7f, 0, 0x60, 0, 0],
+            b"\x02\x28\x02\x03env\x0dwhisper_int64\0\0\x03env\x0cwhisper_bool\0\x01",
+            &[3, 2, 1, 2],
+            b"\x07\x08\x01\x04main\0\x02",
+            &[10, 55, 1, 53, 2, 2, 0x7f, 2, 0x7e, 0x41, 12, 0x21, 0, 0x42],
+            &[0xff; 9],
+            &[0, 0x21, 2, 0x20, 0, 0x41, 10, 0x4e, 0x21, 1],
+            &[
+                0x20, 1, 0x04, 0x7e, 0x20, 2, 0x42, 1, 0x7c, 0x05, 0x42, 0, 0x0b,
+            ],
+            &[0x21, 3, 0x20, 3, 0x10, 0, 0x20, 1, 0x10, 1, 0x0b],
+        ];
+        for (source, expected) in [
+            (include_str!("../examples/add.cult"), add),
+            (include_str!("../examples/hello.cult"), hello),
+            (include_str!("../examples/typed.cult"), typed),
+        ] {
+            assert_eq!(emit(&crate::check(source).unwrap()), expected.concat());
+        }
+    }
+
+    #[test]
     fn mixed_parameters_use_source_indices_without_local_declarations() {
         let program = crate::check(
             "func choose(a:int64,b:bool,c:int64)->int64{if b{a}else{c}}
@@ -267,6 +350,7 @@ mod tests {
                     params: vec![Type::Int32; n],
                     result: Type::Int32,
                 },
+                locals: Vec::new(),
                 ops: vec![Op::Parameter(0)],
             });
         }
@@ -333,7 +417,7 @@ mod tests {
         ];
         assert_eq!(interface_bytes, expected.concat());
         let mut body = Vec::new();
-        encode_body(&mut body, &program.ops, &[Type::Int32], &[]);
+        encode_body(&mut body, &program.ops, &[Type::Int32], &[], 0);
         assert_eq!(body, [6, 0, 0x10, 4, 0x10, 0, 0x0b]); // call answer; call whisper
     }
 
@@ -402,7 +486,7 @@ mod tests {
     fn mixed_locals_use_two_groups_with_remapped_indices() {
         use Type::*;
         let mut body = Vec::new();
-        let indices = encode_locals(&mut body, &[Int64, Bool, Int64, Int32, Bool]);
+        let indices = encode_locals(&mut body, &[Int64, Bool, Int64, Int32, Bool], 0);
         assert_eq!(body, [2, 3, 0x7f, 2, 0x7e]);
         assert_eq!(indices, [3, 0, 4, 1, 2]);
     }

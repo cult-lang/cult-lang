@@ -8,6 +8,10 @@ pub enum Error {
         name: String,
         declaration: Span,
     },
+    UnusedLocal {
+        name: String,
+        declaration: Span,
+    },
     InvalidToken(char),
     ExpectedSymbol(char),
     ExpectedSeparator,
@@ -86,6 +90,11 @@ impl Diagnostic {
                 format!("unused constant `{name}`"),
                 "use the value in `whisper` or remove the declaration with `cult fix`",
             ),
+            Error::UnusedLocal { name, .. } => (
+                "E0001",
+                format!("unused local constant `{name}`"),
+                "use the value in the block result or remove the declaration with `cult fix`",
+            ),
             Error::InvalidToken(c) => (
                 "E0002",
                 format!("unexpected character `{}`", c.escape_debug()),
@@ -97,7 +106,9 @@ impl Diagnostic {
                 match symbol {
                     ';' => "end `const` and `whisper` with a semicolon",
                     '=' => "use `const name: type = expression;`",
-                    '{' | '}' => "enclose one expression in braces without a semicolon",
+                    '{' | '}' => {
+                        "enclose optional `const` declarations and a final expression without a semicolon in braces"
+                    }
                     _ => "balance parentheses around parameters, arguments and grouped expressions",
                 },
             ),
@@ -133,8 +144,8 @@ impl Diagnostic {
             ),
             Error::UndefinedParameter(name) => (
                 "E0004",
-                format!("undefined parameter `{name}`"),
-                "check the spelling or declare a typed parameter on this function",
+                format!("undefined parameter or local constant `{name}`"),
+                "check the spelling and scope or declare the name before this use",
             ),
             Error::UndefinedFunction(name) => (
                 "E0004",
@@ -144,7 +155,7 @@ impl Diagnostic {
             Error::Duplicate(name) => (
                 "E0005",
                 format!("duplicate name `{name}`"),
-                "choose a unique name across all constants and functions",
+                "choose a unique name within this scope; parameters share the function body scope",
             ),
             Error::InvalidInteger => (
                 "E0006",
@@ -243,7 +254,7 @@ impl Diagnostic {
             Error::NotCallable(name) => (
                 "E0024",
                 format!("constant `{name}` cannot be called"),
-                "read a constant without parentheses at the top level",
+                "read the constant without parentheses or rename it if it hides a function",
             ),
             Error::ParameterNotCallable(name) => (
                 "E0024",
@@ -308,6 +319,34 @@ impl Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unused_local_points_at_the_name_and_suggests_a_pure_result() {
+        let source = "whisper({\r\n\tconst old:bool=true;\r\n\tfalse\r\n});";
+        let errors = crate::check(source).unwrap_err();
+        assert_eq!(
+            errors[0].render(Path::new("test.cult"), source),
+            concat!(
+                "error[E0001]: unused local constant `old`\n",
+                " --> test.cult:2:8\n",
+                "  |\n",
+                "2 | \tconst old:bool=true;\n",
+                "  | \t      ^^^\n",
+                "  = help: use the value in the block result or remove the declaration with `cult fix`"
+            )
+        );
+    }
+
+    #[test]
+    fn missing_result_highlights_the_closing_brace_or_eof() {
+        for tail in ["}", ""] {
+            let source = format!("func f()->bool{{const x:bool=true;\n  {tail}");
+            let errors = crate::check(&source).unwrap_err();
+            let text = errors[0].render(Path::new("test.cult"), &source);
+            assert!(text.starts_with("error[E0003]: expected an expression\n --> test.cult:2:3\n"));
+            assert!(text.contains(&format!("2 |   {tail}\n  |   ^\n")));
+        }
+    }
 
     #[test]
     fn typed_errors_keep_their_public_codes() {

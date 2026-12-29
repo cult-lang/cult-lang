@@ -1,0 +1,5 @@
+func calculate(a: int32, b: int32) -> int32 {
+    const sum: int32 = a + b;
+    sum + int32(10)
+}
+whisper(calculate(int32(10), int32(20)));

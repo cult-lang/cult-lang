@@ -104,6 +104,33 @@ mod tests {
     use Kind::*;
 
     #[test]
+    fn nested_blocks_preserve_braces_and_contextual_names() {
+        let source = "{const func:bool={true};func}";
+        let tokens = lex(source).unwrap();
+        assert_eq!(
+            tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            [
+                Symbol('{'),
+                Const,
+                Name("func"),
+                Symbol(':'),
+                Type(crate::types::Type::Bool),
+                Symbol('='),
+                Symbol('{'),
+                Bool(true),
+                Symbol('}'),
+                Symbol(';'),
+                Name("func"),
+                Symbol('}'),
+                Eof
+            ]
+        );
+        assert_eq!(tokens[6].span, Span { start: 17, end: 18 });
+        assert_eq!(tokens[9].span, Span { start: 23, end: 24 });
+        assert_eq!(tokens[11].span.end, source.len());
+    }
+
+    #[test]
     fn commas_separate_adjacent_words() {
         let tokens = lex("a,b").unwrap();
         assert_eq!(tokens[1].kind, Symbol(','));
