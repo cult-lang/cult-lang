@@ -1,32 +1,33 @@
 use crate::analysis::{Op, Program};
-use crate::types::{Literal, Operator, Type};
+use crate::types::{Literal, Operator, Signature, Type};
 use std::collections::HashMap;
 
-fn wasm_type(ty: Type) -> u8 {
+fn wasm_type(ty: &Type) -> u8 {
     match ty {
-        Type::Int32 | Type::Bool => 0x7f,
+        Type::Int32 | Type::Bool | Type::Func(_) => 0x7f,
         Type::Int64 => 0x7e,
     }
 }
 
-fn import_name(ty: Type) -> &'static str {
+fn import_name(ty: &Type) -> &'static str {
     match ty {
         Type::Int32 => "whisper",
         Type::Int64 => "whisper_int64",
         Type::Bool => "whisper_bool",
+        Type::Func(_) => unreachable!("whisper requires a scalar"),
     }
 }
 
 pub fn emit(program: &Program) -> Vec<u8> {
     let mut module = b"\0asm\x01\0\0\0".to_vec();
-    let imports = interface(&mut module, program);
+    let indices = interface(&mut module, program);
     let mut code = Vec::new();
     unsigned(&mut code, 1 + program.functions.len() as u32);
     for function in std::iter::once(&program.main).chain(&program.functions) {
         encode_body(
             &mut code,
             &function.ops,
-            &imports,
+            &indices,
             &function.locals,
             function.signature.params.len() as u32,
         );
@@ -35,10 +36,10 @@ pub fn emit(program: &Program) -> Vec<u8> {
     module
 }
 
-fn encode_body(code: &mut Vec<u8>, ops: &[Op], imports: &[Type], locals: &[Type], params: u32) {
+fn encode_body(code: &mut Vec<u8>, ops: &[Op], indices: &Indices, locals: &[Type], params: u32) {
     let mut body = Vec::new();
     let locals = encode_locals(&mut body, locals, params);
-    instructions(&mut body, ops, imports, &locals);
+    instructions(&mut body, ops, indices, &locals);
     body.push(0x0b); // end
     unsigned(code, body.len() as u32);
     code.extend(body);
@@ -50,17 +51,29 @@ struct WasmSignature {
     result: Option<u8>,
 }
 
-fn interface(module: &mut Vec<u8>, program: &Program) -> Vec<Type> {
+impl From<&Signature> for WasmSignature {
+    fn from(sig: &Signature) -> Self {
+        Self {
+            params: sig.params.iter().map(wasm_type).collect(),
+            result: sig.result.as_ref().map(wasm_type),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Indices {
+    imports: Vec<Type>,
+    slots: HashMap<u32, u32>,
+    types: HashMap<WasmSignature, u32>,
+}
+
+fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
     // Assign indices in first-use order, sharing signatures only after lowering.
-    let mut indices = HashMap::new();
+    let mut indices = Indices::default();
     let mut entries = Vec::new();
-    let mut intern = |params: &[Type], result: Option<Type>| {
-        let signature = WasmSignature {
-            params: params.iter().copied().map(wasm_type).collect(),
-            result: result.map(wasm_type),
-        };
-        let next = indices.len() as u32;
-        *indices.entry(signature).or_insert_with_key(|sig| {
+    let mut intern = |signature: WasmSignature| {
+        let next = indices.types.len() as u32;
+        *indices.types.entry(signature).or_insert_with_key(|sig| {
             entries.push(0x60);
             unsigned(&mut entries, sig.params.len() as u32);
             entries.extend_from_slice(&sig.params);
@@ -71,51 +84,84 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Vec<Type> {
     };
     // Scan helpers before main for source-order imports. In a checked program
     // any declaration following main would be unreachable and rejected.
-    let mut imports = Vec::new();
+    let mut targets = Vec::new();
+    let mut indirect = Vec::new();
+    let imports = &mut indices.imports;
     for op in program
         .functions
         .iter()
         .chain([&program.main])
         .flat_map(|f| &f.ops)
     {
-        if let Op::Whisper(ty) = *op
-            && !imports.contains(&ty)
-        {
-            imports.push(ty);
+        match op {
+            Op::Whisper(ty) if !imports.contains(ty) => imports.push(ty.clone()),
+            Op::FunctionRef(i) => {
+                indices.slots.entry(*i).or_insert_with(|| {
+                    let slot = targets.len() as u32;
+                    targets.push(*i);
+                    slot
+                });
+            }
+            Op::Invoke(sig) => indirect.push(sig.as_ref()),
+            _ => {}
         }
     }
     let main_index = imports.len() as u32;
     let mut data = Vec::new();
     unsigned(&mut data, main_index);
-    for &ty in &imports {
+    for ty in imports.iter() {
         let name = import_name(ty);
         data.extend(b"\x03env");
         unsigned(&mut data, name.len() as u32);
         data.extend(name.as_bytes());
         data.push(0); // function import
-        unsigned(&mut data, intern(&[ty], None));
+        unsigned(
+            &mut data,
+            intern(WasmSignature {
+                params: vec![wasm_type(ty)],
+                result: None,
+            }),
+        );
     }
     let mut functions = Vec::new();
     unsigned(&mut functions, 1 + program.functions.len() as u32);
     for function in std::iter::once(&program.main).chain(&program.functions) {
-        let sig = &function.signature;
-        unsigned(&mut functions, intern(&sig.params, sig.result));
+        unsigned(&mut functions, intern(function.signature.as_ref().into()));
+    }
+    // An invoke may occur in a helper used only during global evaluation.
+    // Even with no runtime targets it needs a valid table and type index.
+    let needs_table = !targets.is_empty() || !indirect.is_empty();
+    for sig in indirect {
+        intern(sig.into());
     }
     let mut types = Vec::new();
-    unsigned(&mut types, indices.len() as u32);
+    unsigned(&mut types, indices.types.len() as u32);
     types.extend(entries);
     section(module, 1, &types);
     if !imports.is_empty() {
         section(module, 2, &data);
     }
     section(module, 3, &functions);
+    if needs_table {
+        let mut table = vec![1, 0x70, 0]; // one private funcref table
+        unsigned(&mut table, targets.len() as u32);
+        section(module, 4, &table);
+    }
     let mut export = b"\x01\x04main\x00".to_vec();
     unsigned(&mut export, main_index);
     section(module, 7, &export);
-    imports
+    if !targets.is_empty() {
+        let mut elements = vec![1, 0, 0x41, 0, 0x0b]; // active segment at offset 0
+        unsigned(&mut elements, targets.len() as u32);
+        for i in targets {
+            unsigned(&mut elements, main_index + 1 + i);
+        }
+        section(module, 9, &elements);
+    }
+    indices
 }
 
-fn instructions(body: &mut Vec<u8>, ops: &[Op], imports: &[Type], locals: &[u32]) {
+fn instructions(body: &mut Vec<u8>, ops: &[Op], indices: &Indices, locals: &[u32]) {
     for op in ops {
         match *op {
             Op::Literal(value) => {
@@ -137,18 +183,27 @@ fn instructions(body: &mut Vec<u8>, ops: &[Op], imports: &[Type], locals: &[u32]
             }
             Op::Call(i) => {
                 body.push(0x10); // call, skipping all imports and main
-                unsigned(body, imports.len() as u32 + 1 + i);
+                unsigned(body, indices.imports.len() as u32 + 1 + i);
+            }
+            Op::FunctionRef(i) => {
+                body.push(0x41);
+                signed(body, i64::from(indices.slots[&i] as i32));
+            }
+            Op::Invoke(ref sig) => {
+                body.push(0x11); // call_indirect
+                unsigned(body, indices.types[&WasmSignature::from(sig.as_ref())]);
+                body.push(0); // table 0
             }
             Op::Bind(i) => {
                 body.push(0x21); // local.set
                 unsigned(body, locals[i as usize]);
             }
-            Op::Binary(op, ty) => body.push(binary_opcode(op, ty)),
-            Op::If(result) => body.extend([0x04, wasm_type(result)]),
+            Op::Binary(op, ref ty) => body.push(binary_opcode(op, ty)),
+            Op::If(ref result) => body.extend([0x04, wasm_type(result)]),
             Op::Else => body.push(0x05),
             Op::End => body.push(0x0b),
-            Op::Whisper(ty) => {
-                let index = imports.iter().position(|&t| t == ty).unwrap();
+            Op::Whisper(ref ty) => {
+                let index = indices.imports.iter().position(|t| t == ty).unwrap();
                 body.push(0x10);
                 unsigned(body, index as u32);
             }
@@ -163,7 +218,7 @@ fn encode_locals(body: &mut Vec<u8>, locals: &[Type], params: u32) -> Vec<u32> {
     body.push(0);
     for width in [0x7f, 0x7e] {
         let start = next;
-        for (i, &ty) in locals.iter().enumerate() {
+        for (i, ty) in locals.iter().enumerate() {
             if wasm_type(ty) == width {
                 indices[i] = next;
                 next += 1;
@@ -178,7 +233,7 @@ fn encode_locals(body: &mut Vec<u8>, locals: &[Type], params: u32) -> Vec<u32> {
     indices
 }
 
-fn binary_opcode(op: Operator, ty: Type) -> u8 {
+fn binary_opcode(op: Operator, ty: &Type) -> u8 {
     // (i32, i64) opcodes; ordering is always signed.
     let (narrow, wide) = match op {
         Operator::Add => (0x6a, 0x7c),
@@ -190,7 +245,7 @@ fn binary_opcode(op: Operator, ty: Type) -> u8 {
         Operator::Le => (0x4c, 0x57),
         Operator::Ge => (0x4e, 0x59),
     };
-    if ty == Type::Int64 { wide } else { narrow }
+    if *ty == Type::Int64 { wide } else { narrow }
 }
 
 fn section(module: &mut Vec<u8>, id: u8, data: &[u8]) {
@@ -219,6 +274,50 @@ fn signed(out: &mut Vec<u8>, mut n: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_is_dense_private_and_uses_lowered_signature_indices() {
+        let program = crate::check(
+            "func direct()->int32{int32(7)}
+             func b(x:bool)->bool{x}
+             func n(x:int32)->int32{x}
+             func main()->unit{
+                whisper(invoke(n,direct()));whisper(invoke(b,true));whisper(invoke(n,int32(1)));
+             }",
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        let indices = interface(&mut bytes, &program);
+        assert_eq!(indices.types.len(), 4); // whisper(s), main, direct, b/n
+        assert_eq!(indices.slots, HashMap::from([(2, 0), (1, 1)]));
+        let expected: &[&[u8]] = &[
+            &[3, 5, 4, 1, 2, 3, 3],
+            &[4, 4, 1, 0x70, 0, 2],
+            b"\x07\x08\x01\x04main\0\x02",
+            &[9, 8, 1, 0, 0x41, 0, 0x0b, 2, 5, 4],
+        ];
+        assert!(bytes.ends_with(&expected.concat()));
+        let mut body = Vec::new();
+        instructions(&mut body, &program.main.ops, &indices, &[0, 1, 2]);
+        assert_eq!(
+            body,
+            [
+                0x41, 0, 0x21, 0, 0x10, 3, 0x20, 0, 0x11, 3, 0, 0x10, 0, 0x41, 1, 0x21, 1, 0x41, 1,
+                0x20, 1, 0x11, 3, 0, 0x10, 1, 0x41, 0, 0x21, 2, 0x41, 1, 0x20, 2, 0x11, 3, 0, 0x10,
+                0,
+            ]
+        );
+    }
+
+    #[test]
+    fn compile_time_only_references_need_no_table_or_runtime_initializer() {
+        let build = |value| {
+            emit(&crate::check(&format!(
+            "func answer()->bool{{true}} const ok:bool={value};func main()->unit{{whisper(ok);}}"
+        )).unwrap())
+        };
+        assert_eq!(build("invoke(answer)"), build("answer()"));
+    }
 
     #[test]
     fn global_blocks_emit_only_literals_and_unit_calls_have_no_result() {
@@ -261,7 +360,12 @@ mod tests {
 
         let mut body = Vec::new();
         let indices = encode_locals(&mut body, &[Type::Int64, Type::Bool], 127);
-        instructions(&mut body, &[Op::Bind(0), Op::Read(1)], &[], &indices);
+        instructions(
+            &mut body,
+            &[Op::Bind(0), Op::Read(1)],
+            &Indices::default(),
+            &indices,
+        );
         assert_eq!(body, [2, 1, 0x7f, 1, 0x7e, 0x21, 0x80, 1, 0x20, 127]);
     }
 
@@ -312,6 +416,27 @@ mod tests {
             (include_str!("../examples/typed.cult"), typed),
         ] {
             assert_eq!(emit(&crate::check(source).unwrap()), expected.concat());
+        }
+        // Both share add's interface and differ only in their code sections.
+        for (source, code) in [
+            (
+                include_str!("../examples/calculate.cult"),
+                [
+                    10, 29, 2, 10, 0, 0x41, 10, 0x41, 20, 0x10, 2, 0x10, 0, 0x0b, 16, 1, 1, 0x7f,
+                    0x20, 0, 0x20, 1, 0x6a, 0x21, 2, 0x20, 2, 0x41, 10, 0x6a, 0x0b,
+                ],
+            ),
+            (
+                include_str!("../examples/offset.cult"),
+                [
+                    10, 29, 2, 16, 1, 1, 0x7f, 0x41, 10, 0x41, 20, 0x10, 2, 0x21, 0, 0x20, 0, 0x10,
+                    0, 0x0b, 10, 0, 0x20, 0, 0x20, 1, 0x6a, 0x41, 10, 0x6a, 0x0b,
+                ],
+            ),
+        ] {
+            let mut expected = add[..5].concat();
+            expected.extend(code);
+            assert_eq!(emit(&crate::check(source).unwrap()), expected);
         }
     }
 
@@ -372,7 +497,8 @@ mod tests {
                 signature: Signature {
                     params: vec![Type::Int32; n],
                     result: Some(Type::Int32),
-                },
+                }
+                .into(),
                 locals: Vec::new(),
                 ops: vec![Op::Parameter(0)],
             });
@@ -397,7 +523,7 @@ mod tests {
         instructions(
             &mut body,
             &[Op::Parameter(127), Op::Parameter(128)],
-            &[],
+            &Indices::default(),
             &[],
         );
         assert_eq!(body, [0x20, 0x7f, 0x20, 0x80, 1]);
@@ -430,7 +556,8 @@ mod tests {
         )
         .unwrap();
         let mut interface_bytes = Vec::new();
-        assert_eq!(interface(&mut interface_bytes, &program), [Type::Int32]);
+        let indices = interface(&mut interface_bytes, &program);
+        assert_eq!(indices.imports, [Type::Int32]);
         let expected: &[&[u8]] = &[
             &[1, 16, 4, 0x60, 1, 0x7f, 0, 0x60, 0, 0], // whisper, main
             &[0x60, 0, 1, 0x7e, 0x60, 0, 1, 0x7f],     // () -> i64, () -> i32
@@ -440,7 +567,7 @@ mod tests {
         ];
         assert_eq!(interface_bytes, expected.concat());
         let mut body = Vec::new();
-        encode_body(&mut body, &program.main.ops, &[Type::Int32], &[], 0);
+        encode_body(&mut body, &program.main.ops, &indices, &[], 0);
         assert_eq!(body, [6, 0, 0x10, 4, 0x10, 0, 0x0b]); // call answer; call whisper
     }
 
@@ -489,7 +616,8 @@ mod tests {
         )
         .unwrap();
         let mut body = Vec::new();
-        instructions(&mut body, &program.main.ops, &[Type::Int64], &[]);
+        let indices = interface(&mut Vec::new(), &program);
+        instructions(&mut body, &program.main.ops, &indices, &[]);
         assert_eq!(
             body,
             [

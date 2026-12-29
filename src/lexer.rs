@@ -1,15 +1,18 @@
 use crate::diagnostic::{Diagnostic, Error};
 use crate::source::Span;
-use crate::types::{Operator, Type};
+use crate::types::Operator;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind<'a> {
     Const,
     Whisper,
+    Invoke,
     Unit,
     If,
     Else,
-    Type(Type),
+    Int32,
+    Int64,
+    BoolType,
     Bool(bool),
     Compare(Operator),
     Arrow,
@@ -63,12 +66,13 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                 match word {
                     "const" => Kind::Const,
                     "whisper" => Kind::Whisper,
+                    "invoke" => Kind::Invoke,
                     "unit" => Kind::Unit,
                     "if" => Kind::If,
                     "else" => Kind::Else,
-                    "int32" => Kind::Type(Type::Int32),
-                    "int64" => Kind::Type(Type::Int64),
-                    "bool" => Kind::Type(Type::Bool),
+                    "int32" => Kind::Int32,
+                    "int64" => Kind::Int64,
+                    "bool" => Kind::BoolType,
                     "true" => Kind::Bool(true),
                     "false" => Kind::Bool(false),
                     _ if c.is_ascii_digit() => {
@@ -116,7 +120,7 @@ mod tests {
                 Const,
                 Name("func"),
                 Symbol(':'),
-                Type(crate::types::Type::Bool),
+                BoolType,
                 Symbol('='),
                 Symbol('{'),
                 Bool(true),
@@ -151,9 +155,9 @@ mod tests {
                 Const,
                 Name("_a2"),
                 Symbol(':'),
-                Type(crate::types::Type::Int32),
+                Int32,
                 Symbol('='),
-                Type(crate::types::Type::Int32),
+                Int32,
                 Symbol('('),
                 Integer("10"),
                 Symbol(')'),
@@ -169,12 +173,12 @@ mod tests {
                 Symbol('('),
                 Name("_a2"),
                 Symbol('-'),
-                Type(crate::types::Type::Int32),
+                Int32,
                 Symbol('('),
                 Integer("1"),
                 Symbol(')'),
                 Symbol('+'),
-                Type(crate::types::Type::Int32),
+                Int32,
                 Symbol('('),
                 Integer("2"),
                 Symbol(')'),
@@ -199,7 +203,7 @@ mod tests {
                 Symbol('('),
                 Symbol(')'),
                 Arrow,
-                Type(crate::types::Type::Int32),
+                Int32,
                 Symbol('-'),
                 Compare(Operator::Gt),
                 Name("fn"),
@@ -210,7 +214,7 @@ mod tests {
 
     #[test]
     fn comparisons_are_single_tokens_distinct_from_assignment() {
-        use crate::types::{Operator::*, Type::Int64};
+        use crate::types::Operator::*;
         let tokens = lex("= == != < <= > >= if { true } else { false } bool int64 int64x").unwrap();
         assert_eq!(tokens[2].span, Span { start: 5, end: 7 });
         assert_eq!(
@@ -231,8 +235,8 @@ mod tests {
                 Symbol('{'),
                 Bool(false),
                 Symbol('}'),
-                Type(crate::types::Type::Bool),
-                Type(Int64),
+                BoolType,
+                Int64,
                 Name("int64x"),
                 Eof
             ]
@@ -242,7 +246,7 @@ mod tests {
 
     #[test]
     fn keywords_require_an_exact_match_and_eof_follows_trailing_space() {
-        let source = "const2 whisper_ Const unit unit2 main\r\n";
+        let source = "const2 whisper_ Const unit unit2 main invoke invoke2\r\n";
         let tokens = lex(source).unwrap();
         assert_eq!(
             tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
@@ -253,11 +257,13 @@ mod tests {
                 Unit,
                 Name("unit2"),
                 Name("main"),
+                Invoke,
+                Name("invoke2"),
                 Eof
             ]
         );
         let end = source.len();
-        assert_eq!(tokens[6].span, Span { start: end, end });
+        assert_eq!(tokens[8].span, Span { start: end, end });
     }
 
     #[test]

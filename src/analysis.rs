@@ -1,8 +1,10 @@
 use crate::diagnostic::{Diagnostic, Error};
+use crate::eval::Value;
 use crate::parser::{Block, Constant, Expr, ExprKind, FunctionBody, Item, Name, Statement};
 use crate::source::Span;
 use crate::types::{Literal, Operator, Signature, Type};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// Checked stack operations. Binary carries the operand type, If the result type.
 #[derive(Debug, PartialEq, Eq)]
@@ -11,6 +13,9 @@ pub enum Op {
     Read(u32),
     Parameter(u32),
     Call(u32),
+    FunctionRef(u32),
+    /// Consumes the arguments followed by the saved target.
+    Invoke(Rc<Signature>),
     Binary(Operator, Type),
     If(Type),
     Else,
@@ -21,7 +26,7 @@ pub enum Op {
 
 #[derive(Debug)]
 pub struct Function {
-    pub signature: Signature,
+    pub signature: Rc<Signature>,
     pub locals: Vec<Type>,
     pub ops: Vec<Op>,
 }
@@ -33,7 +38,7 @@ pub struct Program {
 }
 
 // Declaration IDs are independent of the per-body Wasm slots.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Binding {
     Global(usize, Span),
     Local(u32, Type, Span),
@@ -55,12 +60,20 @@ struct Body {
     ops: Vec<Op>,
 }
 
+impl Body {
+    fn slot(&mut self, ty: Type) -> u32 {
+        let slot = self.locals.len() as u32;
+        self.locals.push(ty);
+        slot
+    }
+}
+
 struct Analyzer<'a> {
     scopes: Vec<HashMap<&'a str, usize>>,
     declarations: Vec<Declaration<'a>>,
     functions: Vec<Function>,
     main: Option<(usize, Function)>,
-    globals: Vec<Literal>,
+    globals: Vec<Value>,
     fuel: usize,
 }
 
@@ -97,11 +110,11 @@ fn mark_used(
     declarations: &[Declaration],
     used: &mut [bool],
     mut pending: Vec<usize>,
-    follow: impl Fn(Binding) -> bool,
+    follow: impl Fn(&Binding) -> bool,
 ) {
     while let Some(id) = pending.pop() {
         let decl = &declarations[id];
-        if !used[id] && follow(decl.binding) {
+        if !used[id] && follow(&decl.binding) {
             used[id] = true;
             pending.extend(&decl.dependencies);
         }
@@ -215,11 +228,14 @@ impl<'a> Analyzer<'a> {
                 } else {
                     Binding::Function(self.functions.len() as u32, *span)
                 };
+                let is_main = matches!(binding, Binding::Main);
                 let id = self.declare(*name, binding)?;
                 self.scopes.push(HashMap::with_capacity(params.len()));
                 for (index, param) in params.iter().enumerate() {
-                    let param_id =
-                        self.declare(param.name, Binding::Parameter(index as u32, param.ty))?;
+                    let param_id = self.declare(
+                        param.name,
+                        Binding::Parameter(index as u32, param.ty.clone()),
+                    )?;
                     self.bind(param_id, Vec::new());
                 }
                 let mut code = Body::default();
@@ -227,14 +243,14 @@ impl<'a> Analyzer<'a> {
                 let result = self.function_body(body, &mut code, &mut deps)?;
                 self.scopes.pop();
                 let function = Function {
-                    signature: Signature {
-                        params: params.iter().map(|p| p.ty).collect(),
+                    signature: Rc::new(Signature {
+                        params: params.iter().map(|p| p.ty.clone()).collect(),
                         result,
-                    },
+                    }),
                     locals: code.locals,
                     ops: code.ops,
                 };
-                if matches!(binding, Binding::Main) {
+                if is_main {
                     self.main = Some((id, function));
                 } else {
                     self.functions.push(function);
@@ -252,18 +268,18 @@ impl<'a> Analyzer<'a> {
         deps: &mut Vec<usize>,
     ) -> Result<Option<Type>, Diagnostic> {
         match source {
-            FunctionBody::Scalar(ty, block) => {
+            FunctionBody::Pure(ty, block) => {
                 let found = self.block_contents(block, body, deps)?;
                 if found != *ty {
                     return Err(Diagnostic {
                         span: block.result.span,
                         error: Error::ReturnMismatch {
-                            expected: *ty,
+                            expected: ty.clone(),
                             found,
                         },
                     });
                 }
-                Ok(Some(*ty))
+                Ok(Some(ty.clone()))
             }
             FunctionBody::Unit(statements) => {
                 for statement in statements {
@@ -271,6 +287,12 @@ impl<'a> Analyzer<'a> {
                         Statement::Const(c) => self.local(c, body)?,
                         Statement::Whisper(value) => {
                             let ty = self.resolve(value, body, deps)?;
+                            if matches!(ty, Type::Func(_)) {
+                                return Err(Diagnostic {
+                                    span: value.span,
+                                    error: Error::WhisperRelic,
+                                });
+                            }
                             body.ops.push(Op::Whisper(ty));
                         }
                         Statement::Call(name, args) => {
@@ -289,9 +311,8 @@ impl<'a> Analyzer<'a> {
     }
 
     fn local(&mut self, c: &Constant<'a>, body: &mut Body) -> Result<(), Diagnostic> {
-        let slot = body.locals.len() as u32;
-        let id = self.declare(c.name, Binding::Local(slot, c.ty, c.span))?;
-        body.locals.push(c.ty);
+        let slot = body.slot(c.ty.clone());
+        let id = self.declare(c.name, Binding::Local(slot, c.ty.clone(), c.span))?;
         let deps = self.initializer(c, body)?;
         body.ops.push(Op::Bind(slot));
         self.bind(id, deps);
@@ -306,7 +327,7 @@ impl<'a> Analyzer<'a> {
             return Err(Diagnostic {
                 span: c.value.span,
                 error: Error::DeclarationMismatch {
-                    expected: c.ty,
+                    expected: c.ty.clone(),
                     found,
                 },
             });
@@ -339,13 +360,17 @@ impl<'a> Analyzer<'a> {
     }
 
     fn lookup(&self, name: Name, deps: &mut Vec<usize>) -> Option<Binding> {
-        let &id = self
+        let Some(&id) = self
             .scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.get(name.text))?;
+            .find_map(|scope| scope.get(name.text))
+        else {
+            // Diagnose uses of the entry point even inside its own body.
+            return (name.text == "main").then_some(Binding::Main);
+        };
         deps.push(id);
-        Some(self.declarations[id].binding)
+        Some(self.declarations[id].binding.clone())
     }
 
     fn call(
@@ -359,8 +384,40 @@ impl<'a> Analyzer<'a> {
             span: name.span,
             error,
         };
+        if name.text == "invoke" {
+            let Some((target, args)) = args.split_first() else {
+                return Err(error(Error::MissingTarget));
+            };
+            let ty = self.resolve(target, body, deps)?;
+            let Type::Func(sig) = ty else {
+                return Err(Diagnostic {
+                    span: target.span,
+                    error: Error::InvalidTarget(ty),
+                });
+            };
+            // call_indirect takes the table index last. A distinct slot keeps
+            // the target safe across nested invokes in the arguments.
+            let saved = (!args.is_empty()).then(|| {
+                let slot = body.slot(Type::Func(sig.clone()));
+                body.ops.push(Op::Bind(slot));
+                slot
+            });
+            self.arguments(name, args, &sig, body, deps)?;
+            if let Some(slot) = saved {
+                body.ops.push(Op::Read(slot));
+            }
+            let result = sig.result.clone();
+            body.ops.push(Op::Invoke(sig));
+            return Ok(result);
+        }
         let callee = match self.lookup(name, deps) {
-            Some(Binding::Function(i, _)) => i as usize,
+            Some(Binding::Function(i, _)) => i,
+            Some(Binding::Parameter(_, Type::Func(_)) | Binding::Local(_, Type::Func(_), _)) => {
+                return Err(error(Error::DirectRelicCall));
+            }
+            Some(Binding::Global(i, _)) if matches!(self.globals[i], Value::Function(_)) => {
+                return Err(error(Error::DirectRelicCall));
+            }
             Some(Binding::Parameter(..)) => {
                 return Err(error(Error::ParameterNotCallable(name.text.into())));
             }
@@ -368,10 +425,23 @@ impl<'a> Analyzer<'a> {
                 return Err(error(Error::NotCallable(name.text.into())));
             }
             Some(Binding::Main) => return Err(error(Error::MainCall)),
-            None if name.text == "main" => return Err(error(Error::MainCall)),
             None => return Err(error(Error::UndefinedFunction(name.text.into()))),
         };
-        let count = self.functions[callee].signature.params.len();
+        let sig = self.functions[callee as usize].signature.clone();
+        self.arguments(name, args, &sig, body, deps)?;
+        body.ops.push(Op::Call(callee));
+        Ok(sig.result.clone())
+    }
+
+    fn arguments(
+        &mut self,
+        name: Name,
+        args: &[Expr<'a>],
+        sig: &Signature,
+        body: &mut Body,
+        deps: &mut Vec<usize>,
+    ) -> Result<(), Diagnostic> {
+        let count = sig.params.len();
         if args.len() != count {
             return Err(Diagnostic {
                 span: name.span,
@@ -382,23 +452,21 @@ impl<'a> Analyzer<'a> {
                 },
             });
         }
-        for (i, arg) in args.iter().enumerate() {
-            let expected = self.functions[callee].signature.params[i];
+        for (i, (arg, expected)) in args.iter().zip(&sig.params).enumerate() {
             let found = self.resolve(arg, body, deps)?;
-            if found != expected {
+            if found != *expected {
                 return Err(Diagnostic {
                     span: arg.span,
                     error: Error::ArgumentMismatch {
                         name: name.text.into(),
                         position: i + 1,
-                        expected,
+                        expected: expected.clone(),
                         found,
                     },
                 });
             }
         }
-        body.ops.push(Op::Call(callee as u32));
-        Ok(self.functions[callee].signature.result)
+        Ok(())
     }
 
     fn resolve(
@@ -420,12 +488,25 @@ impl<'a> Analyzer<'a> {
                 let (op, ty) = match self.lookup(*name, deps) {
                     Some(Binding::Parameter(i, ty)) => (Op::Parameter(i), ty),
                     Some(Binding::Local(i, ty, _)) => (Op::Read(i), ty),
-                    Some(Binding::Global(i, _)) => {
-                        let value = self.globals[i];
-                        (Op::Literal(value), value.ty())
+                    Some(Binding::Global(i, _)) => match self.globals[i] {
+                        Value::Scalar(v) => (Op::Literal(v), v.ty()),
+                        Value::Function(i) => (
+                            Op::FunctionRef(i),
+                            Type::Func(self.functions[i as usize].signature.clone()),
+                        ),
+                    },
+                    Some(Binding::Function(i, _)) => {
+                        let sig = &self.functions[i as usize].signature;
+                        if sig.result.is_none() {
+                            return Err(error(Error::UnitReference));
+                        }
+                        (Op::FunctionRef(i), Type::Func(sig.clone()))
                     }
-                    Some(Binding::Main | Binding::Function(..)) => {
-                        return Err(error(Error::FunctionValue));
+                    Some(Binding::Main) => {
+                        return Err(Diagnostic {
+                            span: name.span,
+                            error: Error::MainReference,
+                        });
                     }
                     None if body.global_initializer => return Err(error(Error::Undefined)),
                     None => return Err(error(Error::UndefinedParameter)),
@@ -447,23 +528,17 @@ impl<'a> Analyzer<'a> {
                 let zero = body.ops.len();
                 body.ops.push(Op::Literal(Literal::Int32(0)));
                 let ty = self.resolve(value, body, deps)?;
-                match ty {
-                    Type::Bool => {
-                        return Err(Diagnostic {
-                            span: value.span,
-                            error: Error::ExpectedInteger,
-                        });
-                    }
-                    Type::Int64 => body.ops[zero] = Op::Literal(Literal::Int64(0)),
-                    Type::Int32 => {}
+                if ty == Type::Int64 {
+                    body.ops[zero] = Op::Literal(Literal::Int64(0));
                 }
+                let result = Self::operator_result(Operator::Sub, &ty, value.span)?;
                 body.ops.push(Op::Binary(Operator::Sub, ty));
-                Ok(ty)
+                Ok(result)
             }
             ExprKind::Chain(first, rest) => {
                 let ty = self.resolve(first, body, deps)?;
                 for (op, rhs) in rest {
-                    self.binary(first, ty, *op, rhs, body, deps)?;
+                    self.binary(first, ty.clone(), *op, rhs, body, deps)?;
                 }
                 Ok(ty)
             }
@@ -483,7 +558,7 @@ impl<'a> Analyzer<'a> {
                 let header = body.ops.len();
                 body.ops.push(Op::If(Type::Bool));
                 let expected = self.child_block(yes, body, deps)?;
-                body.ops[header] = Op::If(expected);
+                body.ops[header] = Op::If(expected.clone());
                 body.ops.push(Op::Else);
                 let found = self.child_block(no, body, deps)?;
                 if expected != found {
@@ -498,6 +573,17 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    fn operator_result(op: Operator, ty: &Type, span: Span) -> Result<Type, Diagnostic> {
+        op.result(ty).ok_or(Diagnostic {
+            span,
+            error: if matches!(ty, Type::Func(_)) {
+                Error::RelicOperand
+            } else {
+                Error::ExpectedInteger
+            },
+        })
+    }
+
     fn binary(
         &mut self,
         left: &Expr,
@@ -507,10 +593,7 @@ impl<'a> Analyzer<'a> {
         body: &mut Body,
         deps: &mut Vec<usize>,
     ) -> Result<Type, Diagnostic> {
-        let result = op.result(expected).ok_or(Diagnostic {
-            span: left.span,
-            error: Error::ExpectedInteger,
-        })?;
+        let result = Self::operator_result(op, &expected, left.span)?;
         let found = self.resolve(right, body, deps)?;
         if found != expected {
             return Err(Diagnostic {
@@ -531,6 +614,134 @@ mod tests {
 
     fn check(source: &str) -> Result<Program, Vec<Diagnostic>> {
         analyze(&parser::parse(&lexer::lex(source).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn invoke_evaluates_target_then_arguments_once_and_preserves_nested_targets() {
+        use Op::*;
+        let p = check(
+            "func sub(a:int32,b:int32)->int32{a-b}
+             func pick()->func(int32,int32)->int32{sub}
+             func first()->int32{int32(8)}
+             func second()->int32{int32(3)}
+             func third()->int32{int32(1)}
+             func main()->unit{whisper(invoke(pick(),first(),invoke(sub,second(),third())));}",
+        )
+        .unwrap();
+        let sig = &p.functions[0].signature;
+        assert_eq!(p.main.locals, vec![Type::Func(sig.clone()); 2]);
+        assert_eq!(p.functions[1].ops, [FunctionRef(0)]);
+        assert_eq!(
+            p.main.ops,
+            [
+                Call(1),
+                Bind(0),
+                Call(2),
+                FunctionRef(0),
+                Bind(1),
+                Call(3),
+                Call(4),
+                Read(1),
+                Invoke(sig.clone()),
+                Read(0),
+                Invoke(sig.clone()),
+                Whisper(Type::Int32)
+            ]
+        );
+    }
+
+    #[test]
+    fn references_obey_scope_and_pure_value_rules_even_in_dead_code() {
+        use Error::*;
+        let prefix = "func id(x:bool)->bool{x} const f:func(bool)->bool=id; ";
+        for (tail, error) in [
+            ("func g()->bool{f(true)}", DirectRelicCall),
+            ("func g(f:func(bool)->bool)->bool{f(true)}", DirectRelicCall),
+            (
+                "func g()->bool{const id:func(bool)->bool=id;id(true)}",
+                DirectRelicCall,
+            ),
+            (
+                "func g()->bool{if true{true}else{invoke(false)}}",
+                InvalidTarget(Type::Bool),
+            ),
+            ("func g()->bool{invoke()}", MissingTarget),
+            (
+                "func g()->bool{invoke(id)}",
+                ArgumentCount {
+                    name: "invoke".into(),
+                    expected: 1,
+                    found: 0,
+                },
+            ),
+            (
+                "func g()->bool{invoke(f,true,false)}",
+                ArgumentCount {
+                    name: "invoke".into(),
+                    expected: 1,
+                    found: 2,
+                },
+            ),
+            (
+                "func g()->bool{invoke(f,int32(1))}",
+                ArgumentMismatch {
+                    name: "invoke".into(),
+                    position: 1,
+                    expected: Type::Bool,
+                    found: Type::Int32,
+                },
+            ),
+            ("func g()->bool{invoke(g)}", UndefinedParameter("g".into())),
+            (
+                "func g()->bool{invoke(h)} func h()->bool{true}",
+                UndefinedParameter("h".into()),
+            ),
+            ("func g()->unit{invoke(f,true);}", DiscardedResult),
+            ("func g()->unit{whisper(f);}", WhisperRelic),
+            ("func g()->bool{f==id}", RelicOperand),
+            ("func g()->bool{-id}", RelicOperand),
+            ("func g()->bool{f+id}", RelicOperand),
+            (
+                "func g()->unit{} const x:bool=invoke(g);",
+                UnitReference("g".into()),
+            ),
+            ("func main()->unit{whisper(invoke(main));}", MainReference),
+            (
+                "func main()->unit{} const x:bool=invoke(main);",
+                MainReference,
+            ),
+        ] {
+            assert_eq!(
+                check(&format!("{prefix}{tail}")).unwrap_err()[0].error,
+                error,
+                "{tail}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_signatures_must_match_in_returns_and_direct_arguments() {
+        let source = "func b(x:bool)->bool{x}
+                      func get()->func(bool)->bool{b}
+                      func take(make:func()->func(int32)->int32)->int32{invoke(invoke(make),int32(0))}";
+        for (tail, part) in [
+            ("func wrong()->func()->func(int32)->int32{get}", "get"),
+            ("func main()->unit{whisper(take(get));}", "get"),
+        ] {
+            let source = format!("{source}{tail}");
+            let errors = check(&source).unwrap_err();
+            let d = &errors[0];
+            assert_eq!(&source[d.span.start..d.span.end], part);
+            let (Error::ReturnMismatch { expected, found }
+            | Error::ArgumentMismatch {
+                expected, found, ..
+            }) = &d.error
+            else {
+                panic!("{d:?}");
+            };
+            assert_eq!(expected.to_string(), "func() -> func(int32) -> int32");
+            assert_eq!(found.to_string(), "func() -> func(bool) -> bool");
+        }
     }
 
     #[test]
@@ -555,7 +766,7 @@ mod tests {
             ),
             (
                 "func u()->unit{} func main()->unit{whisper(u);}",
-                FunctionValue("u".into()),
+                UnitReference("u".into()),
             ),
             (
                 "func u()->unit{} func main()->unit{whisper(u());}",
@@ -652,7 +863,7 @@ mod tests {
              whisper({const value:bool=value; const pick:bool=pick(); value==pick});}",
         )
         .unwrap();
-        assert_eq!(p.functions[1].locals, [Type::Int32; 3]);
+        assert_eq!(p.functions[1].locals, vec![Type::Int32; 3]);
         assert_eq!(
             p.functions[1].ops,
             [
@@ -861,7 +1072,7 @@ mod tests {
              func main()->unit{whisper(flip(sub(int32(7),int32(2)),int32(9)));}",
         )
         .unwrap();
-        assert_eq!(program.functions[0].signature.params, [Type::Int32; 2]);
+        assert_eq!(program.functions[0].signature.params, vec![Type::Int32; 2]);
         assert_eq!(
             program.functions[1].ops,
             [Parameter(1), Parameter(0), Call(0)]
@@ -954,7 +1165,7 @@ mod tests {
                         Error::ArgumentMismatch {
                             name: "f".into(),
                             position: 2,
-                            expected,
+                            expected: expected.clone(),
                             found
                         }
                     );
@@ -1007,7 +1218,7 @@ mod tests {
              whisper(b);}",
         )
         .unwrap();
-        assert_eq!(p.main.locals, [Type::Int64; 2]);
+        assert_eq!(p.main.locals, vec![Type::Int64; 2]);
         assert_eq!(p.functions.len(), 2);
         assert_eq!(p.functions[1].signature.result, Some(Type::Int64));
         assert_eq!(
@@ -1059,7 +1270,7 @@ mod tests {
             ),
             (
                 "func f()->bool{true} func main()->unit{whisper(f);}",
-                Error::FunctionValue("f".into()),
+                Error::WhisperRelic,
             ),
             (
                 "func g()->bool{if true {false} else {f}} const f:bool=true;",
@@ -1088,7 +1299,13 @@ mod tests {
                 } else {
                     let errors = check(&source).unwrap_err();
                     assert_eq!(errors.len(), 1);
-                    assert_eq!(errors[0].error, Error::ReturnMismatch { expected, found });
+                    assert_eq!(
+                        errors[0].error,
+                        Error::ReturnMismatch {
+                            expected,
+                            found: found.clone()
+                        }
+                    );
                     let span = errors[0].span;
                     assert_eq!(&source[span.start..span.end], "f()");
                 }
@@ -1247,11 +1464,11 @@ mod tests {
             ("true", Type::Bool),
         ];
         for op in ["+", "-", "==", "!=", "<", "<=", ">", ">="] {
-            for (left, expected) in values {
-                for (right, found) in values {
+            for (left, expected) in &values {
+                for (right, found) in &values {
                     let source = format!("func main()->unit{{whisper({left} {op} {right});}}");
                     let result = check(&source);
-                    if expected == Type::Bool && !matches!(op, "==" | "!=") {
+                    if *expected == Type::Bool && !matches!(op, "==" | "!=") {
                         assert_eq!(
                             result.unwrap_err()[0].error,
                             Error::ExpectedInteger,
@@ -1260,7 +1477,10 @@ mod tests {
                     } else if expected != found {
                         assert_eq!(
                             result.unwrap_err()[0].error,
-                            Error::OperandMismatch { expected, found },
+                            Error::OperandMismatch {
+                                expected: expected.clone(),
+                                found: found.clone()
+                            },
                             "{source}"
                         );
                     } else {
