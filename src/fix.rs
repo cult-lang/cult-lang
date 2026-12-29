@@ -1,13 +1,16 @@
 use crate::diagnostic::{Diagnostic, Error};
 
-/// All current initializers are pure and non-trapping. Only remove declarations
+/// All current initializers and bodies are pure. Only remove declarations
 /// after successful resolution, in the source order supplied by analysis.
 pub fn remove_unused(source: &str, errors: &[Diagnostic]) -> Option<String> {
     let mut fixed = String::new();
     let mut cursor = 0;
     for diagnostic in errors {
-        let Error::Unused { declaration, .. } = &diagnostic.error else {
-            return None;
+        let declaration = match &diagnostic.error {
+            Error::Unused { declaration, .. } | Error::UnusedFunction { declaration, .. } => {
+                declaration
+            }
+            _ => return None,
         };
         let mut start = declaration.start;
         let mut end = declaration.end;
@@ -48,6 +51,18 @@ mod tests {
         );
         check(&fixed).unwrap();
         assert_eq!(remove_unused(&fixed, &[]).unwrap(), fixed);
+    }
+
+    #[test]
+    fn removes_adjacent_functions_and_constants_without_touching_live_calls() {
+        let live = "fn live()->bool{true}";
+        let source =
+            format!("{live}fn dead()->bool{{\r\n live()\r\n}}const x:bool=dead();whisper(live());");
+        let errors = check(&source).unwrap_err();
+        assert_eq!(errors.len(), 2);
+        let fixed = remove_unused(&source, &errors).unwrap();
+        assert_eq!(fixed, format!("{live}whisper(live());"));
+        check(&fixed).unwrap();
     }
 
     #[test]

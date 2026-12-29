@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The roadmap, browser and other future work describe proposals.
+The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Only language milestone 1 is implemented in this PR.
 
 ## Agreed goals
 
@@ -47,7 +47,7 @@ Wasm isolates the guest from the host, but a guest can still use freed memory in
 
 ## Compiler and host
 
-Prefer **Rust** for both the compiler and eventual host. It offers memory safety and mature Wasm libraries. C++ is also viable. The size of the guest module depends on the code and data emitted and any runtime linked into it, not the compiler’s implementation language.
+Prefer **Rust** for both the compiler and an optional standalone host. It offers memory safety and mature Wasm libraries. C++ is also viable. The size of the guest module depends on the code and data emitted and any runtime linked into it, not the compiler’s implementation language.
 
 1. **Lexer:** turn source into tokens with source spans.
 2. **Parser:** build an abstract syntax tree (AST), preserving spans for diagnostics.
@@ -57,28 +57,55 @@ Prefer **Rust** for both the compiler and eventual host. It offers memory safety
 
 Other targets could include browsers or Wasmtime. The host supplies capabilities through imports and calls exported functions. A custom host can [embed Wasmtime](https://docs.wasmtime.dev/lang.html); writing an execution engine is a separate, optional project.
 
-## Proposed roadmap
+## Language roadmap
+
+Build the language first, in small, independently testable PRs. The goal is to compile an entire `index.wasm` that sets a colored background, creates a button and requests a native browser alert when the user clicks it. Test the module against a mock host before starting browser work.
+
+For every milestone, update the specification, add unit tests for each affected compiler stage and exercise the change end to end. Include invalid inputs, source diagnostics and fix safety. Validate and execute generated Wasm, compare repeated builds byte for byte and track size on small examples.
+
+1. **Parameterless functions (implemented in this PR).** Require an explicit return type and one pure expression. Call earlier functions directly. See the [scope rules](SPEC.md#statements-and-name-scope) and [answer.cult](examples/answer.cult), which prints `42` in 69 bytes of Wasm.
+2. **Typed parameters (next).** Require each parameter's type. Check argument count, order and exact types at every call.
+3. **Local constants and lexical scope.** Require explicit types, define visibility within blocks and reject out-of-scope reads.
+4. **No-result functions and statement sequences.** Specify an explicit `unit` or equivalent no-result type and multi-statement bodies. Check evaluation order and the declared result.
+5. **Typed effects.** Require explicit effect declarations and reject undeclared effects through chains of calls. Establish these checks before adding general host imports.
+6. **Explicit Wasm exports.** Let a program expose a typed entry point and callbacks. Verify their names and signatures and keep other functions private.
+7. **Explicit typed host imports.** Declare each import's module, name, signature and effects. Check calls against those declarations and inspect the emitted import table.
+8. **Linear memory and typed pointers.** Start with read-only static data in Wasm linear memory. Specify its layout, pointer types and bounds before adding general allocation.
+9. **UTF-8 string literals.** Represent a literal by a pointer and byte length. Test empty strings and multibyte characters across the host boundary.
+10. **Minimal browser bindings.** Declare just the operations to set a background color, create a button and show an alert. Test each binding against a mock host.
+11. **Complete Cult demo.** Compile the whole page to `index.wasm`. Have a deterministic mock host call `main`, check the color and button label, then simulate a click by calling `on_click`. Assert that no alert occurs at startup and exactly one `Hello!` alert occurs per click.
+
+### Typed effect declarations (future proposal)
+
+The syntax below is illustrative and outside the current grammar. It shows how later string and UI features could use the effect system.
+
+```text
+fn add(a: int32, b: int32) -> int32 effects() { a + b }
+fn on_click() -> unit effects(ui.alert) { ui.alert("Hello!"); }
+```
+
+Every function and host import would declare an explicit set of effects. There is no effect inference. `effects()` means pure. The compiler checks each operation and requires the caller's set to cover every callee's declared effects, including calls in either branch of an `if`. A helper that calls `on_click` must therefore declare `ui.alert`, as must its callers.
+
+An effect describes what a computation may do. A typed error describes a failure it can report. A declaration alone grants no host permission: the host still decides which capabilities to supply. Open questions include whether to reject overdeclared effects and how effect names should relate to capabilities scoped to an origin.
+
+Purity does not guarantee totality. A pure computation may fail to terminate or exhaust resources such as the Wasm call stack. Optimizations and `cult fix` must preserve behavior. Never erase an effectful call or initializer merely because its result is unused.
+
+### Broader language and host ideas
 
 1. **Core language:** build on `int32`, `int64`, `bool`, locals, arithmetic, conditionals, imports and exports. Explore 32- and 64-bit floats, functions and basic loops. Include strict checks, diagnostics, safe fixes, and tests.
 2. **Data and memory:** add structs, typed pointers, explicit memory operations, then manual allocation and deallocation once lifetime rules are clear.
 3. **Functional features:** add function values and composition helpers, sum types and pattern matching, then closures.
 4. **Host integration:** build a custom host when concrete capability needs emerge.
 
-### First steps for functions
-
-1. Define and call parameterless functions with explicit return types.
-2. Add explicitly typed parameters and check arguments at each call.
-3. Add function-local scope for bindings.
-
 Leave first-class function values, closures and other larger features for later stages.
 
 ### Future function milestone acceptance criteria
 
-This example sketches proposed syntax for a future milestone:
+This separate example sketches future syntax, including multiplication, effects and exports:
 
 ```text
-fn square(x: int32) -> int32 { x * x }
-export fn main() -> int32 { square(int32(7)) }
+fn square(x: int32) -> int32 effects() { x * x }
+export fn main() -> int32 effects() { square(int32(7)) }
 ```
 
 - Compile this example to a tiny, standalone `.wasm` file with no imports or linked runtime. Record its byte size as a regression baseline.
@@ -88,7 +115,7 @@ export fn main() -> int32 { square(int32(7)) }
 
 ## Strict checks and fixes
 
-Treat unused constants, variables, and imports, unreachable code, and implicit type coercions as errors. Require explicit mutation and pointer operations.
+Treat unused constants, functions, variables, and imports, unreachable code, and implicit type coercions as errors. Require explicit mutation and pointer operations.
 
 Give each diagnostic a stable code, a highlighted source span with line and column, a reason, and a suggested fix when possible. For example:
 
@@ -119,13 +146,24 @@ Automatic fixes must be deterministic, behavior-preserving, and idempotent: runn
 - Who owns allocated memory, who frees it, and which lifetime errors can the compiler detect?
 - How should composition read in source, and which closure environments may outlive their enclosing function?
 
-## Long-term vision: a Wasm-first browser
+## Browser roadmap
 
-This is future work, outside the current compiler and function milestones. A user could navigate directly to `https://example.org/index.wasm`, served as `application/wasm`, and interact with the site. Standard browsers do not natively open raw Wasm modules as interactive documents.
+Start this work only after language milestone 11 passes. The goal is a Wasm-first Chromium fork: navigate directly to `https://example.org/index.wasm`, see a clickable button on a colored background and get a genuine browser-native alert on click. Standard browsers do not natively open raw Wasm modules as interactive documents.
 
-### Native proof of concept
+Specify and test each step independently:
 
-Start with Rust, Wasmtime and a native UI toolkit. Neither the site nor the native host should require HTML or JavaScript. Defer a Chromium fork. A future Chromium-based browser could reuse existing rendering technologies, but full web compatibility is outside this proposal.
+1. **Version the minimal ABI.** Specify the signatures of imports `set_background`, `create_button` and `alert` and exports `main` and `on_click`. Define the color encoding, UTF-8 memory ranges and callback contract.
+2. **Build a standalone reference fixture.** Write a minimal WebAssembly text (WAT) module and run it in headless host tests without depending on JavaScript source. Derive the fixture from Cult output or compare the two modules' interfaces and observable calls.
+3. **Establish the Chromium baseline.** Fork Chromium, pin an upstream revision and build `content_shell`. Verify ordinary web navigation and rendering before changing document handling.
+4. **Gate Wasm navigation behind a feature flag.** Handle only top-level HTTPS responses served as `application/wasm`. Honor attachment downloads and origin rules. Never sniff arbitrary binaries for Wasm.
+5. **Instantiate in the sandboxed renderer.** Use native integration with Chromium's existing V8 Wasm engine, without JavaScript source. Validate the module and its imports against the versioned ABI before running guest code.
+6. **Render through Blink.** Map native host calls to the page background and a real button. Check guest memory ranges before reading labels or other data.
+7. **Dispatch clicks and show a native alert.** Route a user click to the typed `on_click` export. Handle `alert` through Chromium's native dialog machinery in the browser process. Preserve user activation, the document's origin and the renderer sandbox across the process boundary.
+8. **Test the full Chromium build.** Serve the demo over HTTPS and verify the color, button and native alert end to end. No HTML or JavaScript may be served or executed for the Wasm page. Test malformed modules, invalid imports, traps, resource limits and compatibility with normal navigation, including with the flag off.
+
+### Optional standalone host experiment
+
+A separate Rust host could embed Wasmtime and use a native UI toolkit without HTML or JavaScript. This experiment is optional and independent of the Chromium fork. It can explore isolation and host capabilities without taking on full web compatibility.
 
 1. Download the module over HTTPS, check the media type and validate the Wasm binary. Check each import against the allowed host API version, name and type before instantiation.
 2. Instantiate the module in Wasmtime in an isolated sandbox for the site. Expose a typed, versioned host API for rendering text and buttons. Deliver user input events, starting with button clicks, to typed guest callbacks.
@@ -133,7 +171,7 @@ Start with Rust, Wasmtime and a native UI toolkit. Neither the site nor the nati
 
 Add guest networking and storage later, behind explicit permissions scoped to the site’s origin. The host’s ability to fetch the initial module grants the guest no network access.
 
-### First acceptance demo: a clickable counter
+### Additional standalone demo: a clickable counter
 
 - Serve the entire site as a single `index.wasm` file. Navigate to its HTTPS URL and verify that the counter starts at zero and increments once per click.
 - Try a module that requests an unapproved import. Verify that the host rejects it before any guest code runs.

@@ -11,6 +11,7 @@ pub enum Error {
     ExpectedStatement,
     ExpectedOperand,
     Undefined(String),
+    UndefinedFunction(String),
     Duplicate(String),
     InvalidInteger,
     OutOfRange(Type),
@@ -27,6 +28,14 @@ pub enum Error {
     BranchMismatch { expected: Type, found: Type },
     MissingElse,
     ExpectedBoolLiteral,
+    UnusedFunction { name: String, declaration: Span },
+    MissingReturnType,
+    ReturnMismatch { expected: Type, found: Type },
+    NotCallable(String),
+    FunctionValue(String),
+    Capture(String),
+    Parameters,
+    Arguments,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,27 +55,27 @@ impl Diagnostic {
             Error::InvalidToken(c) => (
                 "E0002",
                 format!("unexpected character `{}`", c.escape_debug()),
-                "use ASCII names, decimal digits, or Cult punctuation: = ; : ( ) { } + - == != < <= > >=",
+                "use ASCII names, decimal digits, or Cult punctuation: = ; : ( ) { } -> + - == != < <= > >=",
             ),
             Error::ExpectedSymbol(symbol) => (
                 "E0003",
                 format!("expected `{symbol}`"),
                 match symbol {
-                    ';' => "end each statement with a semicolon",
+                    ';' => "end `const` and `whisper` with a semicolon",
                     '=' => "use `const name: type = expression;`",
-                    '{' | '}' => "enclose each branch in braces with exactly one expression",
-                    _ => "balance parentheses and use `whisper(expression);`",
+                    '{' | '}' => "enclose one expression in braces without a semicolon",
+                    _ => "balance parentheses; functions use empty `()`",
                 },
             ),
             Error::ExpectedName => (
                 "E0003",
-                "expected a constant name".into(),
+                "expected a declaration name".into(),
                 "choose a non-reserved name starting with a letter or `_`",
             ),
             Error::ExpectedStatement => (
                 "E0003",
-                "expected `const` or `whisper`".into(),
-                "use `const name: type = expression;` or `whisper(expression);`",
+                "expected `const`, `fn` or `whisper`".into(),
+                "end `const` and `whisper` with `;` and function declarations with `}`",
             ),
             Error::ExpectedOperand => (
                 "E0003",
@@ -78,10 +87,15 @@ impl Diagnostic {
                 format!("undefined constant `{name}`"),
                 "check the spelling or declare the constant before this use",
             ),
+            Error::UndefinedFunction(name) => (
+                "E0004",
+                format!("undefined function `{name}`"),
+                "declare the function before this call; recursive and forward calls are forbidden",
+            ),
             Error::Duplicate(name) => (
                 "E0005",
-                format!("duplicate constant `{name}`"),
-                "choose a different name or remove the second declaration",
+                format!("duplicate name `{name}`"),
+                "choose a unique name across all constants and functions",
             ),
             Error::InvalidInteger => (
                 "E0006",
@@ -100,7 +114,7 @@ impl Diagnostic {
             Error::TooDeep => (
                 "E0008",
                 "expression nested too deeply".into(),
-                "split the expression into smaller constant declarations",
+                "split the expression into smaller declarations",
             ),
             Error::MissingAnnotation => (
                 "E0009",
@@ -110,7 +124,7 @@ impl Diagnostic {
             Error::ExpectedType => (
                 "E0010",
                 "expected a supported type".into(),
-                "declare `int32`, `int64` or `bool`; only `int32` and `int64` take decimal literals",
+                "use `int32`, `int64` or `bool`; only integer types take decimal literals, and functions take no arguments",
             ),
             Error::BareInteger => (
                 "E0011",
@@ -162,6 +176,46 @@ impl Diagnostic {
                 "expected a boolean literal".into(),
                 "write `true` or `false`; `bool` is a declaration type",
             ),
+            Error::UnusedFunction { name, .. } => (
+                "E0021",
+                format!("unused function `{name}`"),
+                "use the result in `whisper` or remove the declaration with `cult fix`",
+            ),
+            Error::MissingReturnType => (
+                "E0022",
+                "missing explicit function return type".into(),
+                "write `-> int32`, `-> int64` or `-> bool` after `()`",
+            ),
+            Error::ReturnMismatch { expected, found } => (
+                "E0023",
+                format!("function declares `{expected}` but its body has type `{found}`"),
+                "match the body and return types exactly; there are no implicit conversions",
+            ),
+            Error::NotCallable(name) => (
+                "E0024",
+                format!("constant `{name}` cannot be called"),
+                "read a constant without parentheses at the top level",
+            ),
+            Error::FunctionValue(name) => (
+                "E0025",
+                format!("function `{name}` cannot be used as a value"),
+                "add `()` after the function name to call it",
+            ),
+            Error::Capture(name) => (
+                "E0026",
+                format!("function cannot capture top-level constant `{name}`"),
+                "use a literal or call an earlier function in the body",
+            ),
+            Error::Parameters => (
+                "E0027",
+                "function parameters are not supported".into(),
+                "declare the function with empty parentheses",
+            ),
+            Error::Arguments => (
+                "E0028",
+                "functions take no arguments".into(),
+                "call the function with empty parentheses",
+            ),
         };
         let (line, column) = self.span.line_column(source);
         let (text, marker) = self.span.snippet(source);
@@ -195,6 +249,7 @@ mod tests {
             (ExpectedStatement, "E0003"),
             (ExpectedOperand, "E0003"),
             (Undefined("x".into()), "E0004"),
+            (UndefinedFunction("x".into()), "E0004"),
             (Duplicate("x".into()), "E0005"),
             (InvalidInteger, "E0006"),
             (OutOfRange(Type::Int32), "E0007"),
@@ -230,11 +285,48 @@ mod tests {
             ),
             (MissingElse, "E0019"),
             (ExpectedBoolLiteral, "E0020"),
+            (
+                UnusedFunction {
+                    name: "x".into(),
+                    declaration: span,
+                },
+                "E0021",
+            ),
+            (MissingReturnType, "E0022"),
+            (
+                ReturnMismatch {
+                    expected: Type::Bool,
+                    found: Type::Int32,
+                },
+                "E0023",
+            ),
+            (NotCallable("x".into()), "E0024"),
+            (FunctionValue("x".into()), "E0025"),
+            (Capture("x".into()), "E0026"),
+            (Parameters, "E0027"),
+            (Arguments, "E0028"),
         ] {
             let text = Diagnostic { span, error }.render(Path::new("test.cult"), "x");
             assert!(text.starts_with(&format!("error[{code}]: ")), "{text}");
             assert!(text.contains("= help: "));
         }
+    }
+
+    #[test]
+    fn unused_function_highlights_only_the_name_and_suggests_fix() {
+        let source = "fn old() -> bool { false }";
+        let errors = crate::check(source).unwrap_err();
+        assert_eq!(
+            errors[0].render(Path::new("test.cult"), source),
+            concat!(
+                "error[E0021]: unused function `old`\n",
+                " --> test.cult:1:4\n",
+                "  |\n",
+                "1 | fn old() -> bool { false }\n",
+                "  |    ^^^\n",
+                "  = help: use the result in `whisper` or remove the declaration with `cult fix`"
+            )
+        );
     }
 
     #[test]
