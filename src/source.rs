@@ -28,6 +28,7 @@ impl Span {
             .split('\n')
             .next()
             .unwrap()
+            .trim_end_matches('\r')
             .chars()
             .count();
         (line, padding + &"^".repeat(width.max(1)))
@@ -51,11 +52,12 @@ mod tests {
 
     #[test]
     fn multiline_highlight_stops_at_the_first_line_in_character_units() {
-        let source = "aéß\nnext";
-        let span = Span {
-            start: 1,
-            end: source.len(),
-        };
-        assert_eq!(span.snippet(source), ("aéß", " ^^".to_owned()));
+        for source in ["aéß\nnext", "aéß\r\nnext"] {
+            let span = Span {
+                start: 1,
+                end: source.len(),
+            };
+            assert_eq!(span.snippet(source), ("aéß", " ^^".to_owned()));
+        }
     }
 }

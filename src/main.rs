@@ -5,6 +5,7 @@ mod fix;
 mod lexer;
 mod parser;
 mod source;
+mod types;
 
 use analysis::Program;
 use diagnostic::Diagnostic;
@@ -156,11 +157,11 @@ mod tests {
     #[test]
     fn pipeline_stops_before_unused_checks_on_other_errors() {
         for (tail, expected) in [
-            ("whisper(1*2);", Error::InvalidToken('*')),
+            ("whisper(int32(1)*int32(2));", Error::InvalidToken('*')),
             ("whisper();", Error::ExpectedOperand),
             ("whisper(y);", Error::Undefined("y".into())),
         ] {
-            let errors = check(&format!("const x=1; {tail}")).unwrap_err();
+            let errors = check(&format!("const x: int32 = int32(1); {tail}")).unwrap_err();
             assert_eq!(errors.len(), 1);
             assert_eq!(errors[0].error, expected);
         }
@@ -169,7 +170,8 @@ mod tests {
     #[test]
     fn every_nonempty_truncation_reports_a_renderable_error_without_panicking() {
         // Before the final semicolon the declaration is either incomplete or unused.
-        let program = "const value=-2147483648;\r\nwhisper(-(value+1));";
+        let program = "const value: int64 = int64(-9223372036854775808);\r\n\
+                       whisper(if value < int64(0) { -(value+int64(1)) } else { value });";
         assert!(check(program).is_ok());
         for end in 1..program.len() {
             let prefix = &program[..end];

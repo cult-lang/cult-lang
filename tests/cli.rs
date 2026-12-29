@@ -36,10 +36,11 @@ impl Case {
         fs::read_to_string(self.0.join("main.cult")).unwrap()
     }
 
-    fn execute(&self) -> String {
+    fn execute(&self, imports: &[&str]) -> String {
         let result = Command::new("node")
             .arg("tests/host.mjs")
             .arg(self.0.join("main.wasm"))
+            .args(imports)
             .output()
             .expect("Node.js is required for Wasm execution tests");
         assert!(
@@ -58,56 +59,184 @@ impl Drop for Case {
 }
 
 #[test]
-fn sample_is_compact_deterministic_and_executable() {
-    let case = Case::new(include_str!("../examples/hello.cult"));
-    case.cult(&["check", "main.cult"], 0);
-    assert!(!case.0.join("main.wasm").exists());
-    case.cult(&["build", "main.cult"], 0);
-    case.cult(&["build", "main.cult", "-o", "again.wasm"], 0);
-    let module = fs::read(case.0.join("main.wasm")).unwrap();
-    assert_eq!(module.len(), 75);
-    assert_eq!(module, fs::read(case.0.join("again.wasm")).unwrap());
-    assert_eq!(case.execute(), "12\n");
+fn examples_are_compact_deterministic_and_executable() {
+    for (source, size, imports, expected) in [
+        (
+            include_str!("../examples/hello.cult"),
+            75,
+            &["whisper"][..],
+            "12\n",
+        ),
+        (
+            include_str!("../examples/typed.cult"),
+            135,
+            &["whisper_int64", "whisper_bool"],
+            "-9223372036854775808\ntrue\n",
+        ),
+    ] {
+        let case = Case::new(source);
+        case.cult(&["check", "main.cult"], 0);
+        assert!(!case.0.join("main.wasm").exists());
+        case.cult(&["build", "main.cult"], 0);
+        case.cult(&["build", "main.cult", "-o", "again.wasm"], 0);
+        let module = fs::read(case.0.join("main.wasm")).unwrap();
+        assert_eq!(module.len(), size);
+        assert_eq!(module, fs::read(case.0.join("again.wasm")).unwrap());
+        assert_eq!(case.execute(imports), expected);
+    }
 }
 
 #[test]
 fn arithmetic_groups_wraps_and_preserves_output_order() {
     let case = Case::new(
-        "whisper(10-3-2);
-         whisper(10-(3-2));
-         whisper(2147483647+1);
-         whisper(-2147483648-1);
-         whisper(-(-2147483648));
-         whisper(2--3);
-         whisper(-(1+2));",
+        "whisper(int32(10)-int32(3)-int32(2));
+         whisper(int32(10)-(int32(3)-int32(2)));
+         whisper(int32(2147483647)+int32(1));
+         whisper(int32(-2147483648)-int32(1));
+         whisper(-(int32(-2147483648)));
+         whisper(int32(2)--int32(3));
+         whisper(-(int32(1)+int32(2)));",
     );
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(
-        case.execute(),
+        case.execute(&["whisper"]),
         "5\n9\n-2147483648\n2147483647\n-2147483648\n5\n-3\n"
     );
 }
 
 #[test]
-fn multibyte_section_lengths_and_local_indices() {
-    let mut source = String::from("const x0 = 0;\n");
-    for i in 1..=130 {
-        source.push_str(&format!("const x{i} = x{} + 1;\n", i - 1));
+fn int64_limits_wrap_and_print_exactly_as_decimal() {
+    let case = Case::new(
+        "const min: int64 = int64(-9223372036854775808);
+         const max: int64 = int64(9223372036854775807);
+         whisper(min);
+         whisper(max);
+         whisper(max + int64(1));
+         whisper(min - int64(1));
+         whisper(-min);
+         whisper(-(int64(9007199254740992) + int64(1)));
+         whisper(int64(9007199254740993) - int64(9007199254740992));",
+    );
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(
+        case.execute(&["whisper_int64"]),
+        concat!(
+            "-9223372036854775808\n9223372036854775807\n",
+            "-9223372036854775808\n9223372036854775807\n",
+            "-9223372036854775808\n-9007199254740993\n1\n"
+        )
+    );
+}
+
+#[test]
+fn signed_comparisons_and_boolean_equality_produce_canonical_bools() {
+    let mut source = String::new();
+    let mut expected = String::new();
+    for ty in ["int32", "int64"] {
+        for (op, outcomes) in [
+            ("==", [false, true, false]),
+            ("!=", [true, false, true]),
+            ("<", [true, false, false]),
+            ("<=", [true, true, false]),
+            (">", [false, false, true]),
+            (">=", [false, true, true]),
+        ] {
+            for (lhs, outcome) in [-1, 0, 1].into_iter().zip(outcomes) {
+                source.push_str(&format!("whisper({ty}({lhs}) {op} {ty}(0));\n"));
+                expected.push_str(&format!("{outcome}\n"));
+            }
+        }
     }
-    source.push_str("whisper(-x130);");
+    source.push_str(
+        "whisper(false == false);
+         whisper(true != true);
+         whisper(false != true);
+         whisper(false == true);
+         whisper((int32(3)+int32(1) < int32(5)-int32(1)) == false);
+         whisper(int64(9223372036854775807) > int64(-9223372036854775808));",
+    );
+    expected.push_str("true\nfalse\ntrue\nfalse\ntrue\ntrue\n");
     let case = Case::new(&source);
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(), "-130\n");
+    assert_eq!(case.execute(&["whisper_bool"]), expected);
+}
+
+#[test]
+fn nested_if_expressions_select_both_arms_and_all_result_types() {
+    let case = Case::new(
+        "const n: int64 = int64(-3);
+         const flag: bool = if n >= int64(0) { false } else { true };
+         const small: int32 = if flag { int32(10) } else { int32(20) };
+         const wide: int64 = if false { int64(0) } else { if flag { n } else { -n } };
+         whisper(flag);
+         whisper(small + if false { int32(6) } else { int32(2) });
+         whisper(wide);
+         whisper(if if true { false } else { true } { true } else { false });
+         whisper(if true { -wide } else { n });",
+    );
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(
+        case.execute(&["whisper_bool", "whisper", "whisper_int64"]),
+        "true\n12\n-3\nfalse\n3\n"
+    );
+}
+
+#[test]
+fn only_output_types_require_imports_and_signatures_are_shared() {
+    for (source, imports, size, expected) in [
+        ("whisper(int32(1));", &["whisper"][..], 59, "1\n"),
+        ("whisper(int64(1));", &["whisper_int64"], 65, "1\n"),
+        ("whisper(false);", &["whisper_bool"], 64, "false\n"),
+        (
+            "whisper(true);whisper(int32(0));",
+            &["whisper_bool", "whisper"],
+            82,
+            "true\n0\n",
+        ),
+        (
+            "whisper(int32(0));whisper(int64(1));",
+            &["whisper", "whisper_int64"],
+            87,
+            "0\n1\n",
+        ),
+        (
+            "whisper(int64(1));whisper(true);whisper(int32(0));",
+            &["whisper_int64", "whisper_bool", "whisper"],
+            110,
+            "1\ntrue\n0\n",
+        ),
+    ] {
+        let case = Case::new(source);
+        case.cult(&["build", "main.cult"], 0);
+        assert_eq!(
+            fs::metadata(case.0.join("main.wasm")).unwrap().len(),
+            size,
+            "{source}"
+        );
+        assert_eq!(case.execute(imports), expected);
+    }
+}
+
+#[test]
+fn multibyte_section_lengths_and_local_indices() {
+    let mut source = String::from("const wide:int64=int64(130);\nconst x0:int32=int32(0);\n");
+    for i in 1..=130 {
+        source.push_str(&format!("const x{i}:int32 = x{} + int32(1);\n", i - 1));
+    }
+    source.push_str("whisper(-x130); whisper(wide);");
+    let case = Case::new(&source);
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper", "whisper_int64"]), "-130\n130\n");
 }
 
 #[test]
 fn unused_prevents_build_and_preserves_existing_output() {
-    let case = Case::new("whisper(1);\r\n    const limit = 10;\r\n");
+    let case = Case::new("whisper(int32(1));\r\n    const limit: int32 = int32(10);\r\n");
     let expected = concat!(
         "error[E0001]: unused constant `limit`\n",
         " --> main.cult:2:11\n",
         "  |\n",
-        "2 |     const limit = 10;\n",
+        "2 |     const limit: int32 = int32(10);\n",
         "  |           ^^^^^\n",
         "  = help: use the value in `whisper` or remove the declaration with `cult fix`\n"
     );
@@ -125,34 +254,68 @@ fn unused_prevents_build_and_preserves_existing_output() {
 
 #[test]
 fn diagnostic_highlights_the_signed_literal() {
-    let case = Case::new("whisper(-2147483649);");
+    let case = Case::new("whisper(int32(-2147483649));");
     assert_eq!(
         case.cult(&["check", "main.cult"], 1),
         concat!(
-            "error[E0007]: integer literal outside the i32 range\n",
-            " --> main.cult:1:9\n",
+            "error[E0007]: integer literal outside the int32 range\n",
+            " --> main.cult:1:15\n",
             "  |\n",
-            "1 | whisper(-2147483649);\n",
-            "  |         ^^^^^^^^^^^\n",
+            "1 | whisper(int32(-2147483649));\n",
+            "  |               ^^^^^^^^^^^\n",
             "  = help: use a value from -2147483648 to 2147483647\n"
         )
     );
 }
 
 #[test]
+fn a_type_error_in_an_unselected_arm_blocks_fix_and_highlights_that_arm() {
+    let source =
+        "const unused: int64 = if true { int64(0) } else {\r\n    int32(2) + int32(3)\r\n};";
+    let case = Case::new(source);
+    assert_eq!(
+        case.cult(&["fix", "main.cult"], 1),
+        concat!(
+            "error[E0018]: `if` branch has type `int64` but `else` branch has type `int32`\n",
+            " --> main.cult:2:5\n",
+            "  |\n",
+            "2 |     int32(2) + int32(3)\n",
+            "  |     ^^^^^^^^^^^^^^^^^^^\n",
+            "  = help: make both branches produce the same type and integer width\n",
+        )
+    );
+    assert_eq!(case.source(), source);
+}
+
+#[test]
 fn invalid_programs_are_never_fixed_or_built() {
-    let nested = format!("whisper({}1{});", "(".repeat(65), ")".repeat(65));
+    let nested = format!("whisper({}true{});", "(".repeat(65), ")".repeat(65));
     for (bad, code, column) in [
-        ("whisper(1 * 2);", "E0002", 11),
-        ("whisper(1)", "E0003", 11),
-        ("const y=whisper(1);", "E0003", 9),
-        ("whisper(y); const y=0;", "E0004", 9),
-        ("const x=2;", "E0005", 7),
-        ("whisper(0xff);", "E0006", 9),
-        ("whisper(-2147483649);", "E0007", 9),
+        ("whisper(int32(1) * int32(2));", "E0002", 18),
+        ("whisper(true)", "E0003", 14),
+        ("const y:bool=whisper(true);", "E0003", 14),
+        ("whisper(y); const y:bool=false;", "E0004", 9),
+        ("const x:bool=true;", "E0005", 7),
+        ("whisper(int32(0xff));", "E0006", 15),
+        ("whisper(int32(-2147483649));", "E0007", 15),
+        ("whisper(int64(9223372036854775808));", "E0007", 15),
         (nested.as_str(), "E0008", 74),
+        ("const y = int64(1);", "E0009", 9),
+        ("const y: i64 = int64(1);", "E0010", 10),
+        ("whisper(int128(1));", "E0010", 9),
+        ("whisper(42);", "E0011", 9),
+        ("const y:int32 = 42;", "E0011", 17),
+        ("whisper(int64(x));", "E0012", 15),
+        ("whisper(true == true == true);", "E0013", 22),
+        ("const y:int32 = int64(1);", "E0014", 17),
+        ("whisper(int64(1) + int32(1));", "E0015", 20),
+        ("whisper(true - false);", "E0016", 9),
+        ("whisper(if int32(1) { x } else { x });", "E0017", 12),
+        ("whisper(if true { x } else { false });", "E0018", 30),
+        ("whisper(if true { x });", "E0019", 22),
+        ("whisper(bool(1));", "E0020", 9),
     ] {
-        let source = format!("const x=1;\n{bad}");
+        let source = format!("const x:int32=int32(1);\n{bad}");
         let case = Case::new(&source);
         let previous = case.0.join("kept.wasm");
         fs::write(&previous, b"previous build").unwrap();
@@ -178,40 +341,57 @@ fn invalid_programs_are_never_fixed_or_built() {
 #[test]
 fn fix_removes_only_dead_chains_and_is_idempotent() {
     let case = Case::new(concat!(
-        "const a = 3;\r\n",
-        "  const b = a +\r\n  2147483647;\r\n",
-        "const c = b - 1;\r\n",
-        "whisper(a);const d = 0;whisper(a + 1);\r\n",
+        "const a:int32 = int32(3);\r\n",
+        "  const b:int32 = a +\r\n  int32(2147483647);\r\n",
+        "const c:int32 = b - int32(1);\r\n",
+        "whisper(a);const d:int32 = int32(0);whisper(a + int32(1));\r\n",
     ));
     for _ in 0..2 {
         case.cult(&["fix", "main.cult"], 0);
         assert_eq!(
             case.source(),
-            "const a = 3;\r\nwhisper(a);whisper(a + 1);\r\n"
+            "const a:int32 = int32(3);\r\nwhisper(a);whisper(a + int32(1));\r\n"
         );
     }
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(), "3\n4\n");
+    assert_eq!(case.execute(&["whisper"]), "3\n4\n");
+}
+
+#[test]
+fn fix_keeps_transitive_condition_and_branch_dependencies() {
+    let live = "const n:int32=int32(1);\nconst choice:bool=n==int32(1);\n\
+                const left:int64=int64(3);\nconst right:int64=int64(4);\n\
+                const result:int64=if choice { left } else { right };\n";
+    let dead = "const other:int64=int64(5);\n\
+                const unused:int64=if choice {\nother\n} else { right };\n";
+    let case = Case::new(&format!("{live}{dead}whisper(result);"));
+    for _ in 0..2 {
+        case.cult(&["fix", "main.cult"], 0);
+        assert_eq!(case.source(), format!("{live}whisper(result);"));
+    }
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper_int64"]), "3\n");
 }
 
 #[test]
 fn fix_can_leave_an_empty_program() {
-    let case = Case::new("const a=1;\nconst b=a;");
+    let case = Case::new("const a:bool=true;\nconst b:bool=a;");
     case.cult(&["fix", "main.cult"], 0);
     assert_eq!(case.source(), "");
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(), "");
+    assert_eq!(fs::metadata(case.0.join("main.wasm")).unwrap().len(), 34);
+    assert_eq!(case.execute(&[]), "");
 }
 
 #[test]
 fn cli_refuses_bad_arguments_and_source_overwrite() {
-    let case = Case::new("whisper(42);");
+    let case = Case::new("whisper(int32(42));");
     assert!(
         case.cult(&["build", "main.cult", "-o"], 2)
             .contains("usage:")
     );
     case.cult(&["build", "main.cult", "-o", "./main.cult"], 1);
-    assert_eq!(case.source(), "whisper(42);");
+    assert_eq!(case.source(), "whisper(int32(42));");
     fs::create_dir(case.0.join("main.wasm")).unwrap();
     case.cult(&["build", "main.cult"], 1);
     assert_eq!(fs::read_dir(&case.0).unwrap().count(), 2);
