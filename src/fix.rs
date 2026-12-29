@@ -36,15 +36,15 @@ mod tests {
     #[test]
     fn removes_only_dead_declarations_and_keeps_surrounding_bytes() {
         let source = concat!(
-            "const live = 1;\r\n",
-            "\tconst first = live +\r\n  2;  \r\n",
+            "const live: int32 = int32(1);\r\n",
+            "\tconst first: int32 = live +\r\n  int32(2);  \r\n",
             "\r\n",
-            "whisper(live);  const last=first;\twhisper(-live);",
+            "whisper(live);  const last:int32=first;\twhisper(-live);",
         );
         let fixed = remove_unused(source, &check(source).unwrap_err()).unwrap();
         assert_eq!(
             fixed,
-            "const live = 1;\r\n\r\nwhisper(live);  \twhisper(-live);"
+            "const live: int32 = int32(1);\r\n\r\nwhisper(live);  \twhisper(-live);"
         );
         check(&fixed).unwrap();
         assert_eq!(remove_unused(&fixed, &[]).unwrap(), fixed);
@@ -52,7 +52,7 @@ mod tests {
 
     #[test]
     fn a_non_unused_error_vetoes_the_entire_edit() {
-        let source = "const x=1;";
+        let source = "const x:bool=true;";
         let mut errors = check(source).unwrap_err();
         assert_eq!(remove_unused(source, &errors).as_deref(), Some(""));
         // Even a later error must prevent committing a partial edit.
@@ -61,5 +61,14 @@ mod tests {
             error: Error::Duplicate("x".into()),
         });
         assert_eq!(remove_unused(source, &errors), None);
+    }
+
+    #[test]
+    fn unused_condition_and_both_arms_are_removed_with_their_only_consumer() {
+        let source = "const flag:bool=false;\nconst a:int64=int64(4);\nconst b:int64=int64(8);\n\
+                      const unused:int64=if flag { a } else { b };\nwhisper(true);";
+        let errors = check(source).unwrap_err();
+        assert_eq!(errors.len(), 4);
+        assert_eq!(remove_unused(source, &errors).unwrap(), "whisper(true);");
     }
 }

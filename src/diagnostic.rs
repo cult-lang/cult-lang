@@ -1,4 +1,5 @@
 use crate::source::Span;
+use crate::types::Type;
 use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -12,8 +13,20 @@ pub enum Error {
     Undefined(String),
     Duplicate(String),
     InvalidInteger,
-    OutOfRange,
+    OutOfRange(Type),
     TooDeep,
+    MissingAnnotation,
+    ExpectedType,
+    BareInteger,
+    ExpectedDecimal,
+    ChainedComparison,
+    DeclarationMismatch { expected: Type, found: Type },
+    OperandMismatch { expected: Type, found: Type },
+    ExpectedInteger,
+    IfCondition(Type),
+    BranchMismatch { expected: Type, found: Type },
+    MissingElse,
+    ExpectedBoolLiteral,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,31 +46,32 @@ impl Diagnostic {
             Error::InvalidToken(c) => (
                 "E0002",
                 format!("unexpected character `{}`", c.escape_debug()),
-                "use ASCII names, decimal digits, or Cult punctuation: = ; ( ) + -",
+                "use ASCII names, decimal digits, or Cult punctuation: = ; : ( ) { } + - == != < <= > >=",
             ),
             Error::ExpectedSymbol(symbol) => (
                 "E0003",
                 format!("expected `{symbol}`"),
                 match symbol {
                     ';' => "end each statement with a semicolon",
-                    '=' => "use `const name = expression;`",
+                    '=' => "use `const name: type = expression;`",
+                    '{' | '}' => "enclose each branch in braces with exactly one expression",
                     _ => "balance parentheses and use `whisper(expression);`",
                 },
             ),
             Error::ExpectedName => (
                 "E0003",
                 "expected a constant name".into(),
-                "choose a name starting with a letter or `_` other than `const` or `whisper`",
+                "choose a non-reserved name starting with a letter or `_`",
             ),
             Error::ExpectedStatement => (
                 "E0003",
                 "expected `const` or `whisper`".into(),
-                "use `const name = expression;` or `whisper(expression);`",
+                "use `const name: type = expression;` or `whisper(expression);`",
             ),
             Error::ExpectedOperand => (
                 "E0003",
-                "expected an integer, a constant name, or `(`".into(),
-                "provide an expression such as `1` or `a + 5`",
+                "expected an expression".into(),
+                "provide a value such as `true`, `int64(1)` or `a + int32(5)`",
             ),
             Error::Undefined(name) => (
                 "E0004",
@@ -74,15 +88,79 @@ impl Diagnostic {
                 "invalid integer literal".into(),
                 "use decimal digits without separators or suffixes",
             ),
-            Error::OutOfRange => (
+            Error::OutOfRange(ty) => (
                 "E0007",
-                "integer literal outside the i32 range".into(),
-                "use a value from -2147483648 to 2147483647",
+                format!("integer literal outside the {ty} range"),
+                match ty {
+                    Type::Int32 => "use a value from -2147483648 to 2147483647",
+                    Type::Int64 => "use a value from -9223372036854775808 to 9223372036854775807",
+                    Type::Bool => unreachable!(),
+                },
             ),
             Error::TooDeep => (
                 "E0008",
                 "expression nested too deeply".into(),
                 "split the expression into smaller constant declarations",
+            ),
+            Error::MissingAnnotation => (
+                "E0009",
+                "missing constant type annotation".into(),
+                "declare the type after the name, e.g. `const n: int64 = int64(10);`",
+            ),
+            Error::ExpectedType => (
+                "E0010",
+                "expected a supported type".into(),
+                "declare `int32`, `int64` or `bool`; only `int32` and `int64` take decimal literals",
+            ),
+            Error::BareInteger => (
+                "E0011",
+                "integer literal needs an explicit width".into(),
+                "write `int32(123)` or `int64(123)` even when the declaration has a type",
+            ),
+            Error::ExpectedDecimal => (
+                "E0012",
+                "expected a single signed decimal literal".into(),
+                "use `int32(123)` or `int64(-123)`; casts and expressions inside literals are forbidden",
+            ),
+            Error::ChainedComparison => (
+                "E0013",
+                "chained comparison".into(),
+                "parenthesize separate comparisons or bind their bool results to constants",
+            ),
+            Error::DeclarationMismatch { expected, found } => (
+                "E0014",
+                format!("constant declared as `{expected}` but initializer has type `{found}`"),
+                "match the declaration and initializer types exactly; there are no implicit conversions",
+            ),
+            Error::OperandMismatch { expected, found } => (
+                "E0015",
+                format!("expected operand of type `{expected}`, found `{found}`"),
+                "use operands of the same type and integer width",
+            ),
+            Error::ExpectedInteger => (
+                "E0016",
+                "expected an integer operand, found `bool`".into(),
+                "use `int32` or `int64` for arithmetic and ordering; bool supports only `==` and `!=`",
+            ),
+            Error::IfCondition(found) => (
+                "E0017",
+                format!("expected a `bool` condition, found `{found}`"),
+                "use a boolean or an explicit comparison such as `n != int32(0)`",
+            ),
+            Error::BranchMismatch { expected, found } => (
+                "E0018",
+                format!("`if` branch has type `{expected}` but `else` branch has type `{found}`"),
+                "make both branches produce the same type and integer width",
+            ),
+            Error::MissingElse => (
+                "E0019",
+                "expected `else` after `if` branch".into(),
+                "provide both values: `if condition { value } else { other }`",
+            ),
+            Error::ExpectedBoolLiteral => (
+                "E0020",
+                "expected a boolean literal".into(),
+                "write `true` or `false`; `bool` is a declaration type",
             ),
         };
         let (line, column) = self.span.line_column(source);
@@ -119,11 +197,43 @@ mod tests {
             (Undefined("x".into()), "E0004"),
             (Duplicate("x".into()), "E0005"),
             (InvalidInteger, "E0006"),
-            (OutOfRange, "E0007"),
+            (OutOfRange(Type::Int32), "E0007"),
+            (OutOfRange(Type::Int64), "E0007"),
             (TooDeep, "E0008"),
+            (MissingAnnotation, "E0009"),
+            (ExpectedType, "E0010"),
+            (BareInteger, "E0011"),
+            (ExpectedDecimal, "E0012"),
+            (ChainedComparison, "E0013"),
+            (
+                DeclarationMismatch {
+                    expected: Type::Bool,
+                    found: Type::Int32,
+                },
+                "E0014",
+            ),
+            (
+                OperandMismatch {
+                    expected: Type::Int32,
+                    found: Type::Int64,
+                },
+                "E0015",
+            ),
+            (ExpectedInteger, "E0016"),
+            (IfCondition(Type::Int64), "E0017"),
+            (
+                BranchMismatch {
+                    expected: Type::Int64,
+                    found: Type::Bool,
+                },
+                "E0018",
+            ),
+            (MissingElse, "E0019"),
+            (ExpectedBoolLiteral, "E0020"),
         ] {
             let text = Diagnostic { span, error }.render(Path::new("test.cult"), "x");
             assert!(text.starts_with(&format!("error[{code}]: ")), "{text}");
+            assert!(text.contains("= help: "));
         }
     }
 
