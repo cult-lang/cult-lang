@@ -86,8 +86,8 @@ impl<'a> Parser<'_, 'a> {
 
     fn statement(&mut self) -> Result<Statement<'a>, Diagnostic> {
         match self.peek().kind {
-            // `fn` remains a valid name in existing constant declarations.
-            Kind::Const | Kind::Name("fn") => {
+            // `func` remains a valid name in existing constant declarations.
+            Kind::Const | Kind::Name("func") => {
                 let keyword = self.advance();
                 let start = keyword.span.start;
                 let Kind::Name(text) = self.peek().kind else {
@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn function_and_call_spans_include_delimiters_but_names_do_not() {
-        let source = "fn ready() -> bool { true }\nwhisper(ready ( ));";
+        let source = "func ready() -> bool { true }\nwhisper(ready ( ));";
         let ast = parse(&lex(source).unwrap()).unwrap();
         let [
             Statement::Declaration {
@@ -318,7 +318,10 @@ mod tests {
         else {
             panic!("{ast:?}");
         };
-        assert_eq!(&source[span.start..span.end], "fn ready() -> bool { true }");
+        assert_eq!(
+            &source[span.start..span.end],
+            "func ready() -> bool { true }"
+        );
         assert_eq!(&source[name.span.start..name.span.end], "ready");
         assert_eq!(&source[value.span.start..value.span.end], "true");
         let ExprKind::Call(target) = call.kind else {
@@ -331,17 +334,20 @@ mod tests {
     #[test]
     fn functions_require_empty_parentheses_a_type_and_one_expression() {
         for (source, error) in [
-            ("fn f -> bool { true }", Error::ExpectedSymbol('(')),
-            ("fn f(x: bool) -> bool { x }", Error::Parameters),
-            ("fn f() { true }", Error::MissingReturnType),
-            ("fn f() - > bool { true }", Error::MissingReturnType),
-            ("fn f() -> { true }", Error::ExpectedType),
-            ("fn f() -> i32 { int32(1) }", Error::ExpectedType),
-            ("fn f() -> int32 { 1 }", Error::BareInteger),
-            ("fn f() -> bool {}", Error::ExpectedOperand),
-            ("fn f() -> bool { true; }", Error::ExpectedSymbol('}')),
-            ("fn f() -> bool { true false }", Error::ExpectedSymbol('}')),
-            ("fn f() -> bool { true };", Error::ExpectedStatement),
+            ("func f -> bool { true }", Error::ExpectedSymbol('(')),
+            ("func f(x: bool) -> bool { x }", Error::Parameters),
+            ("func f() { true }", Error::MissingReturnType),
+            ("func f() - > bool { true }", Error::MissingReturnType),
+            ("func f() -> { true }", Error::ExpectedType),
+            ("func f() -> i32 { int32(1) }", Error::ExpectedType),
+            ("func f() -> int32 { 1 }", Error::BareInteger),
+            ("func f() -> bool {}", Error::ExpectedOperand),
+            ("func f() -> bool { true; }", Error::ExpectedSymbol('}')),
+            (
+                "func f() -> bool { true false }",
+                Error::ExpectedSymbol('}'),
+            ),
+            ("func f() -> bool { true };", Error::ExpectedStatement),
             ("whisper(f(int32(1)));", Error::Arguments),
             ("whisper(f(", Error::ExpectedSymbol(')')),
         ] {

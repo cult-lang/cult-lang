@@ -18,7 +18,7 @@ return type. The body is one pure expression. Omit the semicolon after both
 the expression and the closing brace:
 
 ```cult
-fn answer() -> int32 { int32(42) }
+func answer() -> int32 { int32(42) }
 whisper(answer());
 ```
 

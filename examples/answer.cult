@@ -1,2 +1,2 @@
-fn answer() -> int32 { int32(42) }
+func answer() -> int32 { int32(42) }
 whisper(answer());

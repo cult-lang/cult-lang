@@ -37,13 +37,28 @@ Build a statically typed, expression-oriented systems language. Start with value
 - **Product types** group relics. Keep structs (named fields), arrays (indexed elements of one type) and tuples (positional fields with individually declared types) distinct.
 - **Sum types** hold one of a declared set of alternatives. Add `match` to handle the alternatives in a later stage.
 - **Typed pointers** identify the type of relic at an address. On Wasm32, represent pointers as 32-bit offsets into linear memory. Make address-taking, loads and stores explicit.
-- **First-class function values** have explicit parameter and result types. Emit a direct call when the target is known. Otherwise, call through a typed indirect reference. For closures, make captures, storage, allocation costs and lifetimes explicit. Escaping closures need a plan for keeping their environments alive without a GC.
+- **First-class function relics** have explicit parameter and result types. For closures, make captures, storage, allocation costs and lifetimes explicit. Escaping closures need a plan for keeping their environments alive without a GC.
 
 Keep state in structs and behavior in functions. Favor composition of small, pure functions over classes and inheritance. Future module boundaries could make fields private to a module while keeping the full representation visible to the compiler. The syntax for field privacy is open.
 
 Build lists and trees from these types and explicit memory operations. For example, a tree node can be a struct whose children are typed pointers, with a sum type to express an absent child. No special compiler or runtime support is required for these collections.
 
 Wasm isolates the guest from the host, but a guest can still use freed memory inside its own linear memory. Decide how allocation, deallocation and lifetimes work before adding general heap use.
+
+### Direct calls and explicit `invoke` (future proposal)
+
+This example is hypothetical and unimplemented. Call a named function directly. Use `invoke` explicitly to call a function relic. Here a runtime condition selects which function to bind to `operation`:
+
+```text
+add(int32(2), int32(3));
+
+const operation: func(int32, int32) -> int32 = if condition { add } else { subtract };
+invoke(operation, int32(2), int32(3));
+```
+
+The compiler would check both branches against the declared signature and check each call’s arguments, result type and effects explicitly. The syntax for effects in function relic types is undecided.
+
+A direct call compiles to a Wasm `call`. For `invoke`, the compiler can emit a typed indirect call when the target is unknown or optimize to a direct call when the target is statically known. Neither form requires object boxing, generic argument arrays, runtime type inference or wrappers.
 
 ## Compiler and host
 
@@ -80,8 +95,8 @@ For every milestone, update the specification, add unit tests for each affected 
 The syntax below is illustrative and outside the current grammar. It shows how later string and UI features could use the effect system.
 
 ```text
-fn add(a: int32, b: int32) -> int32 effects() { a + b }
-fn on_click() -> unit effects(ui.alert) { ui.alert("Hello!"); }
+func add(a: int32, b: int32) -> int32 effects() { a + b }
+func on_click() -> unit effects(ui.alert) { ui.alert("Hello!"); }
 ```
 
 Every function and host import would declare an explicit set of effects. There is no effect inference. `effects()` means pure. The compiler checks each operation and requires the caller's set to cover every callee's declared effects, including calls in either branch of an `if`. A helper that calls `on_click` must therefore declare `ui.alert`, as must its callers.
@@ -104,8 +119,8 @@ Leave first-class function values, closures and other larger features for later 
 This separate example sketches future syntax, including multiplication, effects and exports:
 
 ```text
-fn square(x: int32) -> int32 effects() { x * x }
-export fn main() -> int32 effects() { square(int32(7)) }
+func square(x: int32) -> int32 effects() { x * x }
+export func main() -> int32 effects() { square(int32(7)) }
 ```
 
 - Compile this example to a tiny, standalone `.wasm` file with no imports or linked runtime. Record its byte size as a regression baseline.
