@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-The type rule and language foundation below are agreed design decisions. See [README.md](README.md) for the current compiler. The roadmap, browser and other future work describe plans, not current functionality.
+The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The roadmap, browser and other future work describe proposals.
 
 ## Agreed goals
 
@@ -9,6 +9,12 @@ The type rule and language foundation below are agreed design decisions. See [RE
 - Favor functional programming and composition while allowing explicit mutation.
 - Start small. Treat strict checks, useful errors, safe automatic fixes, and tests as core features from day one.
 - Leave room for a custom Wasm host later.
+
+## Relics
+
+A **relic** is Cult’s term for a **typed value**. This covers primitive, aggregate, sum, pointer and callable values. Only primitive relics exist in the current language. The term adds no runtime object wrapper or extra metadata. It introduces no keyword or syntax; `relic` remains an ordinary identifier.
+
+An **expression** is source code that evaluates to a relic. For example, `int32(10) + int32(2)` is an expression. Its result is a relic of type `int32` with value 12.
 
 ## Firm rule: NO INFERRED TYPES
 
@@ -22,15 +28,15 @@ whisper(if ready { n } else { int64(0) });
 
 The exact source types are `int32`, `int64` and `bool`. No aliases, implicit conversions, widening or narrowing. Integer literal syntax accepts only signed decimal digits. `true` and `false` explicitly denote `bool`. Wasm provides native `i32` and `i64`; `bool` uses `i32` zero or one while remaining a distinct Cult type.
 
-Operators have fixed signatures. Arithmetic and signed ordering require integers of the same width. Equality compares two values of the same type, including booleans. Comparisons produce `bool`. An `if` requires a `bool` condition, an `else`, and two expressions of exactly the same type. Check every initializer against its declared type.
+Operators have fixed signatures. Arithmetic and signed ordering require integers of the same width. Equality compares two relics of the same type, including booleans. Comparisons produce `bool`. An `if` requires a `bool` condition, an `else`, and two expressions of exactly the same type. Check every initializer against its declared type.
 
 ## Agreed language foundation
 
-Build a statically typed, expression-oriented systems language. Start with value types, immutable bindings by default, and explicit mutation. Every value has an explicit type. Represent primitives directly in Wasm. No universal object wrapper, mandatory hidden metadata, implicit heap allocation or mandatory runtime.
+Build a statically typed, expression-oriented systems language. Start with value types, immutable bindings by default, and explicit mutation. Every relic has an explicit type. Represent primitives directly in Wasm. No implicit heap allocation or mandatory runtime.
 
-- **Product types** group values. Keep structs (named fields), arrays (indexed elements of one type) and tuples (positional fields with individually declared types) distinct.
+- **Product types** group relics. Keep structs (named fields), arrays (indexed elements of one type) and tuples (positional fields with individually declared types) distinct.
 - **Sum types** hold one of a declared set of alternatives. Add `match` to handle the alternatives in a later stage.
-- **Typed pointers** identify the type of value at an address. On Wasm32, represent pointers as 32-bit offsets into linear memory. Make address-taking, loads and stores explicit.
+- **Typed pointers** identify the type of relic at an address. On Wasm32, represent pointers as 32-bit offsets into linear memory. Make address-taking, loads and stores explicit.
 - **First-class function values** have explicit parameter and result types. Emit a direct call when the target is known. Otherwise, call through a typed indirect reference. For closures, make captures, storage, allocation costs and lifetimes explicit. Escaping closures need a plan for keeping their environments alive without a GC.
 
 Keep state in structs and behavior in functions. Favor composition of small, pure functions over classes and inheritance. Future module boundaries could make fields private to a module while keeping the full representation visible to the compiler. The syntax for field privacy is open.
@@ -68,7 +74,9 @@ Leave first-class function values, closures and other larger features for later 
 
 ### Future function milestone acceptance criteria
 
-```cult
+This example sketches proposed syntax for a future milestone:
+
+```text
 fn square(x: int32) -> int32 { x * x }
 export fn main() -> int32 { square(int32(7)) }
 ```
