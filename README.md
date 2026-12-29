@@ -34,18 +34,56 @@ func main() -> unit { show(int64(12)); }
 ```
 
 [Functions](examples/add.cult) require an explicit type for each parameter
-and the result. `unit` is a return type only. Scalar functions return `int32`,
-`int64` or `bool`. Use their results in expressions; discarding one is an error.
+and the result. `unit` is a return type only. Pure functions return `int32`,
+`int64`, `bool` or a function relic. Use their results in expressions; discarding one is an error.
 Arguments evaluate left to right and must match the parameter
 count, order and types exactly. Use `()` for [zero arguments](examples/answer.cult).
 Trailing commas are invalid.
 
-Functions can read earlier global constants. The compiler evaluates globals
-at compile time, including blocks, conditionals and earlier scalar calls,
-and emits the values as literals. [Evaluation limits](SPEC.md#compiler-limits-and-diagnostics)
-bound the work. Global initializers cannot call unit helpers or `whisper`.
+### Function relics
 
-[Scalar function bodies](examples/calculate.cult), `if` arms and nested `{ ... }` expressions are pure
+Use a pure function's name as a value. The [relics example](examples/relics.cult)
+selects a function at runtime, returns it, and passes it to `apply`:
+
+```cult
+func add(a: int32, b: int32) -> int32 { a + b }
+func subtract(a: int32, b: int32) -> int32 { a - b }
+
+func choose(condition: bool) -> func(int32, int32) -> int32 {
+    if condition { add } else { subtract }
+}
+
+func apply(operation: func(int32, int32) -> int32, a: int32, b: int32) -> int32 {
+    invoke(operation, a, b)
+}
+
+func main() -> unit {
+    const operation: func(int32, int32) -> int32 = choose(true);
+    whisper(apply(operation, int32(2), int32(3)));
+}
+```
+
+`add(a, b)` calls the named function directly. A callable constant or
+parameter requires `invoke(operation, a, b)`. The target can be any
+function-valued expression, including `choose(false)`. Cult evaluates it
+once before the arguments. Use `invoke(target)` for zero arguments.
+`invoke` is now reserved.
+
+[Signatures](SPEC.md#function-relics) match exactly, including nested
+parameter and result types such as `func(func(bool) -> bool) -> bool`.
+Unit helpers may accept function relics. Only pure functions can be used as
+values. `main`, unit helpers and closures are excluded. `whisper` takes
+only scalars.
+
+### Globals and blocks
+
+Functions can read earlier global constants. The compiler evaluates globals
+at compile time and emits their values as literals. Initializers can use
+blocks, conditionals, function relics, direct pure calls and `invoke`.
+[Evaluation limits](SPEC.md#compiler-limits-and-diagnostics) bound the work.
+Global initializers cannot call unit helpers or `whisper`.
+
+[Pure function bodies](examples/calculate.cult), `if` arms and nested `{ ... }` expressions are pure
 [blocks](SPEC.md#blocks-and-lexical-scope). Each needs a result and allows
 only typed, immutable `const` declarations before it. Parameters share the
 function body's scope. A child block can shadow an outer name. The new binding
@@ -88,12 +126,16 @@ target/debug/cult build examples/calculate.cult
 node examples/run.mjs examples/calculate.wasm
 target/debug/cult build examples/offset.cult
 node examples/run.mjs examples/offset.wasm
+target/debug/cult build examples/relics.cult
+node examples/run.mjs examples/relics.wasm
 ```
 
 [hello.cult](examples/hello.cult) prints `12` (**75 bytes** of Wasm).
 `answer.cult` prints `42` (**69 bytes**).
 `add.cult` prints `30` (**78 bytes**).
 `calculate.cult` and `offset.cult` each print `40` (**87 bytes** each).
+`relics.cult` prints `5` (**158 bytes**). Change `choose(true)` to
+`choose(false)` to print `-1`.
 `typed.cult` prints the following (**135 bytes**). Adding one to the largest
 `int64` wraps to the smallest `int64`.
 
@@ -102,15 +144,13 @@ node examples/run.mjs examples/offset.wasm
 true
 ```
 
-The five original examples keep their module sizes: their executable code
-and local declarations now live in the explicit `main` at the same Wasm
-function index. `offset.cult` adds a compile-time global and a local result.
+The six scalar examples retain their exact Wasm bytes.
 
 | Command | Effect |
 | --- | --- |
 | `cult check <file>` | Check the source without writing any files. |
 | `cult build <file> [-o path]` | Check and emit a binary. The default path replaces the source extension with `.wasm`. |
-| `cult fix <file>` | Remove unused constants and scalar functions in place and recheck before saving. |
+| `cult fix <file>` | Remove unused constants and pure functions in place and recheck before saving. |
 
 Success exits with `0`, compiler or file errors with `1`, and incorrect command
 syntax with `2`. A failed build leaves any previous output intact. The CLI writes
@@ -141,7 +181,7 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0005 | Duplicate constant or function name in the same scope, including a local redeclaring a parameter |
 | E0006 | Malformed decimal literal, e.g. `12x` |
 | E0007 | Literal outside the signed range of its explicit width |
-| E0008 | Excessive expression nesting |
+| E0008 | Excessive expression or function type nesting |
 | E0009 | Missing constant type annotation |
 | E0010 | Missing or unsupported type name or integer width |
 | E0011 | Bare integer without a width |
@@ -157,8 +197,8 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0021 | Unused function |
 | E0022 | Missing `->` return annotation |
 | E0023 | Body differs from declared return type |
-| E0024 | Constant or parameter called as a function |
-| E0025 | Function used as a value |
+| E0024 | Direct call on a constant, parameter or computed value |
+| E0025 | `unit` or `main` used as a function relic, or a function relic sent to `whisper` |
 | E0026 | Retired: functions can read earlier global constants |
 | E0027, E0028 | Retired: parameters and arguments were previously unsupported |
 | E0029 | Missing `: type` annotation on a parameter |
@@ -172,15 +212,17 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0037 | Direct call to `main` |
 | E0038 | Top-level executable statement |
 | E0039 | `unit` used outside a return annotation |
-| E0040 | Statement or unit call in a scalar expression |
+| E0040 | Statement or unit call in a pure expression |
 | E0041 | Invalid statement or trailing value in a unit body |
-| E0042 | Discarded scalar call result |
+| E0042 | Discarded call result |
 | E0043 | Impure global initializer |
 | E0044 | Global evaluation limit exceeded |
+| E0045 | Missing or noncallable `invoke` target |
+| E0046 | Function relic used as an operator operand |
 
-`cult fix` removes unused scalar functions and constants together (E0021 and E0001),
+`cult fix` removes unused pure functions and constants together (E0021 and E0001),
 including chains of unused locals. It preserves statements reachable from
-`main` and their dependencies, including arguments and both branches of an `if`.
+`main` and their dependencies, including referenced functions, arguments and both branches of an `if`.
 An unused unit helper requires manual review and blocks edits. Locals and parameters
 must contribute to the function result or a statement even in unused functions. A parameter
 read only by a dead local is unused and blocks all edits. Update the body
@@ -201,7 +243,9 @@ or change the signature and calls manually.
 | [fix](src/fix.rs) | Apply safe declaration deletions using their original spans. |
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
 
-The encoder emits direct calls to private functions, preserves parameter
+The encoder emits `call` for direct calls and typed `call_indirect` for
+`invoke`. Function relics are `i32` indices into a private `funcref` table.
+They need no linear memory, heap or wrapper. The encoder preserves parameter
 order and groups each function's remaining locals by Wasm type. It uses
 native arithmetic and signed ordering, and emits `if` blocks with a result type. The
 [Node adapter](examples/run.mjs)
@@ -232,9 +276,9 @@ modules, inspect imports and exports, verify silent instantiation and compare tw
 ## Later
 
 [BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and the roadmap.
-Milestone 4 is complete: explicit `main`, `unit` bodies and immutable globals.
-Typed effects, general exports and imports, function relics, explicit-capture
-closures and mutation remain future work. Typed errors today are
+Noncapturing function relics are implemented. Explicit-capture closures
+are the next separate stage. Typed effects, general exports and imports,
+and mutation remain future work. Typed errors today are
 compiler diagnostics. For future Cult
 programs, a `Result`-like sum type
 with explicit propagation could carry typed failures without repeated Go-style

@@ -1,27 +1,33 @@
-//! Interpret checked scalar operations only. Globals are already literals.
+//! Interpret checked pure operations. Function IDs are independent of Wasm slots.
 use crate::analysis::{Function, Op};
 use crate::types::{Literal, Operator};
 
 pub const BUDGET: usize = 1_000_000;
 const MAX_CALLS: usize = 64;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value {
+    Scalar(Literal),
+    Function(u32),
+}
+
 pub fn evaluate(
     ops: &[Op],
     locals: usize,
     functions: &[Function],
     fuel: &mut usize,
-) -> Option<Literal> {
+) -> Option<Value> {
     frame(ops, locals, &[], functions, fuel, 0)
 }
 
 fn frame(
     ops: &[Op],
     local_count: usize,
-    params: &[Literal],
+    params: &[Value],
     functions: &[Function],
     fuel: &mut usize,
     depth: usize,
-) -> Option<Literal> {
+) -> Option<Value> {
     if depth > MAX_CALLS {
         return None;
     }
@@ -29,6 +35,22 @@ fn frame(
     *fuel = fuel.checked_sub(ops.len() + local_count)?;
     let mut locals = vec![None; local_count];
     let mut stack = Vec::new();
+    let mut call = |i: u32, stack: &mut Vec<Value>| {
+        let f = &functions[i as usize];
+        f.signature.result.as_ref()?;
+        let base = stack.len() - f.signature.params.len();
+        let result = frame(
+            &f.ops,
+            f.locals.len(),
+            &stack[base..],
+            functions,
+            fuel,
+            depth + 1,
+        )?;
+        stack.truncate(base);
+        stack.push(result);
+        Some(())
+    };
     let mut skip = 0;
     for op in ops {
         if skip > 0 {
@@ -41,36 +63,33 @@ fn frame(
             continue;
         }
         match *op {
-            Op::Literal(value) => stack.push(value),
+            Op::Literal(value) => stack.push(Value::Scalar(value)),
+            Op::FunctionRef(i) => stack.push(Value::Function(i)),
             Op::Parameter(i) => stack.push(params[i as usize]),
             Op::Bind(i) => locals[i as usize] = Some(stack.pop()?),
             Op::Read(i) => stack.push(locals[i as usize]?),
             Op::Binary(op, _) => {
-                let right = stack.pop()?;
-                let left = stack.pop()?;
-                stack.push(binary(op, left, right));
+                let Value::Scalar(right) = stack.pop()? else {
+                    return None;
+                };
+                let Value::Scalar(left) = stack.pop()? else {
+                    return None;
+                };
+                stack.push(Value::Scalar(binary(op, left, right)));
             }
             Op::If(_) => {
-                if stack.pop()? == Literal::Bool(false) {
+                if stack.pop()? == Value::Scalar(Literal::Bool(false)) {
                     skip = 1;
                 }
             }
             Op::Else => skip = 1,
             Op::End => {}
-            Op::Call(i) => {
-                let f = &functions[i as usize];
-                f.signature.result?;
-                let base = stack.len() - f.signature.params.len();
-                let result = frame(
-                    &f.ops,
-                    f.locals.len(),
-                    &stack[base..],
-                    functions,
-                    fuel,
-                    depth + 1,
-                )?;
-                stack.truncate(base);
-                stack.push(result);
+            Op::Call(i) => call(i, &mut stack)?,
+            Op::Invoke(_) => {
+                let Value::Function(i) = stack.pop()? else {
+                    return None;
+                };
+                call(i, &mut stack)?;
             }
             Op::Whisper(_) => return None,
         }
@@ -118,6 +137,51 @@ mod tests {
     use crate::check;
     use crate::diagnostic::Error;
     use crate::types::{Literal::*, Type};
+
+    #[test]
+    fn callable_globals_fold_to_function_ids_and_pure_results() {
+        let p = check(
+            "func inc(x:int64)->int64{x+int64(1)}
+             func dec(x:int64)->int64{x-int64(1)}
+             func pick(b:bool)->func(int64)->int64{if b{inc}else{dec}}
+             const chosen:func(int64)->int64=invoke(pick,false);
+             const answer:int64={const f:func(int64)->int64=chosen;invoke(f,invoke(inc,int64(42)))};
+             func main()->unit{whisper(answer);whisper(invoke(chosen,int64(1)));}",
+        )
+        .unwrap();
+        assert_eq!(
+            &p.main.ops[..3],
+            &[
+                Op::Literal(Int64(42)),
+                Op::Whisper(Type::Int64),
+                Op::FunctionRef(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn indirect_calls_share_fuel_and_depth_even_for_a_cyclic_instruction_stream() {
+        let mut p =
+            check("func one()->bool{true} func main()->unit{whisper(invoke(one));}").unwrap();
+        let init = &p.main.ops[..2];
+        let mut fuel = 3;
+        assert_eq!(
+            evaluate(init, 0, &p.functions, &mut fuel),
+            Some(Value::Scalar(Bool(true)))
+        );
+        assert_eq!(fuel, 0);
+        // A self-reference cannot be written in Cult. Exercise the evaluator
+        // independently of that restriction.
+        p.functions[0].ops = vec![
+            Op::FunctionRef(0),
+            Op::Invoke(p.functions[0].signature.clone()),
+        ];
+        for budget in [8, BUDGET] {
+            let mut fuel = budget;
+            assert_eq!(evaluate(init, 0, &p.functions, &mut fuel), None);
+            assert_eq!(budget - fuel, budget.min(2 * (MAX_CALLS + 1)));
+        }
+    }
 
     #[test]
     fn signed_comparisons_and_wrapping_match_both_widths() {
@@ -208,7 +272,10 @@ mod tests {
         assert_eq!(evaluate(&ops, 1, &[], &mut fuel), None);
         let one = [Op::Literal(Bool(true))];
         for _ in 0..3 {
-            assert_eq!(evaluate(&one, 0, &[], &mut fuel), Some(Bool(true)));
+            assert_eq!(
+                evaluate(&one, 0, &[], &mut fuel),
+                Some(Value::Scalar(Bool(true)))
+            );
         }
         assert_eq!(evaluate(&one, 0, &[], &mut fuel), None);
     }

@@ -98,6 +98,12 @@ fn examples_are_compact_deterministic_and_executable() {
             "40\n",
         ),
         (
+            include_str!("../examples/relics.cult"),
+            158,
+            &["whisper"],
+            "5\n",
+        ),
+        (
             "func small() -> int32 { int32(21) }
              func ready() -> bool { small() > int32(0) }
              func wide() -> int64 { int64(9007199254740993) }
@@ -127,6 +133,205 @@ fn examples_are_compact_deterministic_and_executable() {
         assert_eq!(module, fs::read(case.0.join("again.wasm")).unwrap());
         assert_eq!(case.execute(imports), expected);
     }
+}
+
+#[test]
+fn callable_parameters_results_globals_and_nested_targets_execute_in_node() {
+    let case = Case::new(
+        "func add(a:int64,b:int64)->int64{a+b}
+         func sub(a:int64,b:int64)->int64{a-b}
+         func choose(flag:bool)->func(int64,int64)->int64{if flag{add}else{sub}}
+         func relay(f:func(bool)->func(int64,int64)->int64)->func(bool)->func(int64,int64)->int64{f}
+         func yes()->bool{true}
+         const selected:func(int64,int64)->int64=invoke(invoke(relay,choose),false);
+         const folded:int64=invoke(selected,int64(50),int64(8));
+         func show(f:func(int64,int64)->int64,flag:bool)->unit{
+             const wide:int64=folded;
+             const local:func(int64,int64)->int64=invoke(invoke(relay,choose),flag);
+             whisper(invoke({const f:func(int64,int64)->int64=f;f},
+                            invoke(local,wide,int64(2)),invoke(add,int64(3),int64(4))));
+             whisper(invoke(if flag{selected}else{add},int64(2),int64(3)));
+         }
+         func main()->unit{
+             show(selected,invoke(yes));
+             show(choose(true),false);
+             whisper(invoke(yes));
+             whisper(invoke(selected,int64(1),folded));
+         }",
+    );
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(
+        case.execute(&["whisper_int64", "whisper_bool"]),
+        "37\n-1\n47\n5\ntrue\n-41\n"
+    );
+}
+
+#[test]
+fn compile_time_invocation_can_be_the_only_use_of_a_helper() {
+    let case = Case::new(
+        "func yes()->bool{true}
+         func run(f:func()->bool)->bool{invoke(f)}
+         const ok:bool=run(yes);
+         func main()->unit{whisper(ok);}",
+    );
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper_bool"]), "true\n");
+}
+
+#[test]
+fn global_indirect_calls_count_toward_both_evaluation_limits() {
+    for (depth, twice) in [(65, false), (25, true)] {
+        let mut source = String::from("func f1()->int32{int32(1)}\n");
+        for i in 2..=depth {
+            let prev = i - 1;
+            let extra = if twice {
+                format!("+invoke(f{prev})")
+            } else {
+                String::new()
+            };
+            source.push_str(&format!("func f{i}()->int32{{invoke(f{prev}){extra}}}\n"));
+        }
+        source.push_str(&format!(
+            "const result:int32=invoke(f{depth});\nfunc main()->unit{{whisper(result);}}"
+        ));
+        let case = Case::new(&source);
+        for cmd in ["check", "build", "fix"] {
+            let text = case.cult(&[cmd, "main.cult"], 1);
+            assert!(text.starts_with("error[E0044]"), "{text}");
+            assert_eq!(case.source(), source);
+            assert!(!case.0.join("main.wasm").exists());
+        }
+    }
+}
+
+#[test]
+fn multibyte_table_slots_function_type_and_scratch_indices_are_deterministic() {
+    let mut functions = String::new();
+    let mut main = String::from("func main()->unit{\n");
+    let mut expected = String::new();
+    let mut params = Vec::new();
+    let mut args = Vec::new();
+    let mut terms = Vec::new();
+    for i in 1..=132 {
+        params.push(format!("p{i}:int32"));
+        args.push(format!("int32({i})"));
+        terms.push(format!("p{i}"));
+        functions.push_str(&format!(
+            "func f{i}({})->int32{{{}}}\n",
+            params.join(","),
+            terms.join("+")
+        ));
+        main.push_str(&format!("whisper(invoke(f{i},{}));\n", args.join(",")));
+        expected.push_str(&format!("{}\n", i * (i + 1) / 2));
+    }
+    let case = Case::new(&format!("{functions}{main}}}"));
+    case.cult(&["build", "main.cult"], 0);
+    let bytes = fs::read(case.0.join("main.wasm")).unwrap();
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(bytes, fs::read(case.0.join("main.wasm")).unwrap());
+    assert_eq!(case.execute(&["whisper"]), expected);
+}
+
+#[test]
+fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
+    let prefix = "const unused:bool=true;
+                  func b(x:bool)->bool{x}
+                  func n(x:int32)->int32{x}
+                  func get()->func(bool)->bool{b}
+                  func show()->unit{whisper(true);}
+                  const f:func(bool)->bool=b;\n";
+    for (body, code, message) in [
+        ("whisper(f(true));", "E0024", "invoke(target"),
+        (
+            "const g:func(bool)->bool=b;g(true);",
+            "E0024",
+            "invoke(target",
+        ),
+        ("whisper(get()(true));", "E0024", "invoke(target"),
+        ("whisper((b)(true));", "E0024", "invoke(target"),
+        ("whisper(invoke());", "E0045", "needs a target"),
+        ("whisper(invoke(int32(1)));", "E0045", "found `int32`"),
+        ("whisper(invoke(f));", "E0031", "expected 1, found 0"),
+        (
+            "whisper(invoke(f,true,true));",
+            "E0031",
+            "expected 1, found 2",
+        ),
+        (
+            "whisper(invoke(n,false));",
+            "E0032",
+            "expects `int32`, found `bool`",
+        ),
+        (
+            "whisper(invoke(b,n));",
+            "E0032",
+            "found `func(int32) -> int32`",
+        ),
+        (
+            "whisper(invoke(if false{n}else{b},true));",
+            "E0018",
+            "func(bool) -> bool",
+        ),
+        (
+            "const x:func(bool)->int32=b;",
+            "E0014",
+            "func(bool) -> bool",
+        ),
+        (
+            "const x:func(bool)->bool=int32(1);",
+            "E0014",
+            "initializer has type `int32`",
+        ),
+        (
+            "const x:func()->unit=show;",
+            "E0025",
+            "cannot return `unit`",
+        ),
+        (
+            "const x:func()->bool=show;",
+            "E0025",
+            "unit function `show`",
+        ),
+        ("whisper(invoke(main));", "E0025", "entry function `main`"),
+        ("whisper(f);", "E0025", "cannot output"),
+        ("whisper(b==f);", "E0046", "operators"),
+        ("invoke(f,true);", "E0042", "discard"),
+        ("const x=get();", "E0009", "annotation"),
+    ] {
+        let source = format!("{prefix}func main()->unit{{{body}}}");
+        let case = Case::new(&source);
+        let path = case.0.join("main.wasm");
+        fs::write(&path, b"old").unwrap();
+        for cmd in ["check", "build", "fix"] {
+            let text = case.cult(&[cmd, "main.cult"], 1);
+            assert!(
+                text.starts_with(&format!("error[{code}]:")) && text.contains(message),
+                "{text}"
+            );
+            assert_eq!(case.source(), source);
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+        }
+    }
+}
+
+#[test]
+fn fix_follows_live_callable_results_arguments_and_branches() {
+    let live = "func yes()->bool{true}\nfunc no()->bool{false}\n\
+                func choose(b:bool)->func()->bool{if b{yes}else{no}}\n\
+                func show(f:func()->bool)->unit{whisper(invoke(f));}\n";
+    let dead = "func old()->bool{false}\nconst gone:func()->bool=old;\n";
+    let case = Case::new(&format!(
+        "{live}{dead}func main()->unit{{const x:func()->bool=gone;show(choose(true));}}"
+    ));
+    for _ in 0..2 {
+        case.cult(&["fix", "main.cult"], 0);
+        assert_eq!(
+            case.source(),
+            format!("{live}func main()->unit{{show(choose(true));}}")
+        );
+    }
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(case.execute(&["whisper_bool"]), "true\n");
 }
 
 #[test]

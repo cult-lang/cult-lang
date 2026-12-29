@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 4 are implemented.
+The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 4 and noncapturing function relics are implemented.
 
 ## Agreed goals
 
@@ -12,7 +12,7 @@ The type rule and language foundation below are agreed design decisions. See the
 
 ## Relics
 
-A **relic** is Cult’s term for a **typed value**. This covers primitive, aggregate, sum, pointer and callable values. Only primitive relics exist in the current language. The term adds no runtime object wrapper or extra metadata. It introduces no keyword or syntax; `relic` remains an ordinary identifier.
+A **relic** is Cult’s term for a **typed value**. This covers primitive, aggregate, sum, pointer and callable values. Cult currently implements primitive and noncapturing function relics. The term adds no runtime object wrapper or extra metadata. It introduces no keyword or syntax; `relic` remains an ordinary identifier.
 
 An **expression** is source code that evaluates to a relic. For example, `int32(10) + int32(2)` is an expression. Its result is a relic of type `int32` with value 12.
 
@@ -28,7 +28,7 @@ func main() -> unit { whisper(if ready { n } else { int64(0) }); }
 
 The scalar types are `int32`, `int64` and `bool`. The return annotation `unit` means no result. No aliases, implicit conversions, widening or narrowing. Integer literal syntax accepts only signed decimal digits. `true` and `false` explicitly denote `bool`. Wasm provides native `i32` and `i64`; `bool` uses `i32` zero or one while remaining a distinct Cult type.
 
-Operators have fixed signatures. Arithmetic and signed ordering require integers of the same width. Equality compares two relics of the same type, including booleans. Comparisons produce `bool`. An `if` requires a `bool` condition, an `else`, and two expressions of exactly the same type. Check every initializer against its declared type.
+Operators have fixed signatures. Arithmetic and signed ordering require integers of the same width. Equality compares two scalars of the same type, including booleans. Comparisons produce `bool`. An `if` requires a `bool` condition, an `else`, and two expressions of exactly the same type. Check every initializer against its declared type.
 
 ## Agreed language foundation
 
@@ -45,20 +45,27 @@ Build lists and trees from these types and explicit memory operations. For examp
 
 Wasm isolates the guest from the host, but a guest can still use freed memory inside its own linear memory. Decide how allocation, deallocation and lifetimes work before adding general heap use.
 
-### Direct calls and explicit `invoke` (future proposal)
+### Direct calls and explicit `invoke` (implemented)
 
-This example is hypothetical and unimplemented. Call a named function directly. Use `invoke` explicitly to call a function relic. Here a runtime condition selects which function to bind to `operation`:
+Call a named function directly. Use `invoke` explicitly to call a function relic. Here a runtime condition selects which function to bind to `operation`:
 
-```text
-add(int32(2), int32(3));
-
-const operation: func(int32, int32) -> int32 = if condition { add } else { subtract };
-invoke(operation, int32(2), int32(3));
+```cult
+func add(a: int32, b: int32) -> int32 { a + b }
+func subtract(a: int32, b: int32) -> int32 { a - b }
+func calculate(condition: bool) -> int32 {
+    const operation: func(int32, int32) -> int32 = if condition { add } else { subtract };
+    invoke(operation, int32(2), int32(3))
+}
+func main() -> unit { whisper(calculate(false)); }
 ```
 
-The compiler would check both branches against the declared signature and check each call’s arguments, result type and effects explicitly. The syntax for effects in function relic types is undecided.
+The compiler checks exact structural signatures, including nested callable parameters and returns. A function relic can name only a pure function until we have typed effects. A `unit` helper can accept a function relic. Global constants can hold functions and evaluate `invoke` under the usual call depth and work limits.
 
-A direct call compiles to a Wasm `call`. For `invoke`, the compiler can emit a typed indirect call when the target is unknown or optimize to a direct call when the target is statically known. Neither form requires object boxing, generic argument arrays, runtime type inference or wrappers.
+A direct call compiles to a Wasm `call`. `invoke` evaluates the target first, then each argument, and emits a typed `call_indirect`. Each referenced function occupies one slot in a private `funcref` table. The guest passes a single `i32` index without boxing, generic argument arrays or wrappers.
+
+### Explicit captures (next stage)
+
+Keep the source signature separate from the physical layout. For closures, explore listing each immutable capture explicitly and flattening the environment into by-value Wasm parameters, locals and results alongside the function index. Specify how branch choices with different layouts work and test escaping values before accepting captures. Reading a compile-time global needs no environment. Capture syntax and lowering remain unimplemented.
 
 ## Compiler and host
 
@@ -82,6 +89,8 @@ For every milestone, update the specification, add unit tests for each affected 
 2. **Typed parameters (implemented).** Require each parameter's type. Check argument count, order and exact types at every call. See [add.cult](examples/add.cult), which prints `30` in 78 bytes of Wasm.
 3. **Local constants and lexical scope (implemented).** Scalar function bodies, `if` arms and nested [blocks](SPEC.md#blocks-and-lexical-scope) accept typed immutable constants and require a final expression. Check shadowing, exact types and transitive usage. See [calculate.cult](examples/calculate.cult), which prints `40` in 87 bytes of Wasm.
 4. **Explicit `main`, no-result functions and statement sequences (implemented).** Require one host-called `func main() -> unit`. Unit bodies interleave local constants, `whisper` and direct unit calls. Evaluate immutable scalar globals at compile time with bounded pure calls. See [offset.cult](examples/offset.cult), which prints `40` in 87 bytes of Wasm.
+   - **Noncapturing function relics (implemented).** [relics.cult](examples/relics.cult) returns and passes a function selected by a condition. It prints `5` in 158 bytes of Wasm.
+   - **Explicit-capture closures (next).** Test capture layout and by-value environments separately before adding effects.
 5. **Typed effects.** Require explicit effect declarations and reject undeclared effects through chains of calls. Establish these checks before adding general host imports.
 6. **General Wasm exports.** Extend the fixed `main` export with explicit declarations for other functions such as callbacks. Verify their names and signatures and keep other functions private.
 7. **Explicit typed host imports.** Declare each import's module, name, signature and effects. Check calls against those declarations and inspect the emitted import table.
@@ -109,10 +118,8 @@ Purity does not guarantee totality. A pure computation may fail to terminate or 
 
 1. **Core language:** build on `int32`, `int64`, `bool`, locals, arithmetic, conditionals, imports and exports. Explore 32- and 64-bit floats, functions and basic loops. Include strict checks, diagnostics, safe fixes, and tests.
 2. **Data and memory:** add structs, typed pointers, explicit memory operations, then manual allocation and deallocation once lifetime rules are clear.
-3. **Functional features:** add function values and composition helpers, sum types and pattern matching, then closures.
+3. **Functional features:** build on function relics with explicit closures, composition helpers, sum types and pattern matching.
 4. **Host integration:** build a custom host when concrete capability needs emerge.
-
-Milestone 4 keeps direct calls. First-class function relics and closures with explicit captures are separate future stages. Reading a compile-time global needs no closure environment.
 
 ### Future function milestone acceptance criteria
 
