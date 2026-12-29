@@ -1,6 +1,6 @@
 use crate::diagnostic::{Diagnostic, Error};
 
-/// Only constants and scalar functions are eligible. Unused unit helpers
+/// Only constants and pure functions are eligible. Unused unit helpers
 /// and unused parameters veto the entire edit, even inside dead code.
 pub fn remove_unused(source: &str, errors: &[Diagnostic]) -> Option<String> {
     let mut fixed = String::new();
@@ -43,6 +43,37 @@ pub fn remove_unused(source: &str, errors: &[Diagnostic]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::check;
+
+    #[test]
+    fn dead_references_do_not_retain_functions_or_hide_unused_parameters() {
+        let live = "func yes()->bool{true}\nfunc no()->bool{false}\n\
+                    const choice:func()->bool=if true{yes}else{no};\n";
+        let dead = "func old()->bool{false}\nfunc factory()->func()->bool{old}\n\
+                    const gone:func()->bool=factory();\n";
+        let main = "func main()->unit{whisper(invoke(choice));}";
+        let source = format!(
+            "{live}{dead}func main()->unit{{const local:func()->bool=gone;whisper(invoke(choice));}}"
+        );
+        let errors = check(&source).unwrap_err();
+        let names: Vec<_> = errors
+            .iter()
+            .map(|d| &source[d.span.start..d.span.end])
+            .collect();
+        assert_eq!(names, ["old", "factory", "gone", "local"]);
+        let fixed = remove_unused(&source, &errors).unwrap();
+        assert_eq!(fixed, format!("{live}{main}"));
+        check(&fixed).unwrap();
+
+        let source =
+            format!("{live}func dead(f:func()->bool)->bool{{const x:bool=invoke(f);true}}{main}");
+        let errors = check(&source).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.error == Error::UnusedParameter("f".into()))
+        );
+        assert_eq!(remove_unused(&source, &errors), None);
+    }
 
     #[test]
     fn unused_unit_helpers_and_parameters_block_even_unrelated_deletions() {

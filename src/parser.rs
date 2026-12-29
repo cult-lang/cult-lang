@@ -1,7 +1,7 @@
 use crate::diagnostic::{Diagnostic, Error};
 use crate::lexer::{Kind, Token};
 use crate::source::Span;
-use crate::types::{Literal, Operator, Type};
+use crate::types::{Literal, Operator, Signature, Type};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Name<'a> {
@@ -43,7 +43,7 @@ pub enum Item<'a> {
 
 #[derive(Debug)]
 pub enum FunctionBody<'a> {
-    Scalar(Type, Block<'a>),
+    Pure(Type, Block<'a>),
     Unit(Vec<Statement<'a>>),
 }
 
@@ -129,12 +129,45 @@ impl<'a> Parser<'_, 'a> {
         })
     }
 
-    fn ty(&mut self) -> Result<Type, Diagnostic> {
-        if self.peek().kind == Kind::Unit {
-            return Err(self.error(Error::UnitType));
+    fn callee(&mut self) -> Result<Name<'a>, Diagnostic> {
+        if self.peek().kind == Kind::Invoke {
+            return Ok(Name {
+                text: "invoke",
+                span: self.advance().span,
+            });
         }
-        let Kind::Type(ty) = self.peek().kind else {
-            return Err(self.error(Error::ExpectedType));
+        self.name()
+    }
+
+    fn arrow(&mut self) -> Result<(), Diagnostic> {
+        if self.peek().kind != Kind::Arrow {
+            return Err(self.error(Error::MissingReturnType));
+        }
+        self.advance();
+        Ok(())
+    }
+
+    fn ty(&mut self, depth: usize) -> Result<Type, Diagnostic> {
+        let ty = match self.peek().kind {
+            Kind::Int32 => Type::Int32,
+            Kind::Int64 => Type::Int64,
+            Kind::BoolType => Type::Bool,
+            Kind::Unit => return Err(self.error(Error::UnitType)),
+            Kind::Name("func") => {
+                if depth >= 64 {
+                    return Err(self.error(Error::TypeTooDeep));
+                }
+                self.advance();
+                self.expect('(')?;
+                let (params, _) = self.list(|p| p.ty(depth + 1))?;
+                self.arrow()?;
+                if self.peek().kind == Kind::Unit {
+                    return Err(self.error(Error::UnitRelic));
+                }
+                let result = Some(self.ty(depth + 1)?);
+                return Ok(Type::Func(Signature { params, result }.into()));
+            }
+            _ => return Err(self.error(Error::ExpectedType)),
         };
         self.advance();
         Ok(ty)
@@ -148,7 +181,7 @@ impl<'a> Parser<'_, 'a> {
         self.advance();
         Ok(Parameter {
             name,
-            ty: self.ty()?,
+            ty: self.ty(0)?,
         })
     }
 
@@ -190,10 +223,7 @@ impl<'a> Parser<'_, 'a> {
                 let name = self.name()?;
                 self.expect('(')?;
                 let (params, _) = self.list(Self::parameter)?;
-                if self.peek().kind != Kind::Arrow {
-                    return Err(self.error(Error::MissingReturnType));
-                }
-                self.advance();
+                self.arrow()?;
                 let unit = self.peek().kind == Kind::Unit;
                 if name.text == "main" && (!params.is_empty() || !unit) {
                     return Err(Diagnostic {
@@ -210,10 +240,10 @@ impl<'a> Parser<'_, 'a> {
                     }
                     (FunctionBody::Unit(statements), self.expect('}')?.end)
                 } else {
-                    let ty = self.ty()?;
+                    let ty = self.ty(0)?;
                     let block = self.block(0)?;
                     let end = block.span.end;
-                    (FunctionBody::Scalar(ty, block), end)
+                    (FunctionBody::Pure(ty, block), end)
                 };
                 Ok(Item::Function {
                     name,
@@ -222,7 +252,7 @@ impl<'a> Parser<'_, 'a> {
                     span: Span { start, end },
                 })
             }
-            Kind::Whisper => Err(self.error(Error::TopLevelStatement)),
+            Kind::Whisper | Kind::Invoke => Err(self.error(Error::TopLevelStatement)),
             Kind::Name(_) if self.tokens[1].kind == Kind::Symbol('(') => {
                 Err(self.error(Error::TopLevelStatement))
             }
@@ -241,10 +271,13 @@ impl<'a> Parser<'_, 'a> {
                 self.expect(';')?;
                 Ok(Statement::Whisper(value))
             }
-            Kind::Name(_) if self.tokens[1].kind == Kind::Symbol('(') => {
-                let name = self.name()?;
+            Kind::Name(_) | Kind::Invoke if self.tokens[1].kind == Kind::Symbol('(') => {
+                let name = self.callee()?;
                 self.advance();
                 let (args, _) = self.list(|p| p.expression(1))?;
+                if self.peek().kind == Kind::Symbol('(') {
+                    return Err(self.error(Error::DirectRelicCall));
+                }
                 self.expect(';')?;
                 Ok(Statement::Call(name, args))
             }
@@ -259,7 +292,7 @@ impl<'a> Parser<'_, 'a> {
             return Err(self.error(Error::MissingAnnotation));
         }
         self.advance();
-        let ty = self.ty()?;
+        let ty = self.ty(0)?;
         self.expect('=')?;
         let value = self.expression(depth)?;
         let end = self.expect(';')?.end;
@@ -342,9 +375,9 @@ impl<'a> Parser<'_, 'a> {
             Kind::Unit => return Err(self.error(Error::UnitType)),
             Kind::Whisper => return Err(self.error(Error::StatementInExpression)),
             Kind::Integer(_) => return Err(self.error(Error::BareInteger)),
-            Kind::Type(Type::Bool) => return Err(self.error(Error::ExpectedBoolLiteral)),
-            Kind::Type(ty) => {
-                self.advance();
+            Kind::BoolType => return Err(self.error(Error::ExpectedBoolLiteral)),
+            Kind::Int32 | Kind::Int64 => {
+                let ty = self.ty(0)?;
                 let value = self.integer(ty)?;
                 span.end = self.expect(')')?.end;
                 ExprKind::Literal(value)
@@ -366,13 +399,12 @@ impl<'a> Parser<'_, 'a> {
                 span.end = inner.span.end;
                 ExprKind::Neg(Box::new(inner))
             }
-            Kind::Name(text) => {
-                self.advance();
-                let name = Name { text, span };
-                if self.peek().kind == Kind::Symbol('(') {
-                    self.advance();
+            Kind::Name(_) | Kind::Invoke => {
+                let name = self.callee()?;
+                if token.kind == Kind::Invoke || self.peek().kind == Kind::Symbol('(') {
+                    self.expect('(')?;
                     if matches!(self.peek().kind, Kind::Integer(_))
-                        && looks_like_integer_width(text)
+                        && looks_like_integer_width(name.text)
                     {
                         return Err(Diagnostic {
                             span,
@@ -411,6 +443,9 @@ impl<'a> Parser<'_, 'a> {
             }
             _ => return Err(self.error(Error::ExpectedOperand)),
         };
+        if self.peek().kind == Kind::Symbol('(') {
+            return Err(self.error(Error::DirectRelicCall));
+        }
         Ok(Expr { kind, span })
     }
 
@@ -437,7 +472,7 @@ impl<'a> Parser<'_, 'a> {
             .and_then(|n| match ty {
                 Type::Int32 => i32::try_from(n).ok().map(Literal::Int32),
                 Type::Int64 => i64::try_from(n).ok().map(Literal::Int64),
-                Type::Bool => unreachable!(),
+                Type::Bool | Type::Func(_) => unreachable!(),
             })
             .ok_or(Diagnostic {
                 span: Span { start, end },
@@ -467,6 +502,59 @@ mod tests {
             panic!()
         };
         expr
+    }
+
+    #[test]
+    fn function_annotations_require_explicit_pure_signatures() {
+        let source = "const f:func(func()->int64,bool)->func(int32)->bool=g;";
+        let ast = parse(&lex(source).unwrap()).unwrap();
+        let [Item::Const(c)] = ast.as_slice() else {
+            panic!()
+        };
+        assert_eq!(
+            c.ty.to_string(),
+            "func(func() -> int64, bool) -> func(int32) -> bool"
+        );
+        for (ty, error) in [
+            ("func", Error::ExpectedSymbol('(')),
+            ("func(bool)", Error::MissingReturnType),
+            ("func()->", Error::ExpectedType),
+            ("func(a:bool)->bool", Error::ExpectedType),
+            ("func(bool,)->bool", Error::TrailingComma),
+            ("func(unit)->bool", Error::UnitType),
+            ("func(func()->unit)->bool", Error::UnitRelic),
+            ("func()->func(int32)->unit", Error::UnitRelic),
+        ] {
+            let source = format!("const f:{ty}=g;");
+            assert_eq!(
+                parse(&lex(&source).unwrap()).unwrap_err().error,
+                error,
+                "{ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn type_depth_is_bounded_along_parameters_and_results() {
+        for (open, close) in [("func(", ")->bool"), ("func()->", "")] {
+            for n in [64, 65, 10_000] {
+                let source = format!("const f:{}bool{}=g;", open.repeat(n), close.repeat(n));
+                let ast = parse(&lex(&source).unwrap());
+                if n == 64 {
+                    ast.unwrap();
+                } else {
+                    assert_eq!(ast.unwrap_err().error, Error::TypeTooDeep);
+                }
+            }
+        }
+        let source = format!(
+            "func id(b:bool)->bool{{b}} func main()->unit{{whisper({}true{});}}",
+            "invoke(id,".repeat(64),
+            ")".repeat(64)
+        );
+        crate::check(&source).unwrap();
+        let source = source.replace("true", "invoke(id,true)");
+        assert_eq!(crate::check(&source).unwrap_err()[0].error, Error::TooDeep);
     }
 
     #[test]
@@ -555,7 +643,7 @@ mod tests {
         let ast = parse(&lex(source).unwrap()).unwrap();
         let [
             Item::Function {
-                body: FunctionBody::Scalar(_, body),
+                body: FunctionBody::Pure(_, body),
                 ..
             },
         ] = ast.as_slice()
@@ -638,7 +726,7 @@ mod tests {
             Item::Function {
                 params,
                 name,
-                body: FunctionBody::Scalar(Type::Bool, body),
+                body: FunctionBody::Pure(Type::Bool, body),
                 span,
             },
             main,
@@ -676,11 +764,11 @@ mod tests {
         let text = |s: Span| &source[s.start..s.end];
         assert_eq!(params.len(), 2);
         assert_eq!(
-            (text(params[0].name.span), params[0].ty),
+            (text(params[0].name.span), params[0].ty.clone()),
             ("a", Type::Int64)
         );
         assert_eq!(
-            (text(params[1].name.span), params[1].ty),
+            (text(params[1].name.span), params[1].ty.clone()),
             ("flag", Type::Bool)
         );
         let call = single_output(main);

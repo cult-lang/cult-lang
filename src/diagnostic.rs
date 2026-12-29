@@ -26,6 +26,7 @@ pub enum Error {
     InvalidInteger,
     OutOfRange(Type),
     TooDeep,
+    TypeTooDeep,
     MissingAnnotation,
     ExpectedType,
     BareInteger,
@@ -58,7 +59,14 @@ pub enum Error {
     },
     NotCallable(String),
     ParameterNotCallable(String),
-    FunctionValue(String),
+    DirectRelicCall,
+    UnitReference(String),
+    MainReference,
+    UnitRelic,
+    WhisperRelic,
+    MissingTarget,
+    InvalidTarget(Type),
+    RelicOperand,
     MissingParameterType,
     DuplicateParameter(String),
     ArgumentCount {
@@ -177,13 +185,18 @@ impl Diagnostic {
                 match ty {
                     Type::Int32 => "use a value from -2147483648 to 2147483647",
                     Type::Int64 => "use a value from -9223372036854775808 to 9223372036854775807",
-                    Type::Bool => unreachable!(),
+                    Type::Bool | Type::Func(_) => unreachable!(),
                 },
             ),
             Error::TooDeep => (
                 "E0008",
                 "expression nested too deeply".into(),
                 "split the expression into smaller declarations",
+            ),
+            Error::TypeTooDeep => (
+                "E0008",
+                "function type nested too deeply".into(),
+                "use at most 64 nested function types in an annotation",
             ),
             Error::MissingAnnotation => (
                 "E0009",
@@ -193,7 +206,7 @@ impl Diagnostic {
             Error::ExpectedType => (
                 "E0010",
                 "expected a supported type".into(),
-                "use `int32`, `int64` or `bool`; only integer types take decimal literals",
+                "use `int32`, `int64`, `bool` or an explicit function type such as `func(bool) -> bool`",
             ),
             Error::BareInteger => (
                 "E0011",
@@ -253,7 +266,7 @@ impl Diagnostic {
             Error::MissingReturnType => (
                 "E0022",
                 "missing explicit function return type".into(),
-                "write `-> int32`, `-> int64`, `-> bool` or `-> unit` after the parameter list",
+                "write `->` followed by the result type after the parameter list",
             ),
             Error::ReturnMismatch { expected, found } => (
                 "E0023",
@@ -270,10 +283,45 @@ impl Diagnostic {
                 format!("parameter `{name}` cannot be called"),
                 "read the parameter without parentheses or rename it if it hides a function",
             ),
-            Error::FunctionValue(name) => (
+            Error::DirectRelicCall => (
+                "E0024",
+                "only named functions can be called directly".into(),
+                "use `invoke(target, arguments...)` for a function relic, or `invoke(target)` for zero arguments",
+            ),
+            Error::UnitReference(name) => (
                 "E0025",
-                format!("function `{name}` cannot be used as a value"),
-                "call the function with its arguments in parentheses, using `()` for zero arguments",
+                format!("unit function `{name}` cannot be used as a function relic"),
+                "call unit functions directly as statements; only pure functions can be passed as values",
+            ),
+            Error::MainReference => (
+                "E0025",
+                "entry function `main` cannot be used as a function relic".into(),
+                "only the host can call `main`; use a pure helper as the target",
+            ),
+            Error::UnitRelic => (
+                "E0025",
+                "function relics cannot return `unit`".into(),
+                "declare a pure function type with a value result",
+            ),
+            Error::WhisperRelic => (
+                "E0025",
+                "`whisper` cannot output a function relic".into(),
+                "use `invoke` to obtain an `int32`, `int64` or `bool` result",
+            ),
+            Error::MissingTarget => (
+                "E0045",
+                "`invoke` needs a target".into(),
+                "supply a function relic followed by its arguments",
+            ),
+            Error::InvalidTarget(ty) => (
+                "E0045",
+                format!("`invoke` expects a function relic as its target, found `{ty}`"),
+                "use a pure function name or an expression with a function type",
+            ),
+            Error::RelicOperand => (
+                "E0046",
+                "operators cannot be applied to function relics".into(),
+                "use `invoke` to obtain a scalar operand",
             ),
             Error::MissingParameterType => (
                 "E0029",
@@ -342,11 +390,11 @@ impl Diagnostic {
             Error::UnitType => (
                 "E0039",
                 "`unit` is only a function return type".into(),
-                "use `int32`, `int64` or `bool` for values",
+                "use a scalar or pure function type for values",
             ),
             Error::StatementInExpression => (
                 "E0040",
-                "statement where a scalar expression is required".into(),
+                "statement where a pure expression is required".into(),
                 "use `whisper` and unit calls only as statements in a `unit` body",
             ),
             Error::ExpectedUnitStatement => (
@@ -356,12 +404,12 @@ impl Diagnostic {
             ),
             Error::DiscardedResult => (
                 "E0042",
-                "cannot discard a scalar function result".into(),
-                "use the result in an expression or pass it to `whisper`",
+                "cannot discard a function result".into(),
+                "use the result in an expression",
             ),
             Error::GlobalEffect => (
                 "E0043",
-                "global initializer must be a pure scalar expression".into(),
+                "global initializer must be a pure expression".into(),
                 "move `whisper` and unit calls into a `unit` function",
             ),
             Error::GlobalLimit => (
@@ -383,6 +431,18 @@ impl Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn higher_order_argument_diagnostic_names_the_source_signatures() {
+        let source = "func b(f:func(bool)->bool)->bool{invoke(f,true)}
+                      func accept(g:func(func(int32)->int32)->bool)->bool{true}
+                      func main()->unit{whisper(invoke(accept,b));}";
+        let errors = crate::check(source).unwrap_err();
+        let text = errors[0].render(Path::new("test.cult"), source);
+        assert!(text.starts_with("error[E0032]: argument 1 to `invoke` expects `func(func(int32) -> int32) -> bool`, found `func(func(bool) -> bool) -> bool`"));
+        assert_eq!(errors[0].span.start, source.rfind("b)").unwrap());
+        assert_eq!(errors[0].span.end, errors[0].span.start + 1);
+    }
 
     #[test]
     fn unused_local_points_at_the_name_and_suggests_a_pure_result() {
@@ -486,7 +546,15 @@ mod tests {
             ),
             (NotCallable("x".into()), "E0024"),
             (ParameterNotCallable("x".into()), "E0024"),
-            (FunctionValue("x".into()), "E0025"),
+            (TypeTooDeep, "E0008"),
+            (DirectRelicCall, "E0024"),
+            (UnitReference("x".into()), "E0025"),
+            (MainReference, "E0025"),
+            (UnitRelic, "E0025"),
+            (WhisperRelic, "E0025"),
+            (MissingTarget, "E0045"),
+            (InvalidTarget(Type::Int32), "E0045"),
+            (RelicOperand, "E0046"),
             (MissingParameterType, "E0029"),
             (DuplicateParameter("x".into()), "E0030"),
             (
