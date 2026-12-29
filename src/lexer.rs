@@ -50,7 +50,7 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
             }
             '<' => Kind::Compare(Operator::Lt),
             '>' => Kind::Compare(Operator::Gt),
-            '=' | '+' | '-' | '(' | ')' | ';' | ':' | '{' | '}' => Kind::Symbol(c),
+            '=' | '+' | '-' | '(' | ')' | ';' | ':' | ',' | '{' | '}' => Kind::Symbol(c),
             'a'..='z' | 'A'..='Z' | '_' | '0'..='9' => {
                 while chars
                     .next_if(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
@@ -102,6 +102,14 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
 mod tests {
     use super::*;
     use Kind::*;
+
+    #[test]
+    fn commas_separate_adjacent_words() {
+        let tokens = lex("a,b").unwrap();
+        assert_eq!(tokens[1].kind, Symbol(','));
+        assert_eq!(tokens[1].span, Span { start: 1, end: 2 });
+        assert_eq!(tokens[2].kind, Name("b"));
+    }
 
     #[test]
     fn words_punctuation_and_offsets() {

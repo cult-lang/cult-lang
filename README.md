@@ -13,18 +13,21 @@ whisper(answer);
 whisper(ready);
 ```
 
-[Functions](examples/answer.cult) take no arguments and require an explicit
-return type. The body is one pure expression. Omit the semicolon after both
+[Functions](examples/add.cult) require an explicit type for each parameter
+and the result. The body is one pure expression. Omit the semicolon after both
 the expression and the closing brace:
 
 ```cult
-func answer() -> int32 { int32(42) }
-whisper(answer());
+func add(a: int32, b: int32) -> int32 { a + b }
+whisper(add(int32(10), int32(20)));
 ```
 
 Call earlier functions from other functions, constant initializers or
-`whisper`. Constants and functions share one namespace. A function cannot
-read top-level constants. Calls always require `()`.
+`whisper`. Arguments evaluate left to right and must match the parameter
+count, order and types exactly. Use `()` for [zero arguments](examples/answer.cult).
+Trailing commas are invalid. A function can read its own immutable parameters
+but cannot capture top-level constants. Pass those values as arguments.
+Parameter names must be unique within each function and shadow top-level names.
 
 **Breaking change:** Cult has no inferred types. The old prototype's
 `const n = 12;` and `whisper(12);` are errors. Write `const n: int32 = int32(12);`
@@ -48,10 +51,13 @@ target/debug/cult build examples/typed.cult
 node examples/run.mjs examples/typed.wasm
 target/debug/cult build examples/answer.cult
 node examples/run.mjs examples/answer.wasm
+target/debug/cult build examples/add.cult
+node examples/run.mjs examples/add.wasm
 ```
 
 [hello.cult](examples/hello.cult) prints `12` (**75 bytes** of Wasm).
 `answer.cult` prints `42` (**69 bytes**).
+`add.cult` prints `30` (**78 bytes**).
 `typed.cult` prints the following (**135 bytes**). Adding one to the largest
 `int64` wraps to the smallest `int64`.
 
@@ -64,7 +70,7 @@ true
 | --- | --- |
 | `cult check <file>` | Check the source without writing any files. |
 | `cult build <file> [-o path]` | Check and emit a binary. The default path replaces the source extension with `.wasm`. |
-| `cult fix <file>` | Remove unused declarations in place and recheck before saving. |
+| `cult fix <file>` | Remove unused constants and functions in place and recheck before saving. |
 
 Success exits with `0`, compiler or file errors with `1`, and incorrect command
 syntax with `2`. A failed build leaves any previous output intact. The CLI writes
@@ -111,15 +117,21 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0021 | Unused function |
 | E0022 | Missing `->` return annotation |
 | E0023 | Body differs from declared return type |
-| E0024 | Constant called as a function |
+| E0024 | Constant or parameter called as a function |
 | E0025 | Function used as a value |
 | E0026 | Function reads a top-level constant |
-| E0027 | Function parameters |
-| E0028 | Arguments to a parameterless function |
+| E0027, E0028 | Retired: parameters and arguments were previously unsupported |
+| E0029 | Missing `: type` annotation on a parameter |
+| E0030 | Duplicate parameter name |
+| E0031 | Wrong number of arguments |
+| E0032 | Argument differs from its parameter type |
+| E0033 | Unused parameter, including `_` or `_`-prefixed names |
 
 `cult fix` removes unused functions and constants together (E0021 and E0001).
-It keeps every dependency of `whisper`, including calls in both branches
-of an `if`. [Other errors block edits](SPEC.md#compiler-limits-and-diagnostics).
+It keeps every dependency of `whisper`, including argument expressions and
+both branches of an `if`. An unused parameter blocks all edits, even in an
+unused function. Update the body or change the signature and calls manually.
+[Other errors also block edits](SPEC.md#compiler-limits-and-diagnostics).
 
 ## Compiler and host
 
@@ -128,15 +140,16 @@ of an `if`. [Other errors block edits](SPEC.md#compiler-limits-and-diagnostics).
 | [source](src/source.rs), [diagnostic](src/diagnostic.rs) | Source spans, typed Rust errors, codes, snippets and suggestions. |
 | [lexer](src/lexer.rs) | Recognize tokens and record their positions. |
 | [parser](src/parser.rs) | Build the statement and expression tree and check signed literal bounds. |
-| [types](src/types.rs) | Define the three types, literal values and operator signatures. |
+| [types](src/types.rs) | Define types, literals, function signatures and operator rules. |
 | [analysis](src/analysis.rs) | Resolve names, check types and usage, and produce typed stack operations. |
 | [codegen](src/codegen.rs) | Encode the Wasm binary sections and instructions directly in Rust. |
 | [fix](src/fix.rs) | Apply safe declaration deletions using their original spans. |
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
 
-The encoder emits direct calls to private functions, groups locals by Wasm
-type, uses native arithmetic and signed ordering, and emits `if` blocks
-with a result type. The [Node adapter](examples/run.mjs)
+The encoder emits direct calls to private functions, preserves parameter
+order and groups `main` locals by Wasm type. It uses native arithmetic and
+signed ordering, and emits `if` blocks with a result type. The
+[Node adapter](examples/run.mjs)
 implements the [host ABI](SPEC.md#webassembly-host-abi) and calls `main`.
 It prints `int32` as a signed `Number`, `int64` as a full decimal `BigInt`
 via `toString()`, and `bool` as `false` or `true`.
@@ -164,9 +177,9 @@ modules, inspect imports and exports, call `main` and capture output.
 ## Later
 
 [BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and possible
-future milestones. Next for functions: explicitly typed parameters and
-argument checking, then local bindings. Loops and pointers are outside this
-version. Typed errors today are compiler diagnostics. For future Cult
+future milestones. Next for functions: local constants and lexical scope.
+Loops and pointers are outside this version. Typed errors today are
+compiler diagnostics. For future Cult
 programs, a `Result`-like sum type
 with explicit propagation could carry typed failures without repeated Go-style
 `if err != nil` checks. Error values and propagation syntax remain unimplemented.
