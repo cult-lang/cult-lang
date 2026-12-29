@@ -18,6 +18,9 @@ whisper(ready);
 and `whisper(int32(12));`. Neither `const n = int32(12);` nor
 `const n: int32 = 12;` supplies both required types.
 
+See the [Cult language specification](SPEC.md) for the grammar, type rules,
+evaluation order and WebAssembly host interface.
+
 ## Try it
 
 Use stable Rust (edition 2024, Rust 1.88 or newer) and Node.js for the host
@@ -50,61 +53,6 @@ true
 Success exits with `0`, compiler or file errors with `1`, and incorrect command
 syntax with `2`. A failed build leaves any previous output intact. The CLI writes
 to a temporary file beside the destination and renames it on success.
-
-## Language
-
-```text
-file        = statement*
-statement   = "const" name ":" type "=" expression ";"
-            | "whisper" "(" expression ")" ";"
-type        = "int32" | "int64" | "bool"
-expression  = sum (comparison sum)?
-comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
-sum         = operand (("+" | "-") operand)*
-operand     = integer | "true" | "false" | name | "(" expression ")" | "-" operand
-            | "if" expression "{" expression "}" "else" "{" expression "}"
-integer     = ("int32" | "int64") "(" "-"? digits ")"
-name        = [A-Za-z_][A-Za-z_0-9]*
-digits      = [0-9]+
-```
-
-- Names are case-sensitive. `const`, `whisper`, `int32`, `int64`, `bool`, `true`,
-  `false`, `if` and `else` are reserved. ASCII whitespace separates tokens;
-  semicolons end statements. There are no comments.
-- A constant is immutable and visible only after its declaration. Names must be
-  unique. Every constant must contribute to a `whisper`, directly or through
-  other constants. `whisper` is a statement; calls run in source order.
-- Type names have no aliases. Initializers must match their declared types
-  exactly. There are no casts or implicit conversions, even between integer widths.
-
-| Type | Literal examples | Range |
-| --- | --- | --- |
-| `int32` | `int32(0)`, `int32(-7)` | −2147483648 through 2147483647 |
-| `int64` | `int64(123)`, `int64(-9223372036854775808)` | −9223372036854775808 through 9223372036854775807 |
-| `bool` | `true`, `false` | Exactly these two values |
-
-`int32(...)` and `int64(...)` enclose one decimal literal with an optional
-minus sign. `int64(n)`, `int32(1 + 2)` and `int64(int32(1))` are errors.
-The sign inside the parentheses counts toward the literal's value:
-`int32(-2147483648)` is valid; `-int32(2147483648)` exceeds the literal range.
-
-### Expressions
-
-From tightest to loosest:
-
-1. Grouping and unary `-`. Negation requires an integer.
-2. Binary `+` and `-` take two integers of the same width and keep that width.
-   They associate left: `int32(10) - int32(3) - int32(2)` gives `5`. Arithmetic,
-   including negation, wraps modulo 2³² or 2⁶⁴.
-3. Comparisons produce `bool`. `==` and `!=` require matching types, including
-   `bool`. `<`, `<=`, `>` and `>=` compare signed integers of the same width.
-   Chaining comparisons is an error. Use grouping to compare results, for
-   example `(a < b) == (c >= d)`.
-
-An `if` expression can appear anywhere an operand can. The condition must
-be `bool`. Both branches are mandatory, each contains one expression without
-a semicolon, and their types must match. Both are checked; only the selected
-branch runs. Recursive nesting is limited to 64 levels.
 
 ## Diagnostics and fixes
 
@@ -145,12 +93,8 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0019 | Missing `else` |
 | E0020 | `bool` used as a literal constructor |
 
-`cult fix` applies only to E0001. All current initializers are pure and cannot
-trap. Starting from each `whisper`, the compiler follows dependencies backwards
-through conditions and both branches, even when the condition is a literal.
-It removes entire unused chains in one pass, preserves shared dependencies and
-leaves every `whisper` in place. Running it again makes no edits. Any other
-error blocks fixing, including attempts to put `whisper` in an initializer.
+`cult fix` applies only to E0001. See the [unused constant rule](SPEC.md#statements-and-name-scope)
+for how the compiler determines which declarations to keep.
 
 ## Compiler and host
 
@@ -165,21 +109,11 @@ error blocks fixing, including attempts to put `whisper` in an initializer.
 | [fix](src/fix.rs) | Apply safe declaration deletions using their original spans. |
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
 
-Every module exports `main: () -> ()`. The host supplies only the output
-functions used by the program and calls `main` after instantiation. Imports
-appear once each in first-use order. An empty program needs no imports.
-
-| Cult output | Wasm import | [Node adapter](examples/run.mjs) |
-| --- | --- | --- |
-| `int32` | `env.whisper: (i32) -> ()` | Prints the signed `Number` |
-| `int64` | `env.whisper_int64: (i64) -> ()` | Prints the full decimal `BigInt` via `toString()` |
-| `bool` | `env.whisper_bool: (i32) -> ()` | Prints `false` for `0`, `true` for `1` |
-
-Wasm `i32` and `i64` have the same widths on every architecture. The encoder
-groups locals by Wasm type, uses native arithmetic and signed ordering, and
-emits `if` blocks with a result type. `bool` stays distinct in Cult and uses
-canonical `i32` zero or one in Wasm. The guest has no linear memory, heap,
-GC or linked runtime.
+The encoder groups locals by Wasm type, uses native arithmetic and signed
+ordering, and emits `if` blocks with a result type. The [Node adapter](examples/run.mjs)
+implements the [host ABI](SPEC.md#webassembly-host-abi) and calls `main`.
+It prints `int32` as a signed `Number`, `int64` as a full decimal `BigInt`
+via `toString()`, and `bool` as `false` or `true`.
 
 ## Tests
 
