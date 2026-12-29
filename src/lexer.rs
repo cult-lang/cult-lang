@@ -142,19 +142,20 @@ mod tests {
 
     #[test]
     fn arrow_requires_adjacent_characters_and_fn_is_contextual() {
-        let tokens = lex("fn fn2()->int32 - >").unwrap();
-        assert_eq!(tokens[4].span, Span { start: 8, end: 10 });
+        let tokens = lex("func func2()->int32 - > fn").unwrap();
+        assert_eq!(tokens[4].span, Span { start: 12, end: 14 });
         assert_eq!(
             tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
             [
-                Name("fn"),
-                Name("fn2"),
+                Name("func"),
+                Name("func2"),
                 Symbol('('),
                 Symbol(')'),
                 Arrow,
                 Type(crate::types::Type::Int32),
                 Symbol('-'),
                 Compare(Operator::Gt),
+                Name("fn"),
                 Eof
             ]
         );

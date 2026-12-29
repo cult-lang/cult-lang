@@ -74,8 +74,8 @@ impl Diagnostic {
             ),
             Error::ExpectedStatement => (
                 "E0003",
-                "expected `const`, `fn` or `whisper`".into(),
-                "end `const` and `whisper` with `;` and function declarations with `}`",
+                "expected `const`, `func` or `whisper`".into(),
+                "end `const` and `whisper` with `;` and `func` declarations with `}`",
             ),
             Error::ExpectedOperand => (
                 "E0003",
@@ -314,16 +314,16 @@ mod tests {
 
     #[test]
     fn unused_function_highlights_only_the_name_and_suggests_fix() {
-        let source = "fn old() -> bool { false }";
+        let source = "func old() -> bool { false }";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
             concat!(
                 "error[E0021]: unused function `old`\n",
-                " --> test.cult:1:4\n",
+                " --> test.cult:1:6\n",
                 "  |\n",
-                "1 | fn old() -> bool { false }\n",
-                "  |    ^^^\n",
+                "1 | func old() -> bool { false }\n",
+                "  |      ^^^\n",
                 "  = help: use the result in `whisper` or remove the declaration with `cult fix`"
             )
         );
