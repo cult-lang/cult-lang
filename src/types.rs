@@ -10,7 +10,8 @@ pub enum Type {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Signature {
     pub params: Vec<Type>,
-    pub result: Type,
+    /// `None` is the explicit `unit` result. Only scalars have values.
+    pub result: Option<Type>,
 }
 
 impl fmt::Display for Type {
@@ -71,10 +72,11 @@ mod tests {
     #[test]
     fn signatures_distinguish_source_types_order_arity_and_result() {
         let signature = |params, result| Signature { params, result };
-        let original = signature(vec![Bool, Int32], Bool);
-        assert_ne!(original, signature(vec![Int32, Bool], Bool));
-        assert_ne!(original, signature(vec![Bool], Bool));
-        assert_ne!(original, signature(vec![Bool, Int32], Int32));
+        let original = signature(vec![Bool, Int32], Some(Bool));
+        assert_ne!(original, signature(vec![Int32, Bool], Some(Bool)));
+        assert_ne!(original, signature(vec![Bool], Some(Bool)));
+        assert_ne!(original, signature(vec![Bool, Int32], Some(Int32)));
+        assert_ne!(original, signature(vec![Bool, Int32], None));
     }
 
     #[test]

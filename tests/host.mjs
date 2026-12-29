@@ -32,4 +32,7 @@ const instance = await WebAssembly.instantiate(module, {
 assert.equal(output.length, 0);
 assert.equal(instance.exports.main.length, 0);
 assert.equal(instance.exports.main(), undefined);
+const first = output.splice(0);
+assert.equal(instance.exports.main(), undefined);
+assert.deepEqual(output, first);
 for (const value of output) console.log(value);

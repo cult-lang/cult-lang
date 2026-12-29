@@ -1,6 +1,7 @@
 mod analysis;
 mod codegen;
 mod diagnostic;
+mod eval;
 mod fix;
 mod lexer;
 mod parser;
@@ -159,9 +160,12 @@ mod tests {
         for (tail, expected) in [
             ("whisper(int32(1)*int32(2));", Error::InvalidToken('*')),
             ("whisper();", Error::ExpectedOperand),
-            ("whisper(y);", Error::Undefined("y".into())),
+            ("whisper(y);", Error::UndefinedParameter("y".into())),
         ] {
-            let errors = check(&format!("const x: int32 = int32(1); {tail}")).unwrap_err();
+            let errors = check(&format!(
+                "const x: int32 = int32(1); func main()->unit{{{tail}}}"
+            ))
+            .unwrap_err();
             assert_eq!(errors.len(), 1);
             assert_eq!(errors[0].error, expected);
         }
@@ -169,9 +173,9 @@ mod tests {
 
     #[test]
     fn every_nonempty_truncation_reports_a_renderable_error_without_panicking() {
-        // Before the final semicolon the declaration is either incomplete or unused.
+        // The program is incomplete until the closing brace of main.
         let program = "const value: int64 = int64(-9223372036854775808);\r\n\
-                       whisper(if value < int64(0) { -(value+int64(1)) } else { value });";
+                       func main()->unit{whisper(if value < int64(0) { -(value+int64(1)) } else { value });}";
         assert!(check(program).is_ok());
         for end in 1..program.len() {
             let prefix = &program[..end];

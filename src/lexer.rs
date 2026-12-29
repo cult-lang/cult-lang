@@ -6,6 +6,7 @@ use crate::types::{Operator, Type};
 pub enum Kind<'a> {
     Const,
     Whisper,
+    Unit,
     If,
     Else,
     Type(Type),
@@ -62,6 +63,7 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                 match word {
                     "const" => Kind::Const,
                     "whisper" => Kind::Whisper,
+                    "unit" => Kind::Unit,
                     "if" => Kind::If,
                     "else" => Kind::Else,
                     "int32" => Kind::Type(Type::Int32),
@@ -140,7 +142,9 @@ mod tests {
 
     #[test]
     fn words_punctuation_and_offsets() {
-        let tokens = lex("const _a2:int32=int32(10);\nwhisper(_a2-int32(1)+int32(2));").unwrap();
+        let tokens =
+            lex("const _a2:int32=int32(10);\nfunc main()->unit{whisper(_a2-int32(1)+int32(2));}")
+                .unwrap();
         assert_eq!(
             tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
             [
@@ -154,6 +158,13 @@ mod tests {
                 Integer("10"),
                 Symbol(')'),
                 Symbol(';'),
+                Name("func"),
+                Name("main"),
+                Symbol('('),
+                Symbol(')'),
+                Arrow,
+                Unit,
+                Symbol('{'),
                 Whisper,
                 Symbol('('),
                 Name("_a2"),
@@ -169,10 +180,11 @@ mod tests {
                 Symbol(')'),
                 Symbol(')'),
                 Symbol(';'),
+                Symbol('}'),
                 Eof
             ]
         );
-        assert_eq!(tokens[10].span, Span { start: 27, end: 34 });
+        assert_eq!(tokens[17].span, Span { start: 45, end: 52 });
     }
 
     #[test]
@@ -230,14 +242,22 @@ mod tests {
 
     #[test]
     fn keywords_require_an_exact_match_and_eof_follows_trailing_space() {
-        let source = "const2 whisper_ Const\r\n";
+        let source = "const2 whisper_ Const unit unit2 main\r\n";
         let tokens = lex(source).unwrap();
         assert_eq!(
             tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
-            [Name("const2"), Name("whisper_"), Name("Const"), Eof]
+            [
+                Name("const2"),
+                Name("whisper_"),
+                Name("Const"),
+                Unit,
+                Name("unit2"),
+                Name("main"),
+                Eof
+            ]
         );
         let end = source.len();
-        assert_eq!(tokens[3].span, Span { start: end, end });
+        assert_eq!(tokens[6].span, Span { start: end, end });
     }
 
     #[test]

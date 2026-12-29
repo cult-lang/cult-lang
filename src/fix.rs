@@ -1,7 +1,7 @@
 use crate::diagnostic::{Diagnostic, Error};
 
-/// All current initializers and bodies are pure. Only remove declarations
-/// after successful resolution, in the source order supplied by analysis.
+/// Only constants and scalar functions are eligible. Unused unit helpers
+/// and unused parameters veto the entire edit, even inside dead code.
 pub fn remove_unused(source: &str, errors: &[Diagnostic]) -> Option<String> {
     let mut fixed = String::new();
     let mut cursor = 0;
@@ -29,6 +29,9 @@ pub fn remove_unused(source: &str, errors: &[Diagnostic]) -> Option<String> {
             start = line_start;
             end = line_end;
         }
+        if start < cursor {
+            return None; // Only fully nested deletions may overlap.
+        }
         fixed.push_str(&source[cursor..start]);
         cursor = end;
     }
@@ -42,6 +45,19 @@ mod tests {
     use crate::check;
 
     #[test]
+    fn unused_unit_helpers_and_parameters_block_even_unrelated_deletions() {
+        for body in [
+            "func dead()->unit{whisper(true);} func main()->unit{}",
+            "func show(n:bool)->unit{const dead:bool=n;whisper(true);} func main()->unit{show(false);}",
+        ] {
+            let source = format!("const old:bool=false;\n{body}");
+            let errors = check(&source).unwrap_err();
+            assert!(matches!(errors[0].error, Error::Unused { .. }));
+            assert_eq!(remove_unused(&source, &errors), None);
+        }
+    }
+
+    #[test]
     fn enclosing_deletions_cover_nested_declarations_without_skipping_siblings() {
         let source = concat!(
             "func old()->bool{const ignored:bool=false; true}\r\n",
@@ -51,7 +67,7 @@ mod tests {
             "\tconst dead:bool={const mid:bool={const inner:bool=shared; inner}; mid};\r\n",
             "\tconst next:bool=dead;\r\n",
             "\tif shared {const unused:bool=true; shared} else {false}\r\n",
-            "}\r\nwhisper(live(true));",
+            "}\r\nfunc main()->unit{whisper(live(true));}",
         );
         let errors = check(source).unwrap_err();
         let names: Vec<_> = errors
@@ -71,7 +87,7 @@ mod tests {
                 "func live(p:bool)->bool{\r\n",
                 "\tconst shared:bool=p;\r\n",
                 "\tif shared { shared} else {false}\r\n",
-                "}\r\nwhisper(live(true));",
+                "}\r\nfunc main()->unit{whisper(live(true));}",
             )
         );
         check(&fixed).unwrap();
@@ -82,7 +98,7 @@ mod tests {
     fn unused_parameter_in_a_dead_nested_chain_blocks_all_deletions() {
         for call in ["", "whisper(f(true));"] {
             let source = format!(
-                "func f(p:bool)->bool{{const dead:bool={{const x:bool=p; x}}; true}}{call}"
+                "func f(p:bool)->bool{{const dead:bool={{const x:bool=p; x}}; true}}func main()->unit{{{call}}}"
             );
             let errors = check(&source).unwrap_err();
             assert!(
@@ -97,7 +113,9 @@ mod tests {
     #[test]
     fn unused_parameters_block_even_whole_declaration_deletions() {
         for call in ["", "whisper(f(true,false));"] {
-            let source = format!("const dead:bool=true; func f(x:bool,_y:bool)->bool{{x}} {call}");
+            let source = format!(
+                "const dead:bool=true; func f(x:bool,_y:bool)->bool{{x}} func main()->unit{{{call}}}"
+            );
             let errors = check(&source).unwrap_err();
             assert!(matches!(errors[0].error, Error::Unused { .. }));
             assert_eq!(
@@ -113,7 +131,7 @@ mod tests {
         let live = "func id(x:bool)->bool{x}\nfunc yes()->bool{true}\nconst flag:bool=false;\n";
         let dead = "func no()->bool{false}\nfunc g(x:bool)->bool{id(x==no())}\n\
                     const extra:bool=true;\nconst unused:bool=g(id(extra));\n";
-        let output = "whisper(id(if flag {yes()} else {false}));";
+        let output = "func main()->unit{whisper(id(if flag {yes()} else {false}));}";
         let source = format!("{live}{dead}{output}");
         let fixed = remove_unused(&source, &check(&source).unwrap_err()).unwrap();
         assert_eq!(fixed, format!("{live}{output}"));
@@ -126,12 +144,12 @@ mod tests {
             "const live: int32 = int32(1);\r\n",
             "\tconst first: int32 = live +\r\n  int32(2);  \r\n",
             "\r\n",
-            "whisper(live);  const last:int32=first;\twhisper(-live);",
+            "func main()->unit{whisper(live);  const last:int32=first;\twhisper(-live);}",
         );
         let fixed = remove_unused(source, &check(source).unwrap_err()).unwrap();
         assert_eq!(
             fixed,
-            "const live: int32 = int32(1);\r\n\r\nwhisper(live);  \twhisper(-live);"
+            "const live: int32 = int32(1);\r\n\r\nfunc main()->unit{whisper(live);  \twhisper(-live);}"
         );
         check(&fixed).unwrap();
         assert_eq!(remove_unused(&fixed, &[]).unwrap(), fixed);
@@ -141,20 +159,26 @@ mod tests {
     fn removes_adjacent_functions_and_constants_without_touching_live_calls() {
         let live = "func live()->bool{true}";
         let source = format!(
-            "{live}func dead()->bool{{\r\n live()\r\n}}const x:bool=dead();whisper(live());"
+            "{live}func dead()->bool{{\r\n live()\r\n}}const x:bool=dead();func main()->unit{{whisper(live());}}"
         );
         let errors = check(&source).unwrap_err();
         assert_eq!(errors.len(), 2);
         let fixed = remove_unused(&source, &errors).unwrap();
-        assert_eq!(fixed, format!("{live}whisper(live());"));
+        assert_eq!(
+            fixed,
+            format!("{live}func main()->unit{{whisper(live());}}")
+        );
         check(&fixed).unwrap();
     }
 
     #[test]
     fn a_non_unused_error_vetoes_the_entire_edit() {
-        let source = "const x:bool=true;";
+        let source = "const x:bool=true;\nfunc main()->unit{}";
         let mut errors = check(source).unwrap_err();
-        assert_eq!(remove_unused(source, &errors).as_deref(), Some(""));
+        assert_eq!(
+            remove_unused(source, &errors).as_deref(),
+            Some("func main()->unit{}")
+        );
         // Even a later error must prevent committing a partial edit.
         errors.push(Diagnostic {
             span: errors[0].span,
@@ -166,9 +190,12 @@ mod tests {
     #[test]
     fn unused_condition_and_both_arms_are_removed_with_their_only_consumer() {
         let source = "const flag:bool=false;\nconst a:int64=int64(4);\nconst b:int64=int64(8);\n\
-                      const unused:int64=if flag { a } else { b };\nwhisper(true);";
+                      const unused:int64=if flag { a } else { b };\nfunc main()->unit{whisper(true);}";
         let errors = check(source).unwrap_err();
         assert_eq!(errors.len(), 4);
-        assert_eq!(remove_unused(source, &errors).unwrap(), "whisper(true);");
+        assert_eq!(
+            remove_unused(source, &errors).unwrap(),
+            "func main()->unit{whisper(true);}"
+        );
     }
 }
