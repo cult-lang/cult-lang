@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-The type rule below is settled. See [README.md](README.md) for the current compiler; future features and tooling here are proposals.
+The type rule and language foundation below are agreed design decisions. See [README.md](README.md) for the current compiler. The roadmap, browser and other future work describe plans, not current functionality.
 
 ## Agreed goals
 
@@ -24,13 +24,20 @@ The exact source types are `int32`, `int64` and `bool`. No aliases, implicit con
 
 Operators have fixed signatures. Arithmetic and signed ordering require integers of the same width. Equality compares two values of the same type, including booleans. Comparisons produce `bool`. An `if` requires a `bool` condition, an `else`, and two expressions of exactly the same type. Check every initializer against its declared type.
 
-## Recommended language design
+## Agreed language foundation
 
-Build a statically typed, expression-oriented systems language. Start with value types, immutable bindings by default, and explicit mutation. Favor composing small, pure functions. Avoid classes, implicit heap allocation, and a mandatory runtime.
+Build a statically typed, expression-oriented systems language. Start with value types, immutable bindings by default, and explicit mutation. Every value has an explicit type. Represent primitives directly in Wasm. No universal object wrapper, mandatory hidden metadata, implicit heap allocation or mandatory runtime.
 
-On Wasm32, represent pointers as 32-bit offsets into linear memory. Make address-taking, loads, and stores explicit. Wasm isolates the guest from the host, but a guest can still use freed memory inside its own linear memory. Decide how allocation, deallocation, and lifetimes work before adding general heap use.
+- **Product types** group values. Keep structs (named fields), arrays (indexed elements of one type) and tuples (positional fields with individually declared types) distinct.
+- **Sum types** hold one of a declared set of alternatives. Add `match` to handle the alternatives in a later stage.
+- **Typed pointers** identify the type of value at an address. On Wasm32, represent pointers as 32-bit offsets into linear memory. Make address-taking, loads and stores explicit.
+- **First-class function values** have explicit parameter and result types. Emit a direct call when the target is known. Otherwise, call through a typed indirect reference. For closures, make captures, storage, allocation costs and lifetimes explicit. Escaping closures need a plan for keeping their environments alive without a GC.
 
-Add functions as values, sum types, and `match` in later stages. For closures, make the storage, allocation cost, and lifetime of captured values explicit. Escaping closures need a plan for keeping their environments alive without a GC.
+Keep state in structs and behavior in functions. Favor composition of small, pure functions over classes and inheritance. Future module boundaries could make fields private to a module while keeping the full representation visible to the compiler. The syntax for field privacy is open.
+
+Build lists and trees from these types and explicit memory operations. For example, a tree node can be a struct whose children are typed pointers, with a sum type to express an absent child. No special compiler or runtime support is required for these collections.
+
+Wasm isolates the guest from the host, but a guest can still use freed memory inside its own linear memory. Decide how allocation, deallocation and lifetimes work before adding general heap use.
 
 ## Compiler and host
 
@@ -50,6 +57,14 @@ Other targets could include browsers or Wasmtime. The host supplies capabilities
 2. **Data and memory:** add structs, typed pointers, explicit memory operations, then manual allocation and deallocation once lifetime rules are clear.
 3. **Functional features:** add function values and composition helpers, sum types and pattern matching, then closures.
 4. **Host integration:** build a custom host when concrete capability needs emerge.
+
+### First steps for functions
+
+1. Define and call parameterless functions with explicit return types.
+2. Add explicitly typed parameters and check arguments at each call.
+3. Add function-local scope for bindings.
+
+Leave first-class function values, closures and other larger features for later stages.
 
 ### Future function milestone acceptance criteria
 
@@ -95,6 +110,26 @@ Automatic fixes must be deterministic, behavior-preserving, and idempotent: runn
 - Should exports count as used even without internal references? Should `_` or an underscore prefix mark intentionally unused bindings?
 - Who owns allocated memory, who frees it, and which lifetime errors can the compiler detect?
 - How should composition read in source, and which closure environments may outlive their enclosing function?
+
+## Long-term vision: a Wasm-first browser
+
+This is future work, outside the current compiler and function milestones. A user could navigate directly to `https://example.org/index.wasm`, served as `application/wasm`, and interact with the site. Standard browsers do not natively open raw Wasm modules as interactive documents.
+
+### Native proof of concept
+
+Start with Rust, Wasmtime and a native UI toolkit. Neither the site nor the native host should require HTML or JavaScript. Defer a Chromium fork. A future Chromium-based browser could reuse existing rendering technologies, but full web compatibility is outside this proposal.
+
+1. Download the module over HTTPS, check the media type and validate the Wasm binary. Check each import against the allowed host API version, name and type before instantiation.
+2. Instantiate the module in Wasmtime in an isolated sandbox for the site. Expose a typed, versioned host API for rendering text and buttons. Deliver user input events, starting with button clicks, to typed guest callbacks.
+3. Enforce resource limits and execution timeouts during initialization and event handling. Validate guest memory ranges before every host read or write. Grant no unrestricted filesystem access or ambient native privileges.
+
+Add guest networking and storage later, behind explicit permissions scoped to the site’s origin. The host’s ability to fetch the initial module grants the guest no network access.
+
+### First acceptance demo: a clickable counter
+
+- Serve the entire site as a single `index.wasm` file. Navigate to its HTTPS URL and verify that the counter starts at zero and increments once per click.
+- Try a module that requests an unapproved import. Verify that the host rejects it before any guest code runs.
+- Test a site that traps and one that loops forever. Verify that the host isolates the trap, interrupts the loop within the execution limit and keeps the browser and other sites responsive.
 
 ## Future direction: iteration, nested structs and JSON
 
