@@ -3,7 +3,7 @@
 This initial draft describes the language implemented by Cult 0.1.0. The last
 two sections describe the current compiler and WebAssembly host interface.
 See [BRAINSTORM.md](BRAINSTORM.md) for proposals, including aggregate types,
-typed pointers and functions. Those features are outside this version.
+typed pointers and function parameters. Those features are outside this version.
 
 An **expression** evaluates to a **relic** (a typed value). A `const` binds a
 name to a relic, and `whisper` sends one to the host. For example, this valid
@@ -21,15 +21,17 @@ whisper(wrapped);
 
 A program is one UTF-8 file. An empty file is valid. Space, horizontal tab,
 line feed, carriage return and form feed are ignored between tokens. Newlines
-have no special meaning. Every statement ends in `;`. There are no comments.
+have no special meaning. Only `const` and `whisper` end in `;`. There are
+no comments.
 
 The lexer reads each maximal run of ASCII letters, digits and underscores as
 one word. A word starting with a digit must consist entirely of digits.
 Names are case-sensitive. The exact words `const`, `whisper`, `if`, `else`,
 `int32`, `int64`, `bool`, `true` and `false` are reserved. `relic` is an
-ordinary name. The punctuation and operators below are exhaustive. Each
-two-character comparison forms a single token with no intervening whitespace.
-A lone `!` is invalid.
+ordinary name. `fn` introduces a function at the start of a statement and
+is an ordinary name elsewhere. The punctuation and operators below are
+exhaustive. The arrow `->` and two-character comparisons are single tokens
+with no intervening whitespace. A lone `!` is invalid.
 
 In the grammar, quotes mark tokens, `|` separates alternatives, `?` means
 optional, `*` means zero or more and `+` means one or more. Brackets denote
@@ -38,12 +40,14 @@ ASCII character classes. `name` excludes the reserved words.
 ```text
 file        = statement*
 statement   = "const" name ":" type "=" expression ";"
+            | "fn" name "(" ")" "->" type "{" expression "}"
             | "whisper" "(" expression ")" ";"
 type        = "int32" | "int64" | "bool"
 expression  = sum (comparison sum)?
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum         = operand (("+" | "-") operand)*
-operand     = integer | "true" | "false" | name | "(" expression ")" | "-" operand
+operand     = integer | "true" | "false" | name | name "(" ")"
+            | "(" expression ")" | "-" operand
             | "if" expression "{" expression "}" "else" "{" expression "}"
 integer     = ("int32" | "int64") "(" "-"? digits ")"
 name        = [A-Za-z_][A-Za-z_0-9]*
@@ -53,8 +57,8 @@ digits      = [0-9]+
 ## Types and literals
 
 Cult never infers a declaration's type or an integer literal's width. Both
-must be explicit, even in a typed initializer. There are no type aliases,
-casts or implicit conversions.
+must be explicit, even in a typed initializer or function body. There are
+no type aliases, casts or implicit conversions.
 
 | Type | Literal examples | Values |
 | --- | --- | --- |
@@ -73,20 +77,28 @@ is already out of range before unary negation.
 
 ## Statements and name scope
 
-Statements execute in source order in a single file scope.
+Constants and functions share a single file scope. Every declaration must
+have a unique name. A name becomes visible only after its entire declaration.
+Self-reference, forward references, recursion and reassignment are errors.
+Top-level statements execute in source order.
 
 - `const` evaluates its initializer once and binds the resulting relic to
-  an immutable name. Its type must exactly match the annotation. The name
-  must be unique and is visible only in subsequent statements. Self-reference,
-  forward references and reassignment are errors.
+  an immutable name. Its type must exactly match the annotation.
+- `fn` declares a parameterless function. A declaration does not execute
+  its body. The body must be one expression whose type exactly matches the
+  explicit return type after `->`. Neither the expression nor the declaration
+  takes a semicolon. All bodies are type-checked, including unused ones.
+  A body may call earlier functions but cannot read top-level constants,
+  declare local bindings, perform output or mutate state.
 - `whisper` evaluates one expression of any supported type and sends its
   result to the host once. It is a statement and cannot occur in an expression.
 
-**Unused constants are errors.** Start with all names read by `whisper`
-expressions. For each such name, include every name read by its initializer,
-and repeat until no more names are added. Count reads in the condition and
-both branches of every `if`, even with a literal condition. Every declaration
-must be in this set, including names beginning with `_`.
+**Unused constants and functions are errors.** Start with every constant
+read and every function called by `whisper` expressions. Include the reads
+and calls in each such constant's initializer or function's body, and repeat
+until no more names are added. Count the condition and both branches of
+every `if`, even with a literal condition. Every declaration must be in this
+set, including names beginning with `_`.
 
 For example, this program is invalid. Both `a` and `b` are unused because
 the reference to `a` occurs only in the initializer of unused `b`:
@@ -99,7 +111,17 @@ whisper(false);
 
 ## Expressions
 
-Expressions are pure and cannot trap. A name evaluates to its bound relic.
+Expressions are pure. A bare name evaluates to the relic bound to a constant.
+A call must name an earlier function followed by empty
+parentheses. Each call evaluates the body and produces its result with the
+declared return type. Calls are operands in constant initializers, `whisper`
+expressions and function bodies. Functions cannot be used as values.
+
+```cult
+fn answer() -> int32 { int32(42) }
+whisper(answer());
+```
+
 Parentheses group expressions. Binary operands evaluate left to right.
 Operator precedence, from tightest to loosest:
 
@@ -140,16 +162,16 @@ one level. A flat chain of additions or subtractions adds none.
 
 The compiler tokenizes the file, parses it, then checks names and types.
 It stops at the first error in these stages. On success it reports all
-unused constants (E0001) in declaration order. Source diagnostics go to
-standard error with a stable [error code](README.md#diagnostics-and-fixes),
+unused constants (E0001) and functions (E0021) in declaration order. Source
+diagnostics go to standard error with a stable [error code](README.md#diagnostics-and-fixes),
 one-based line and character column, highlighted source and help.
 
 - `cult check <file>` checks without writing files.
 - `cult build <file> [-o path]` checks before emitting Wasm. By default it
   replaces the input extension with `.wasm`. It refuses to overwrite the
   source. Failure preserves prior output.
-- `cult fix <file>` handles E0001 only. It removes entire unused chains in
-  one pass, preserves shared dependencies and all `whisper` statements, and
+- `cult fix <file>` handles only E0001 and E0021. It removes unused chains
+  in one pass, preserves shared dependencies and all `whisper` statements, and
   rechecks before saving in place. Other errors block edits. Running it
   again leaves the file unchanged.
 
@@ -167,6 +189,9 @@ requires one import, ordered by first use. An empty program has no imports.
 | `int64` | `i64` | `env.whisper_int64: (i64) -> ()` |
 | `bool` | `i32`: `0` for `false`, `1` for `true` | `env.whisper_bool: (i32) -> ()` |
 
-Relics use these representations directly. Constants use Wasm locals. The
+Relics use these representations directly. Constants use Wasm locals in
+`main`. Each source function is private, takes no parameters and returns
+one Wasm value of the indicated representation. Calls use direct `call`
+instructions. Even a source function named `main` is private. The
 module needs no linear memory, heap, garbage collector or linked runtime.
 The host controls output formatting; see the [Node example](examples/run.mjs).

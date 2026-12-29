@@ -9,9 +9,16 @@ pub struct Name<'a> {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclKind {
+    Const,
+    Function,
+}
+
 #[derive(Debug)]
 pub enum Statement<'a> {
-    Const {
+    Declaration {
+        kind: DeclKind,
         name: Name<'a>,
         ty: Type,
         value: Expr<'a>,
@@ -30,6 +37,7 @@ pub struct Expr<'a> {
 pub enum ExprKind<'a> {
     Literal(Literal),
     Name(Name<'a>),
+    Call(Name<'a>),
     Neg(Box<Expr<'a>>),
     // A flat chain keeps even long sequences of + and - iterative and left associative.
     Chain(Box<Expr<'a>>, Vec<(Operator, Expr<'a>)>),
@@ -78,8 +86,10 @@ impl<'a> Parser<'_, 'a> {
 
     fn statement(&mut self) -> Result<Statement<'a>, Diagnostic> {
         match self.peek().kind {
-            Kind::Const => {
-                let start = self.advance().span.start;
+            // `fn` remains a valid name in existing constant declarations.
+            Kind::Const | Kind::Name("fn") => {
+                let keyword = self.advance();
+                let start = keyword.span.start;
                 let Kind::Name(text) = self.peek().kind else {
                     return Err(self.error(Error::ExpectedName));
                 };
@@ -87,18 +97,33 @@ impl<'a> Parser<'_, 'a> {
                     text,
                     span: self.advance().span,
                 };
-                if self.peek().kind != Kind::Symbol(':') {
-                    return Err(self.error(Error::MissingAnnotation));
-                }
-                self.advance();
+                let (kind, open, close) = if keyword.kind == Kind::Const {
+                    if self.peek().kind != Kind::Symbol(':') {
+                        return Err(self.error(Error::MissingAnnotation));
+                    }
+                    self.advance();
+                    (DeclKind::Const, '=', ';')
+                } else {
+                    self.expect('(')?;
+                    if !matches!(self.peek().kind, Kind::Symbol(')') | Kind::Eof) {
+                        return Err(self.error(Error::Parameters));
+                    }
+                    self.expect(')')?;
+                    if self.peek().kind != Kind::Arrow {
+                        return Err(self.error(Error::MissingReturnType));
+                    }
+                    self.advance();
+                    (DeclKind::Function, '{', '}')
+                };
                 let Kind::Type(ty) = self.peek().kind else {
                     return Err(self.error(Error::ExpectedType));
                 };
                 self.advance();
-                self.expect('=')?;
+                self.expect(open)?;
                 let value = self.expression(0)?;
-                let end = self.expect(';')?.end;
-                Ok(Statement::Const {
+                let end = self.expect(close)?.end;
+                Ok(Statement::Declaration {
+                    kind,
                     name,
                     ty,
                     value,
@@ -194,13 +219,24 @@ impl<'a> Parser<'_, 'a> {
             }
             Kind::Name(text) => {
                 self.advance();
+                let name = Name { text, span };
                 if self.peek().kind == Kind::Symbol('(') {
-                    return Err(Diagnostic {
-                        span,
-                        error: Error::ExpectedType,
-                    });
+                    self.advance();
+                    // Preserve the unsupported-width diagnostic for e.g. i64(1).
+                    if matches!(self.peek().kind, Kind::Integer(_)) {
+                        return Err(Diagnostic {
+                            span,
+                            error: Error::ExpectedType,
+                        });
+                    }
+                    if !matches!(self.peek().kind, Kind::Symbol(')') | Kind::Eof) {
+                        return Err(self.error(Error::Arguments));
+                    }
+                    span.end = self.expect(')')?.end;
+                    ExprKind::Call(name)
+                } else {
+                    ExprKind::Name(name)
                 }
-                ExprKind::Name(Name { text, span })
             }
             Kind::Symbol('(') => {
                 self.advance();
@@ -264,6 +300,58 @@ impl<'a> Parser<'_, 'a> {
 mod tests {
     use super::*;
     use crate::lexer::lex;
+
+    #[test]
+    fn function_and_call_spans_include_delimiters_but_names_do_not() {
+        let source = "fn ready() -> bool { true }\nwhisper(ready ( ));";
+        let ast = parse(&lex(source).unwrap()).unwrap();
+        let [
+            Statement::Declaration {
+                kind: DeclKind::Function,
+                name,
+                ty: Type::Bool,
+                value,
+                span,
+            },
+            Statement::Whisper(call),
+        ] = ast.as_slice()
+        else {
+            panic!("{ast:?}");
+        };
+        assert_eq!(&source[span.start..span.end], "fn ready() -> bool { true }");
+        assert_eq!(&source[name.span.start..name.span.end], "ready");
+        assert_eq!(&source[value.span.start..value.span.end], "true");
+        let ExprKind::Call(target) = call.kind else {
+            panic!()
+        };
+        assert_eq!(&source[call.span.start..call.span.end], "ready ( )");
+        assert_eq!(&source[target.span.start..target.span.end], "ready");
+    }
+
+    #[test]
+    fn functions_require_empty_parentheses_a_type_and_one_expression() {
+        for (source, error) in [
+            ("fn f -> bool { true }", Error::ExpectedSymbol('(')),
+            ("fn f(x: bool) -> bool { x }", Error::Parameters),
+            ("fn f() { true }", Error::MissingReturnType),
+            ("fn f() - > bool { true }", Error::MissingReturnType),
+            ("fn f() -> { true }", Error::ExpectedType),
+            ("fn f() -> i32 { int32(1) }", Error::ExpectedType),
+            ("fn f() -> int32 { 1 }", Error::BareInteger),
+            ("fn f() -> bool {}", Error::ExpectedOperand),
+            ("fn f() -> bool { true; }", Error::ExpectedSymbol('}')),
+            ("fn f() -> bool { true false }", Error::ExpectedSymbol('}')),
+            ("fn f() -> bool { true };", Error::ExpectedStatement),
+            ("whisper(f(int32(1)));", Error::Arguments),
+            ("whisper(f(", Error::ExpectedSymbol(')')),
+        ] {
+            assert_eq!(
+                parse(&lex(source).unwrap()).unwrap_err().error,
+                error,
+                "{source}"
+            );
+        }
+    }
 
     #[test]
     fn arithmetic_is_a_left_to_right_chain_tighter_than_comparison() {
