@@ -1,6 +1,8 @@
-const n: int32 = int32(12);
-const large: int64 = int64(9223372036854775807);
-const ready: bool = n >= int32(10);
-const answer: int64 = if ready { large + int64(1) } else { int64(0) };
-whisper(answer);
-whisper(ready);
+func main() -> unit {
+    const n: int32 = int32(12);
+    const large: int64 = int64(9223372036854775807);
+    const ready: bool = n >= int32(10);
+    const answer: int64 = if ready { large + int64(1) } else { int64(0) };
+    whisper(answer);
+    whisper(ready);
+}

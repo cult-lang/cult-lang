@@ -13,22 +13,24 @@ program sends the `int32` value −2147483648 followed by the `bool` value `true
 const limit: int32 = int32(2147483647);
 const next: int32 = limit + int32(1);
 const wrapped: bool = next < limit;
-whisper(if wrapped { next } else { limit });
-whisper(wrapped);
+func main() -> unit {
+    whisper(if wrapped { next } else { limit });
+    whisper(wrapped);
+}
 ```
 
 ## Source and grammar
 
-A program is one UTF-8 file. An empty file is valid. Space, horizontal tab,
+A program is one UTF-8 file with exactly one `func main() -> unit`. Space, horizontal tab,
 line feed, carriage return and form feed are ignored between tokens. Newlines
-have no special meaning. Only `const` and `whisper` end in `;`. There are
+have no special meaning. Constants and call statements end in `;`. There are
 no comments.
 
 The lexer reads each maximal run of ASCII letters, digits and underscores as
 one word. A word starting with a digit must consist entirely of digits.
 Names are case-sensitive. The exact words `const`, `whisper`, `if`, `else`,
-`int32`, `int64`, `bool`, `true` and `false` are reserved. `relic` and `fn`
-are ordinary names. `func` introduces a function at the start of a statement and
+`int32`, `int64`, `bool`, `unit`, `true` and `false` are reserved. `relic` and `fn`
+are ordinary names. `func` introduces a function at the start of a file-scope declaration and
 is an ordinary name elsewhere. The punctuation and operators below are
 exhaustive. The arrow `->` and two-character comparisons are single tokens
 with no intervening whitespace. A lone `!` is invalid.
@@ -38,10 +40,13 @@ optional, `*` means zero or more and `+` means one or more. Brackets denote
 ASCII character classes. `name` excludes the reserved words.
 
 ```text
-file        = statement*
+file        = declaration+
+declaration = constant
+            | "func" name "(" parameters? ")" "->" (type block | "unit" body)
+body        = "{" statement* "}"
 statement   = constant
-            | "func" name "(" parameters? ")" "->" type block
             | "whisper" "(" expression ")" ";"
+            | name "(" arguments? ")" ";"
 constant    = "const" name ":" type "=" expression ";"
 block       = "{" constant* expression "}"
 parameters  = parameter ("," parameter)*
@@ -74,6 +79,9 @@ There are no type aliases, casts or implicit conversions.
 `true` and `false` are the only boolean literals. `bool` is a type name
 and cannot be used as a constructor.
 
+`unit` explicitly declares that a function has no result. It has no literal
+and cannot be a constant type, parameter type or expression value.
+
 The parentheses of an integer literal contain only an optional minus sign
 and one sequence of decimal digits. Leading zeros are allowed. The signed
 literal must fit its width before any arithmetic takes place. For example,
@@ -85,28 +93,43 @@ is already out of range before unary negation.
 Top-level constants and functions share a single file scope. Each name in
 that scope must be unique and is visible only after the entire declaration.
 Self-reference, forward references, recursion and reassignment are errors.
-Top-level statements execute in source order.
+Only declarations may appear at file scope. To migrate a top-level `whisper`
+or call, move it into `func main() -> unit { ... }`. The host alone can
+call `main`. It takes no parameters and returns no value. There is no
+implicit entry point or initialization code.
 
-- `const` evaluates its initializer once and binds the resulting relic to
-  an immutable name. Its type must exactly match the annotation.
-- `func` declares a function with zero or more named, explicitly typed
-  parameters. A declaration does not execute its body. The body is a block
-  whose result type must exactly match the explicit return type after `->`.
-  No semicolon follows the closing brace. All bodies are type-checked,
-  including unused ones. Functions can call earlier functions but cannot
-  read top-level constants, even in a nested block or a call argument.
-- `whisper` evaluates one expression of any supported type and sends its
-  result to the host once. It is a statement and cannot occur in an expression.
+`const` evaluates its initializer once per declaration execution and binds
+an immutable value of the exact annotated type. The compiler evaluates
+each **global** constant once, in source order, using the checked scalar
+operations. Global initializers support the full expression grammar,
+including earlier globals, earlier scalar functions, local blocks and `if`.
+Both arms are checked; only the selected arm is evaluated. The same signed
+wrapping rules apply at compile time and runtime. Functions may read earlier
+globals directly. No capture or runtime storage is needed.
+
+`func` declares zero or more named, explicitly typed parameters and an explicit
+return type. No semicolon follows the closing brace. Every body is checked,
+including unused ones.
+
+- A scalar function has a pure block with a final expression of the declared
+  type. A scalar call produces a value and cannot stand alone as a statement.
+- A `unit` body executes zero or more statements in order. It can interleave
+  typed local `const` declarations, `whisper(expression);` and direct calls
+  to earlier `unit` helpers. A call completes before the next statement.
+  There is no trailing result expression.
+- `whisper` evaluates one scalar expression and sends the value to the host
+  once. Neither `whisper` nor a unit call can appear in an expression,
+  including any initializer, argument or `if` arm.
 
 ### Blocks and lexical scope
 
-Function bodies, both arms of an `if` and explicit block operands share the
+Scalar function bodies, both arms of an `if` and explicit block operands share the
 same grammar. A block evaluates zero or more typed `const` declarations in
 order, then exactly one **final expression**. Each declaration ends in `;`.
 The final expression is mandatory and has no semicolon. Its value and type
 are the block's value and type. No other statements are allowed in a block.
 
-Every block introduces a lexical scope. Each immutable parameter belongs to
+Every block and unit body introduces a lexical scope. Each immutable parameter belongs to
 the outermost block of its function. Names must be unique within a scope:
 a local cannot redeclare a parameter in that block. A local becomes visible
 after its declaration and goes out of scope at the closing brace. Each
@@ -115,7 +138,7 @@ branch has a separate scope.
 Resolve reads and call targets from the innermost scope outward. A child
 scope may shadow an enclosing binding, including a parameter or earlier
 top-level declaration. A shadowing initializer can still refer to the outer
-binding, subject to the rule against reading top-level constants in functions.
+binding, including a global constant.
 Calling a constant or parameter is an error even when it hides a function.
 
 ```cult
@@ -123,7 +146,7 @@ func adjust(x: int32) -> int32 {
     const delta: int32 = { const x: int32 = x + int32(1); x };
     delta - x
 }
-whisper(adjust(int32(5)));
+func main() -> unit { whisper(adjust(int32(5))); }
 ```
 
 This prints `1`. The inner initializer reads parameter `x`, the block returns
@@ -131,17 +154,19 @@ the new `x` (6), and the subtraction reads the parameter again.
 
 ### Strict usage
 
-**Unused constants, functions and parameters are errors.** Start at the
-expressions passed to `whisper`. Follow each constant read to its initializer
-and each call to the function result, repeating transitively. Count all
+**Unused constants, functions and parameters are errors.** Start at `main`.
+In each reached unit function follow every `whisper` argument and every
+unit call, including its arguments. Follow each constant read to its initializer
+and each scalar call to the function result, repeating transitively. Count all
 arguments, conditions and both arms of each reached `if`, even with a
 literal condition. For a block, start at its final expression. Follow a
 local initializer only when its binding is reached. Reads and calls in dead
 declarations alone never count. There is no exemption for `_` or `_` prefixes.
 
 Additionally, check each function's parameters and locals relative to its
-own result, even if the function is unused. This check cannot make another
-function live. A parameter read only by an unused local is itself unused.
+own result or call statements, even if the function is unused. This check
+cannot make a global or another function live. A parameter read only by
+an unused local is itself unused.
 
 For example, this program is invalid. Both `a` and `b` are unused because
 the reference to `a` occurs only in the initializer of unused `b`:
@@ -149,13 +174,13 @@ the reference to `a` occurs only in the initializer of unused `b`:
 ```cult
 const a: bool = true;
 const b: bool = a;
-whisper(false);
+func main() -> unit { whisper(false); }
 ```
 
 ## Expressions
 
-Expressions are pure. A bare name reads a constant or parameter. A call
-must name an earlier function. Functions cannot be used as values.
+Expressions are pure. A bare name reads a constant or parameter. An expression
+call must name an earlier scalar function. Functions cannot be used as values.
 Function declarations and calls require parentheses, including `()` for zero
 parameters or arguments. Separate items with commas. Trailing commas are
 invalid.
@@ -165,13 +190,13 @@ order. Each expression must have the exact Cult type of its parameter.
 Check every call, including calls in unused bodies and unselected branches.
 Evaluate the arguments once each, left to right, in the caller's scope.
 Bind their values to the corresponding parameters for this call, then
-evaluate the body and return its result. Calls are operands anywhere an
-expression is allowed, including inside other arguments.
+evaluate the body. Scalar calls return their result and can appear anywhere
+an expression is allowed, including inside other arguments.
 
 ```cult
 func add(a: int32, b: int32) -> int32 { a + b }
 func answer() -> int32 { add(int32(40), int32(2)) }
-whisper(answer());
+func main() -> unit { whisper(answer()); }
 ```
 
 Parentheses group expressions. Binary operands evaluate left to right.
@@ -196,23 +221,35 @@ which is the type of the `if`. At runtime, evaluate the condition first, then
 evaluate and return only the selected branch: the first for `true`, the
 `else` branch for `false`.
 
-More invalid programs, each checked separately:
+Invalid examples, each checked separately. The first table shows statements
+inside `func main() -> unit { ... }`.
 
 | Source | Reason |
 | --- | --- |
 | `whisper({ const x: bool = true; });` | Missing final expression (E0003) |
 | `whisper(if true { const x: bool = true; x } else { x });` | Out-of-scope read (E0004) |
-| `func f(x: bool) -> bool { const x: bool = true; x }` | Duplicate in the parameter scope (E0005) |
 | `const n = int32(1); whisper(n);` | Missing declaration type (E0009) |
 | `const n: int32 = 1; whisper(n);` | Missing literal width (E0011) |
 | `whisper(int64(int32(1)));` | An expression inside an integer literal (E0012) |
 | `whisper(int32(1) + int64(2));` | Different operand widths (E0015) |
 | `whisper(if true { int64(1) } else { false });` | Different branch types (E0018) |
+| `const x: unit = true;` | Invalid constant type (E0039) |
+| `true` | Trailing scalar value in a unit body (E0041) |
+| `main();` | Only the host can call `main` (E0037) |
+
+The second table shows file-scope declarations. Where omitted, append
+`func main() -> unit {}`.
+
+| Source | Reason |
+| --- | --- |
+| `func f(x: bool) -> bool { const x: bool = true; x }` | Duplicate in the parameter scope (E0005) |
 | `func f(x) -> bool { x }` | Missing parameter annotation (E0029) |
 | `func f(x: bool, x: bool) -> bool { x }` | Duplicate parameter (E0030) |
-| `func f(x: bool) -> bool { x } whisper(f());` | Wrong argument count (E0031) |
-| `func f(x: bool) -> bool { x } whisper(f(int32(1)));` | Wrong argument type (E0032) |
-| `func f(_x: bool) -> bool { true } whisper(f(false));` | Unused parameter (E0033) |
+| `func f(x: bool) -> bool { x } func main() -> unit { whisper(f()); }` | Wrong argument count (E0031) |
+| `func f(x: bool) -> bool { x } func main() -> unit { whisper(f(int32(1))); }` | Wrong argument type (E0032) |
+| `func f(_x: bool) -> bool { true } func main() -> unit { whisper(f(false)); }` | Unused parameter (E0033) |
+| `func main() -> int32 { int32(1) }` | Wrong entry signature (E0035) |
+| `func log() -> unit {} const flag: bool = log();` | Unit call in a global initializer (E0043) |
 
 ## Compiler limits and diagnostics
 
@@ -222,6 +259,13 @@ or an `if` condition or branch each add one level. A function body starts at
 depth zero. All initializers and the final expression in a block share its
 depth. Sibling arguments have the same depth. A flat chain of additions or
 subtractions adds none.
+
+Global evaluation permits 64 simultaneous scalar calls, excluding the
+initializer itself. A file shares a budget of 1,000,000 checked operations
+and local slots. Each initializer and each entered call charges its full
+operation count (including skipped branch instructions) plus its local slot
+count. Calls in skipped arms incur no callee cost. Exceeding either bound
+rejects the initializer with E0044. These limits do not apply to runtime calls.
 
 The compiler tokenizes the file, parses it, then checks names and types.
 It stops at the first error in these stages. On success it reports all
@@ -234,11 +278,13 @@ one-based line and character column, highlighted source and help.
 - `cult build <file> [-o path]` checks before emitting Wasm. By default it
   replaces the input extension with `.wasm`. It refuses to overwrite the
   source. Failure preserves prior output.
-- `cult fix <file>` handles only E0001 and E0021. It removes unused chains
-  in one pass, including local constants. Deleting an enclosing declaration
+- `cult fix <file>` handles only unused constants (E0001) and unused **scalar**
+  functions (E0021). It removes unused chains in one pass, including local
+  constants. Deleting an enclosing declaration
   also removes all declarations inside it. The compiler preserves shared
-  dependencies and all `whisper` statements and rechecks before saving in
-  place. Other errors, including any unused parameter, block all edits.
+  dependencies and all `whisper` and unit call statements and rechecks before
+  saving in place. Unused unit helpers (also E0021), unused parameters and
+  all other errors block edits.
   It never changes signatures or adds or removes arguments. Running it
   again leaves the file unchanged.
 
@@ -246,9 +292,11 @@ See the [CLI guide](README.md#try-it) for usage examples and exit codes.
 
 ## WebAssembly host ABI
 
-The only export is `main: () -> ()`. Instantiation produces no output.
-The host calls `main` to execute the file. Each output type used by `whisper`
-requires one import, ordered by first use. An empty program has no imports.
+The only export is the declared `main: () -> ()`. There is no start section.
+Instantiation produces no output. Each host call to `main` executes its
+body afresh. Each output type used by `whisper` requires one import, ordered
+by first occurrence in source order across function bodies. A program with
+just an empty `main` has no imports.
 
 | Cult type | Wasm representation | Host import |
 | --- | --- | --- |
@@ -256,14 +304,15 @@ requires one import, ordered by first use. An empty program has no imports.
 | `int64` | `i64` | `env.whisper_int64: (i64) -> ()` |
 | `bool` | `i32`: `0` for `false`, `1` for `true` | `env.whisper_bool: (i32) -> ()` |
 
-Relics use these representations directly. Constants use Wasm locals in the
-enclosing function, or in `main` for top-level code. Each source function is
-private and returns one Wasm value. Parameters occupy the first local indices
+Relics use these representations directly. Global reads become literal
+instructions. Local constants use Wasm locals in the enclosing function.
+Scalar functions return one Wasm value and `unit` functions return none.
+All helpers are private. Parameters occupy the first local indices
 in declaration order, starting at zero. Remaining locals are grouped by Wasm
 type (`i32`, then `i64`) with distinct slots for shadowed bindings.
 Functions with identical ordered Wasm parameter and result types share a
 type entry. This does not change the distinction
 between `bool` and `int32` in Cult. Calls use direct `call`
-instructions. Even a source function named `main` is private. The
+instructions. General export and import declarations are future work. The
 module needs no linear memory, heap, garbage collector or linked runtime.
 The host controls output formatting; see the [Node example](examples/run.mjs).

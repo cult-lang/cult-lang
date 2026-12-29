@@ -22,8 +22,7 @@ pub fn emit(program: &Program) -> Vec<u8> {
     let imports = interface(&mut module, program);
     let mut code = Vec::new();
     unsigned(&mut code, 1 + program.functions.len() as u32);
-    encode_body(&mut code, &program.ops, &imports, &program.locals, 0);
-    for function in &program.functions {
+    for function in std::iter::once(&program.main).chain(&program.functions) {
         encode_body(
             &mut code,
             &function.ops,
@@ -70,8 +69,15 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Vec<Type> {
             next
         })
     };
+    // Scan helpers before main for source-order imports. In a checked program
+    // any declaration following main would be unreachable and rejected.
     let mut imports = Vec::new();
-    for op in &program.ops {
+    for op in program
+        .functions
+        .iter()
+        .chain([&program.main])
+        .flat_map(|f| &f.ops)
+    {
         if let Op::Whisper(ty) = *op
             && !imports.contains(&ty)
         {
@@ -91,10 +97,9 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Vec<Type> {
     }
     let mut functions = Vec::new();
     unsigned(&mut functions, 1 + program.functions.len() as u32);
-    unsigned(&mut functions, intern(&[], None)); // main: () -> ()
-    for function in &program.functions {
+    for function in std::iter::once(&program.main).chain(&program.functions) {
         let sig = &function.signature;
-        unsigned(&mut functions, intern(&sig.params, Some(sig.result)));
+        unsigned(&mut functions, intern(&sig.params, sig.result));
     }
     let mut types = Vec::new();
     unsigned(&mut types, indices.len() as u32);
@@ -216,6 +221,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn global_blocks_emit_only_literals_and_unit_calls_have_no_result() {
+        let source = "const n:int32={const a:int32=int32(40);a+int32(2)};
+                      func show()->unit{whisper(n);}
+                      func main()->unit{show();}";
+        let expected: &[&[u8]] = &[
+            b"\0asm\x01\0\0\0",
+            &[1, 8, 2, 0x60, 1, 0x7f, 0, 0x60, 0, 0],
+            b"\x02\x0f\x01\x03env\x07whisper\0\0",
+            &[3, 3, 2, 1, 1], // main and show share () -> ()
+            b"\x07\x08\x01\x04main\0\x01",
+            &[10, 13, 2],
+            &[4, 0, 0x10, 2, 0x0b],
+            &[6, 0, 0x41, 42, 0x10, 0, 0x0b],
+        ];
+        assert_eq!(emit(&crate::check(source).unwrap()), expected.concat());
+    }
+
+    #[test]
     fn function_locals_follow_parameters_and_only_locals_are_grouped() {
         let program = crate::check(
             "func f(a:int64,b:bool,c:int32)->int64{
@@ -224,7 +247,7 @@ mod tests {
                 const z:bool=b;
                 if z {const w:int64=x; w} else {if y==int32(0){x}else{-x}}
              }
-             whisper(f(int64(1),true,int32(2)));",
+             func main()->unit{whisper(f(int64(1),true,int32(2)));}",
         )
         .unwrap();
         let expected: &[&[u8]] = &[
@@ -296,7 +319,7 @@ mod tests {
     fn mixed_parameters_use_source_indices_without_local_declarations() {
         let program = crate::check(
             "func choose(a:int64,b:bool,c:int64)->int64{if b{a}else{c}}
-             whisper(choose(int64(4),false,int64(6)));",
+             func main()->unit{whisper(choose(int64(4),false,int64(6)));}",
         )
         .unwrap();
         let expected: &[&[u8]] = &[
@@ -322,7 +345,7 @@ mod tests {
              func b(x:int32,y:int64)->int32{if y==int64(1){x}else{-x}}
              func c(y:int64,x:int32)->int32{b(x,y)}
              func d(x:int32,y:int64)->int64{if x==int32(0){y}else{-y}}
-             whisper(a(b(int32(1),int64(2))==c(int64(3),int32(4)),d(int32(5),int64(6))));",
+             func main()->unit{whisper(a(b(int32(1),int64(2))==c(int64(3),int32(4)),d(int32(5),int64(6))));}",
         )
         .unwrap();
         let mut bytes = Vec::new();
@@ -343,12 +366,12 @@ mod tests {
     fn signature_counts_indices_and_parameter_counts_cross_127() {
         use crate::analysis::Function;
         use crate::types::Signature;
-        let mut program = Program::default();
+        let mut program = crate::check("func main()->unit{}").unwrap();
         for n in (1..=128).chain([128]) {
             program.functions.push(Function {
                 signature: Signature {
                     params: vec![Type::Int32; n],
-                    result: Type::Int32,
+                    result: Some(Type::Int32),
                 },
                 locals: Vec::new(),
                 ops: vec![Op::Parameter(0)],
@@ -403,7 +426,7 @@ mod tests {
             "func n()->int64{int64(1)}
              func ok()->bool{n()==int64(1)}
              func answer()->int32{if ok() {int32(42)} else {int32(0)}}
-             whisper(answer());",
+             func main()->unit{whisper(answer());}",
         )
         .unwrap();
         let mut interface_bytes = Vec::new();
@@ -417,7 +440,7 @@ mod tests {
         ];
         assert_eq!(interface_bytes, expected.concat());
         let mut body = Vec::new();
-        encode_body(&mut body, &program.ops, &[Type::Int32], &[], 0);
+        encode_body(&mut body, &program.main.ops, &[Type::Int32], &[], 0);
         assert_eq!(body, [6, 0, 0x10, 4, 0x10, 0, 0x0b]); // call answer; call whisper
     }
 
@@ -425,20 +448,18 @@ mod tests {
     fn module_encodes_the_abi_locals_and_instruction_stream() {
         use crate::types::{Literal::Int32, Type};
         use Op::*;
-        let program = Program {
-            functions: vec![],
-            locals: vec![Type::Int32],
-            ops: vec![
-                Literal(Int32(-65)),
-                Bind(0),
-                Read(0),
-                Literal(Int32(2)),
-                Binary(Operator::Add, Type::Int32),
-                Literal(Int32(1)),
-                Binary(Operator::Sub, Type::Int32),
-                Whisper(Type::Int32),
-            ],
-        };
+        let mut program = crate::check("func main()->unit{}").unwrap();
+        program.main.locals = vec![Type::Int32];
+        program.main.ops = vec![
+            Literal(Int32(-65)),
+            Bind(0),
+            Read(0),
+            Literal(Int32(2)),
+            Binary(Operator::Add, Type::Int32),
+            Literal(Int32(1)),
+            Binary(Operator::Sub, Type::Int32),
+            Whisper(Type::Int32),
+        ];
         // Hand-encoded Wasm, including section and body lengths. No encoder helpers.
         let expected: &[&[u8]] = &[
             b"\0asm\x01\0\0\0",
@@ -464,11 +485,11 @@ mod tests {
     #[test]
     fn signed_i64_condition_and_result_use_native_block_instructions() {
         let program = crate::check(
-            "whisper(if int64(-1) < int64(0) { int64(3)+int64(4) } else { int64(5)-int64(6) });",
+            "func main()->unit{whisper(if int64(-1) < int64(0) { int64(3)+int64(4) } else { int64(5)-int64(6) });}",
         )
         .unwrap();
         let mut body = Vec::new();
-        instructions(&mut body, &program.ops, &[Type::Int64], &[]);
+        instructions(&mut body, &program.main.ops, &[Type::Int64], &[]);
         assert_eq!(
             body,
             [
