@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-Brainstorming notes. The syntax, tooling, and milestones below are proposals. Nothing here implies an implementation or a final specification.
+The type rule below is settled. See [README.md](README.md) for the current compiler; future features and tooling here are proposals.
 
 ## Agreed goals
 
@@ -9,6 +9,20 @@ Brainstorming notes. The syntax, tooling, and milestones below are proposals. No
 - Favor functional programming and composition while allowing explicit mutation.
 - Start small. Treat strict checks, useful errors, safe automatic fixes, and tests as core features from day one.
 - Leave room for a custom Wasm host later.
+
+## Firm rule: NO INFERRED TYPES
+
+Every declaration must state its type. Every integer literal must state its own width, even in an annotated initializer, an operator, an `if` branch or a `whisper`. Never supply a default integer width or choose one from context.
+
+```cult
+const n: int64 = int64(10);
+const ready: bool = n >= int64(5);
+whisper(if ready { n } else { int64(0) });
+```
+
+The exact source types are `int32`, `int64` and `bool`. No aliases, implicit conversions, widening or narrowing. Integer literal syntax accepts only signed decimal digits. `true` and `false` explicitly denote `bool`. Wasm provides native `i32` and `i64`; `bool` uses `i32` zero or one while remaining a distinct Cult type.
+
+Operators have fixed signatures. Arithmetic and signed ordering require integers of the same width. Equality compares two values of the same type, including booleans. Comparisons produce `bool`. An `if` requires a `bool` condition, an `else`, and two expressions of exactly the same type. Check every initializer against its declared type.
 
 ## Recommended language design
 
@@ -25,35 +39,29 @@ Prefer **Rust** for both the compiler and eventual host. It offers memory safety
 1. **Lexer:** turn source into tokens with source spans.
 2. **Parser:** build an abstract syntax tree (AST), preserving spans for diagnostics.
 3. **Semantic analysis:** resolve names, check types, and enforce rules for usage, mutation, and control flow.
-4. **Code generation:** lower the typed AST directly to binary Wasm with [wasm-encoder](https://docs.rs/wasm-encoder/latest/wasm_encoder/). Skip LLVM initially. Introduce a separate intermediate representation and optimization passes only when needed.
-5. **Validation:** check the emitted module with [wasmparser](https://docs.rs/wasmparser/latest/wasmparser/) before running it.
+4. **Code generation:** encode checked stack operations directly as binary Wasm. Consider [wasm-encoder](https://docs.rs/wasm-encoder/latest/wasm_encoder/) and optimization passes if future features warrant them.
+5. **Validation:** use Node's WebAssembly engine in tests. Consider [wasmparser](https://docs.rs/wasmparser/latest/wasmparser/) for compiler-side validation later.
 
-Run modules in a browser or Wasmtime first. The host supplies capabilities through imports and calls exported functions. A custom host can [embed Wasmtime](https://docs.wasmtime.dev/lang.html); writing an execution engine is a separate, optional project.
+Other targets could include browsers or Wasmtime. The host supplies capabilities through imports and calls exported functions. A custom host can [embed Wasmtime](https://docs.wasmtime.dev/lang.html); writing an execution engine is a separate, optional project.
 
 ## Proposed roadmap
 
-1. **First working compiler:** `i32`, `i64`, `f32`, `f64`, `bool`, functions, locals, arithmetic, conditionals, basic loops, imports, and exports. Include strict checks, diagnostics, safe fixes, and tests.
+1. **Core language:** build on `int32`, `int64`, `bool`, locals, arithmetic, conditionals, imports and exports. Explore 32- and 64-bit floats, functions and basic loops. Include strict checks, diagnostics, safe fixes, and tests.
 2. **Data and memory:** add structs, typed pointers, explicit memory operations, then manual allocation and deallocation once lifetime rules are clear.
 3. **Functional features:** add function values and composition helpers, sum types and pattern matching, then closures.
 4. **Host integration:** build a custom host when concrete capability needs emerge.
 
-### First milestone acceptance criteria
+### Future function milestone acceptance criteria
 
 ```cult
-fn square(x: i32) -> i32 { x * x }
-export fn main() -> i32 { square(7) }
+fn square(x: int32) -> int32 { x * x }
+export fn main() -> int32 { square(int32(7)) }
 ```
 
 - Compile this example to a tiny, standalone `.wasm` file with no imports or linked runtime. Record its byte size as a regression baseline.
 - Validate the binary and call its exported `main` in a browser or Wasmtime. It must return `49`.
 - Produce byte-identical output on repeated builds with the same inputs and settings.
 - Exercise the remaining first-stage features in focused tests, including a call to a host import. Reject invalid programs with source-located errors.
-
-### Proposed next compiler milestone: `int32` and `bool`
-
-The current compiler uses Wasm `i32` implicitly. The next step could expose `int32` and `bool` (possibly `boolean`) in Cult source. This proposal is unimplemented and open to revision.
-
-Support explicit type annotations and infer types from integer literals and `true` or `false`. Keep `bool` distinct from `int32` even though Wasm stores booleans as `i32` values `0` and `1`. Reject mixed-type operations and implicit coercions. Start with equality between values of the same type and ordering comparisons between integers, both returning `bool`. Consider `int64` later.
 
 ## Strict checks and fixes
 
@@ -65,13 +73,12 @@ Give each diagnostic a stable code, a highlighted source span with line and colu
 error[E0001]: unused constant `limit`
  --> main.cult:2:11
   |
-2 |     const limit = 10;
+2 |     const limit: int32 = int32(10);
   |           ^^^^^
-  = reason: `limit` is declared but never read
-  = fix: remove the declaration `const limit = 10;`
+  = help: use the value in `whisper` or remove the declaration with `cult fix`
 ```
 
-Proposed CLI: `cult check` reports errors, `cult fix` applies safe edits on request, `cult build` emits Wasm, and `cult test` runs tests.
+`cult check` reports errors, `cult fix` applies safe edits on request, and `cult build` emits Wasm. A future `cult test` could run tests.
 
 Automatic fixes must be deterministic, behavior-preserving, and idempotent: running `cult fix` twice should make no further edits. Removing the literal declaration above is safe. If an initializer might have side effects, leave it intact and suggest a manual fix.
 
@@ -88,6 +95,12 @@ Automatic fixes must be deterministic, behavior-preserving, and idempotent: runn
 - Should exports count as used even without internal references? Should `_` or an underscore prefix mark intentionally unused bindings?
 - Who owns allocated memory, who frees it, and which lifetime errors can the compiler detect?
 - How should composition read in source, and which closure environments may outlive their enclosing function?
+
+## Future direction: iteration, nested structs and JSON
+
+- **Iteration:** Use the same `for` syntax and iteration mechanism for arrays and objects. Explicitly name and type each loop binding. Arrays, objects and tuples remain distinct types. Their internal representations are undecided.
+- **Nested structs:** Allow structs to contain other structs, with explicitly typed fields and dot access such as `order.customer.address.city`.
+- **JSON:** Make parsed objects as easy to traverse with dots as in JavaScript. Explore an explicitly declared dynamic JSON value or decoding into a declared struct type. Both options must preserve the no-inference rule and forbid implicit coercions. Handle missing fields, `null` and type mismatches explicitly and separately. Future typed errors could report parsing and decoding failures.
 
 ## Future direction: lightweight concurrent tasks
 

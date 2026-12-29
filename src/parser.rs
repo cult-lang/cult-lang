@@ -1,6 +1,7 @@
 use crate::diagnostic::{Diagnostic, Error};
 use crate::lexer::{Kind, Token};
 use crate::source::Span;
+use crate::types::{Literal, Operator, Type};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Name<'a> {
@@ -12,25 +13,28 @@ pub struct Name<'a> {
 pub enum Statement<'a> {
     Const {
         name: Name<'a>,
+        ty: Type,
         value: Expr<'a>,
         span: Span,
     },
     Whisper(Expr<'a>),
 }
 
-#[derive(Debug, PartialEq)]
-pub enum Operator {
-    Add,
-    Sub,
+#[derive(Debug)]
+pub struct Expr<'a> {
+    pub kind: ExprKind<'a>,
+    pub span: Span,
 }
 
 #[derive(Debug)]
-pub enum Expr<'a> {
-    Integer(i32),
+pub enum ExprKind<'a> {
+    Literal(Literal),
     Name(Name<'a>),
     Neg(Box<Expr<'a>>),
     // A flat chain keeps even long sequences of + and - iterative and left associative.
     Chain(Box<Expr<'a>>, Vec<(Operator, Expr<'a>)>),
+    Compare(Box<Expr<'a>>, Operator, Box<Expr<'a>>),
+    If(Box<Expr<'a>>, Box<Expr<'a>>, Box<Expr<'a>>),
 }
 
 pub fn parse<'a>(tokens: &[Token<'a>]) -> Result<Vec<Statement<'a>>, Diagnostic> {
@@ -83,11 +87,20 @@ impl<'a> Parser<'_, 'a> {
                     text,
                     span: self.advance().span,
                 };
+                if self.peek().kind != Kind::Symbol(':') {
+                    return Err(self.error(Error::MissingAnnotation));
+                }
+                self.advance();
+                let Kind::Type(ty) = self.peek().kind else {
+                    return Err(self.error(Error::ExpectedType));
+                };
+                self.advance();
                 self.expect('=')?;
                 let value = self.expression(0)?;
                 let end = self.expect(';')?.end;
                 Ok(Statement::Const {
                     name,
+                    ty,
                     value,
                     span: Span { start, end },
                 })
@@ -105,6 +118,25 @@ impl<'a> Parser<'_, 'a> {
     }
 
     fn expression(&mut self, depth: usize) -> Result<Expr<'a>, Diagnostic> {
+        let left = self.sum(depth)?;
+        let Kind::Compare(op) = self.peek().kind else {
+            return Ok(left);
+        };
+        self.advance();
+        let right = self.sum(depth)?;
+        if matches!(self.peek().kind, Kind::Compare(_)) {
+            return Err(self.error(Error::ChainedComparison));
+        }
+        Ok(Expr {
+            span: Span {
+                start: left.span.start,
+                end: right.span.end,
+            },
+            kind: ExprKind::Compare(Box::new(left), op, Box::new(right)),
+        })
+    }
+
+    fn sum(&mut self, depth: usize) -> Result<Expr<'a>, Diagnostic> {
         let first = self.operand(depth)?;
         let mut rest = Vec::new();
         loop {
@@ -116,49 +148,115 @@ impl<'a> Parser<'_, 'a> {
             self.advance();
             rest.push((op, self.operand(depth)?));
         }
-        if rest.is_empty() {
-            Ok(first)
-        } else {
-            Ok(Expr::Chain(Box::new(first), rest))
-        }
+        let Some((_, last)) = rest.last() else {
+            return Ok(first);
+        };
+        Ok(Expr {
+            span: Span {
+                start: first.span.start,
+                end: last.span.end,
+            },
+            kind: ExprKind::Chain(Box::new(first), rest),
+        })
     }
 
     fn operand(&mut self, depth: usize) -> Result<Expr<'a>, Diagnostic> {
         if depth > 64 {
             return Err(self.error(Error::TooDeep));
         }
+        let token = self.peek();
+        let mut span = token.span;
+        let kind = match token.kind {
+            Kind::Integer(_) => return Err(self.error(Error::BareInteger)),
+            Kind::Type(Type::Bool) => return Err(self.error(Error::ExpectedBoolLiteral)),
+            Kind::Type(ty) => {
+                self.advance();
+                let value = self.integer(ty)?;
+                span.end = self.expect(')')?.end;
+                ExprKind::Literal(value)
+            }
+            Kind::Bool(value) => {
+                self.advance();
+                ExprKind::Literal(Literal::Bool(value))
+            }
+            Kind::Symbol('-') => {
+                self.advance();
+                if matches!(self.peek().kind, Kind::Integer(_)) {
+                    span.end = self.peek().span.end;
+                    return Err(Diagnostic {
+                        span,
+                        error: Error::BareInteger,
+                    });
+                }
+                let inner = self.operand(depth + 1)?;
+                span.end = inner.span.end;
+                ExprKind::Neg(Box::new(inner))
+            }
+            Kind::Name(text) => {
+                self.advance();
+                if self.peek().kind == Kind::Symbol('(') {
+                    return Err(Diagnostic {
+                        span,
+                        error: Error::ExpectedType,
+                    });
+                }
+                ExprKind::Name(Name { text, span })
+            }
+            Kind::Symbol('(') => {
+                self.advance();
+                let inner = self.expression(depth + 1)?;
+                span.end = self.expect(')')?.end;
+                inner.kind
+            }
+            Kind::If => {
+                self.advance();
+                let condition = self.expression(depth + 1)?;
+                self.expect('{')?;
+                let yes = self.expression(depth + 1)?;
+                self.expect('}')?;
+                if self.peek().kind != Kind::Else {
+                    return Err(self.error(Error::MissingElse));
+                }
+                self.advance();
+                self.expect('{')?;
+                let no = self.expression(depth + 1)?;
+                span.end = self.expect('}')?.end;
+                ExprKind::If(Box::new(condition), Box::new(yes), Box::new(no))
+            }
+            _ => return Err(self.error(Error::ExpectedOperand)),
+        };
+        Ok(Expr { kind, span })
+    }
+
+    fn integer(&mut self, ty: Type) -> Result<Literal, Diagnostic> {
+        self.expect('(')?;
         let start = self.peek().span.start;
         let negative = self.peek().kind == Kind::Symbol('-');
         if negative {
             self.advance();
         }
-        match self.peek().kind {
-            // Apply the sign before narrowing so -2147483648 is a valid literal.
-            Kind::Integer(digits) => {
-                let end = self.advance().span.end;
-                digits
-                    .parse::<i64>()
-                    .ok()
-                    .and_then(|n| i32::try_from(if negative { -n } else { n }).ok())
-                    .map(Expr::Integer)
-                    .ok_or(Diagnostic {
-                        span: Span { start, end },
-                        error: Error::OutOfRange,
-                    })
-            }
-            _ if negative => Ok(Expr::Neg(Box::new(self.operand(depth + 1)?))),
-            Kind::Name(text) => Ok(Expr::Name(Name {
-                text,
-                span: self.advance().span,
-            })),
-            Kind::Symbol('(') => {
-                self.advance();
-                let inner = self.expression(depth + 1)?;
-                self.expect(')')?;
-                Ok(inner)
-            }
-            _ => Err(self.error(Error::ExpectedOperand)),
+        let Kind::Integer(digits) = self.peek().kind else {
+            return Err(self.error(Error::ExpectedDecimal));
+        };
+        let end = self.advance().span.end;
+        if !matches!(self.peek().kind, Kind::Symbol(')') | Kind::Eof) {
+            return Err(self.error(Error::ExpectedDecimal));
         }
+        // Apply the sign in a wider type so both signed minima are representable.
+        let number = digits
+            .parse::<i128>()
+            .ok()
+            .map(|n| if negative { -n } else { n });
+        number
+            .and_then(|n| match ty {
+                Type::Int32 => i32::try_from(n).ok().map(Literal::Int32),
+                Type::Int64 => i64::try_from(n).ok().map(Literal::Int64),
+                Type::Bool => unreachable!(),
+            })
+            .ok_or(Diagnostic {
+                span: Span { start, end },
+                error: Error::OutOfRange(ty),
+            })
     }
 }
 
@@ -168,45 +266,63 @@ mod tests {
     use crate::lexer::lex;
 
     #[test]
-    fn arithmetic_is_a_left_to_right_chain_with_nested_groups() {
-        let ast = parse(&lex("whisper(9-4-(2+1));").unwrap()).unwrap();
-        let [Statement::Whisper(Expr::Chain(first, rest))] = ast.as_slice() else {
+    fn arithmetic_is_a_left_to_right_chain_tighter_than_comparison() {
+        let source = "whisper(int32(9)-int32(4)-(int32(2)+int32(1)) >= int32(2));";
+        let ast = parse(&lex(source).unwrap()).unwrap();
+        let [Statement::Whisper(expr)] = ast.as_slice() else {
             panic!()
         };
-        assert!(matches!(**first, Expr::Integer(9)));
+        let ExprKind::Compare(left, Operator::Ge, _) = &expr.kind else {
+            panic!()
+        };
+        let ExprKind::Chain(first, rest) = &left.kind else {
+            panic!()
+        };
+        assert!(matches!(first.kind, ExprKind::Literal(Literal::Int32(9))));
+        assert_eq!(rest.len(), 2);
+        assert!(rest.iter().all(|(op, _)| *op == Operator::Sub));
         assert!(matches!(
-            rest.as_slice(),
-            [
-                (Operator::Sub, Expr::Integer(4)),
-                (Operator::Sub, Expr::Chain(_, _))
-            ]
+            rest[0].1.kind,
+            ExprKind::Literal(Literal::Int32(4))
         ));
+        assert!(matches!(rest[1].1.kind, ExprKind::Chain(_, _)));
     }
 
     #[test]
     fn signed_literal_limits() {
-        let ast = parse(&lex("whisper(-2147483648); whisper(2147483647);").unwrap()).unwrap();
-        assert!(matches!(
-            ast.as_slice(),
-            [
-                Statement::Whisper(Expr::Integer(i32::MIN)),
-                Statement::Whisper(Expr::Integer(i32::MAX))
-            ]
-        ));
-        for n in [
-            "2147483648",
-            "-2147483649",
-            "999999999999999999999999999999",
+        for (source, expected) in [
+            ("int32(-2147483648)", Literal::Int32(i32::MIN)),
+            ("int32(2147483647)", Literal::Int32(i32::MAX)),
+            ("int64(-9223372036854775808)", Literal::Int64(i64::MIN)),
+            ("int64(9223372036854775807)", Literal::Int64(i64::MAX)),
         ] {
-            let source = format!("whisper({n});");
+            let source = format!("whisper({source});");
+            let ast = parse(&lex(&source).unwrap()).unwrap();
+            let Statement::Whisper(value) = &ast[0] else {
+                panic!()
+            };
+            assert!(matches!(value.kind, ExprKind::Literal(n) if n == expected));
+        }
+        for (ty, n) in [
+            (Type::Int32, "2147483648"),
+            (Type::Int32, "-2147483649"),
+            (Type::Int32, "999999999999999999999999999999"),
+            (Type::Int64, "9223372036854775808"),
+            (Type::Int64, "-9223372036854775809"),
+            (
+                Type::Int64,
+                "-999999999999999999999999999999999999999999999999999",
+            ),
+        ] {
+            let source = format!("whisper({ty}({n}));");
             assert_eq!(
                 parse(&lex(&source).unwrap()).unwrap_err(),
                 Diagnostic {
                     span: Span {
-                        start: 8,
-                        end: 8 + n.len()
+                        start: 14,
+                        end: 14 + n.len()
                     },
-                    error: Error::OutOfRange,
+                    error: Error::OutOfRange(ty),
                 }
             );
         }
@@ -215,9 +331,9 @@ mod tests {
     #[test]
     fn missing_semicolon_points_at_eof() {
         assert_eq!(
-            parse(&lex("whisper(1)").unwrap()).unwrap_err(),
+            parse(&lex("whisper(int32(1))").unwrap()).unwrap_err(),
             Diagnostic {
-                span: Span { start: 10, end: 10 },
+                span: Span { start: 17, end: 17 },
                 error: Error::ExpectedSymbol(';'),
             }
         );
@@ -226,11 +342,27 @@ mod tests {
     #[test]
     fn syntax_errors_point_to_the_unexpected_token() {
         for (source, start, end, error) in [
-            ("x = 2;", 0, 1, Error::ExpectedStatement),
-            ("const whisper=1;", 6, 13, Error::ExpectedName),
-            ("const x 123;", 8, 11, Error::ExpectedSymbol('=')),
-            ("whisper(1+);", 10, 11, Error::ExpectedOperand),
-            ("whisper((1);", 11, 12, Error::ExpectedSymbol(')')),
+            ("x = true;", 0, 1, Error::ExpectedStatement),
+            ("const whisper: bool=true;", 6, 13, Error::ExpectedName),
+            ("const x: bool true;", 14, 18, Error::ExpectedSymbol('=')),
+            ("whisper(int32(1)+);", 17, 18, Error::ExpectedOperand),
+            ("whisper((true);", 14, 15, Error::ExpectedSymbol(')')),
+            ("const x = true;", 8, 9, Error::MissingAnnotation),
+            ("const x: = true;", 9, 10, Error::ExpectedType),
+            ("const x: int16 = int32(1);", 9, 14, Error::ExpectedType),
+            ("whisper(i64(1));", 8, 11, Error::ExpectedType),
+            ("whisper(bool(true));", 8, 12, Error::ExpectedBoolLiteral),
+            ("whisper(123);", 8, 11, Error::BareInteger),
+            ("whisper(-123);", 8, 12, Error::BareInteger),
+            (
+                "whisper(true == false != true);",
+                22,
+                24,
+                Error::ChainedComparison,
+            ),
+            ("whisper(a < b <= c);", 14, 16, Error::ChainedComparison),
+            ("whisper(a < b == c);", 14, 16, Error::ChainedComparison),
+            ("whisper(if true { false });", 25, 26, Error::MissingElse),
         ] {
             assert_eq!(
                 parse(&lex(source).unwrap()).unwrap_err(),
@@ -244,13 +376,90 @@ mod tests {
     }
 
     #[test]
+    fn literal_constructors_are_never_casts_or_general_expressions() {
+        for ty in ["int32", "int64"] {
+            for argument in [
+                "",
+                "x",
+                "true",
+                "int32(3)",
+                "int64(3)",
+                "(3)",
+                "--1",
+                "+2",
+                "1 + 2",
+                "-x",
+                "if true { x } else { y }",
+            ] {
+                let source = format!("whisper({ty}({argument}));");
+                assert_eq!(
+                    parse(&lex(&source).unwrap()).unwrap_err().error,
+                    Error::ExpectedDecimal,
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn annotations_and_widths_are_independent_and_required_everywhere() {
+        for (source, error) in [
+            ("const n = int64(1);", Error::MissingAnnotation),
+            ("const n = 1;", Error::MissingAnnotation),
+            ("const n: i32 = int32(1);", Error::ExpectedType),
+            ("const n: boolean = true;", Error::ExpectedType),
+            ("const n: Int64 = int64(1);", Error::ExpectedType),
+            ("const n: int32 = 1;", Error::BareInteger),
+            ("const n: int64 = -1;", Error::BareInteger),
+            ("whisper(-123);", Error::BareInteger),
+            ("whisper((1));", Error::BareInteger),
+            ("whisper(int64(2) + 1);", Error::BareInteger),
+            ("whisper(int32(1) < 2);", Error::BareInteger),
+            ("whisper(if 1 { true } else { false });", Error::BareInteger),
+            (
+                "whisper(if true { 1 } else { int32(2) });",
+                Error::BareInteger,
+            ),
+            (
+                "whisper(if true { int32(2) } else { 1 });",
+                Error::BareInteger,
+            ),
+        ] {
+            assert_eq!(
+                parse(&lex(source).unwrap()).unwrap_err().error,
+                error,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn if_arms_require_exactly_one_expression() {
+        for arm in [
+            "",
+            "true;",
+            "true false",
+            "whisper(true);",
+            "const x: bool = true;",
+        ] {
+            for expr in [
+                format!("if true {{ {arm} }} else {{ true }}"),
+                format!("if false {{ false }} else {{ {arm} }}"),
+            ] {
+                let source = format!("whisper({expr});");
+                assert!(parse(&lex(&source).unwrap()).is_err(), "{source}");
+            }
+        }
+    }
+
+    #[test]
     fn only_recursive_nesting_is_limited() {
-        let nested = format!("whisper({}1{});", "(".repeat(65), ")".repeat(65));
+        let nested = format!("whisper({}int32(1){});", "(".repeat(65), ")".repeat(65));
         assert_eq!(
             parse(&lex(&nested).unwrap()).unwrap_err().error,
             Error::TooDeep
         );
-        let flat = format!("whisper(0{});", "+1".repeat(10_000));
-        parse(&lex(&flat).unwrap()).unwrap();
+        let flat = format!("whisper(int32(0){});", "+int32(1)".repeat(10_000));
+        crate::check(&flat).unwrap();
     }
 }
