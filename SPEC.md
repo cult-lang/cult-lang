@@ -3,7 +3,7 @@
 This initial draft describes the language implemented by Cult 0.1.0. The last
 two sections describe the current compiler and WebAssembly host interface.
 See [BRAINSTORM.md](BRAINSTORM.md) for proposals, including aggregate types,
-typed pointers and function parameters. Those features are outside this version.
+typed pointers and local constants. Those features are outside this version.
 
 An **expression** evaluates to a **relic** (a typed value). A `const` binds a
 name to a relic, and `whisper` sends one to the host. For example, this valid
@@ -40,13 +40,16 @@ ASCII character classes. `name` excludes the reserved words.
 ```text
 file        = statement*
 statement   = "const" name ":" type "=" expression ";"
-            | "func" name "(" ")" "->" type "{" expression "}"
+            | "func" name "(" parameters? ")" "->" type "{" expression "}"
             | "whisper" "(" expression ")" ";"
+parameters  = parameter ("," parameter)*
+parameter   = name ":" type
+arguments   = expression ("," expression)*
 type        = "int32" | "int64" | "bool"
 expression  = sum (comparison sum)?
 comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum         = operand (("+" | "-") operand)*
-operand     = integer | "true" | "false" | name | name "(" ")"
+operand     = integer | "true" | "false" | name | name "(" arguments? ")"
             | "(" expression ")" | "-" operand
             | "if" expression "{" expression "}" "else" "{" expression "}"
 integer     = ("int32" | "int64") "(" "-"? digits ")"
@@ -57,8 +60,8 @@ digits      = [0-9]+
 ## Types and literals
 
 Cult never infers a declaration's type or an integer literal's width. Both
-must be explicit, even in a typed initializer or function body. There are
-no type aliases, casts or implicit conversions.
+must be explicit, even in a typed initializer, function body or argument.
+There are no type aliases, casts or implicit conversions.
 
 | Type | Literal examples | Values |
 | --- | --- | --- |
@@ -77,28 +80,41 @@ is already out of range before unary negation.
 
 ## Statements and name scope
 
-Constants and functions share a single file scope. Every declaration must
-have a unique name. A name becomes visible only after its entire declaration.
+Constants and functions share a single file scope. Each top-level declaration
+must have a unique name, visible only after the entire declaration.
 Self-reference, forward references, recursion and reassignment are errors.
 Top-level statements execute in source order.
 
 - `const` evaluates its initializer once and binds the resulting relic to
   an immutable name. Its type must exactly match the annotation.
-- `func` declares a parameterless function. A declaration does not execute
-  its body. The body must be one expression whose type exactly matches the
-  explicit return type after `->`. Neither the expression nor the declaration
-  takes a semicolon. All bodies are type-checked, including unused ones.
-  A body may call earlier functions but cannot read top-level constants,
+- `func` declares a function with zero or more named, explicitly typed
+  parameters. A declaration does not execute its body. The body must be
+  one expression whose type exactly matches the explicit return type after
+  `->`. Neither the expression nor the declaration takes a semicolon. All
+  bodies are type-checked, including unused ones. A body may read its
+  parameters and call earlier functions. It cannot read top-level constants,
   declare local bindings, perform output or mutate state.
 - `whisper` evaluates one expression of any supported type and sends its
   result to the host once. It is a statement and cannot occur in an expression.
 
+Each parameter binds an immutable value visible only within that function's
+body. Parameter names must be unique within a function. Other functions may
+reuse them. Resolve a name in the body, including a call target, by looking
+first for a parameter, then for an earlier top-level declaration. A parameter
+shadows a top-level name of the same spelling. Calling a parameter is an error,
+even if it shadows a function.
+
+**Unused parameters are errors.** Each parameter must be read in its own
+body, even if the function is never called. Reads in arguments, conditions
+and either branch of an `if` count, even with a literal condition. There is
+no exemption for `_` or names beginning with `_`.
+
 **Unused constants and functions are errors.** Start with every constant
 read and every function called by `whisper` expressions. Include the reads
 and calls in each such constant's initializer or function's body, and repeat
-until no more names are added. Count the condition and both branches of
-every `if`, even with a literal condition. Every declaration must be in this
-set, including names beginning with `_`.
+until no more names are added. Count all call arguments and the condition
+and both branches of every `if`, even with a literal condition. Every
+top-level declaration must be in this set, including names beginning with `_`.
 
 For example, this program is invalid. Both `a` and `b` are unused because
 the reference to `a` occurs only in the initializer of unused `b`:
@@ -111,14 +127,23 @@ whisper(false);
 
 ## Expressions
 
-Expressions are pure. A bare name evaluates to the relic bound to a constant.
-A call must name an earlier function followed by empty
-parentheses. Each call evaluates the body and produces its result with the
-declared return type. Calls are operands in constant initializers, `whisper`
-expressions and function bodies. Functions cannot be used as values.
+Expressions are pure. A bare name reads a constant or parameter. A call
+must name an earlier function. Functions cannot be used as values.
+Function declarations and calls require parentheses, including `()` for zero
+parameters or arguments. Separate items with commas. Trailing commas are
+invalid.
+
+Each call must supply exactly one expression per parameter in declaration
+order. Each expression must have the exact Cult type of its parameter.
+Check every call, including calls in unused bodies and unselected branches.
+Evaluate the arguments once each, left to right, in the caller's scope.
+Bind their values to the corresponding parameters for this call, then
+evaluate the body and return its result. Calls are operands anywhere an
+expression is allowed, including inside other arguments.
 
 ```cult
-func answer() -> int32 { int32(42) }
+func add(a: int32, b: int32) -> int32 { a + b }
+func answer() -> int32 { add(int32(40), int32(2)) }
 whisper(answer());
 ```
 
@@ -153,17 +178,24 @@ More invalid programs, each checked separately:
 | `whisper(int64(int32(1)));` | An expression inside an integer literal (E0012) |
 | `whisper(int32(1) + int64(2));` | Different operand widths (E0015) |
 | `whisper(if true { int64(1) } else { false });` | Different branch types (E0018) |
+| `func f(x) -> bool { x }` | Missing parameter annotation (E0029) |
+| `func f(x: bool, x: bool) -> bool { x }` | Duplicate parameter (E0030) |
+| `func f(x: bool) -> bool { x } whisper(f());` | Wrong argument count (E0031) |
+| `func f(x: bool) -> bool { x } whisper(f(int32(1)));` | Wrong argument type (E0032) |
+| `func f(_x: bool) -> bool { true } whisper(f(false));` | Unused parameter (E0033) |
 
 ## Compiler limits and diagnostics
 
 The 0.1.0 parser allows 64 levels of recursive expression nesting (E0008).
-Grouping, unary negation and entering an `if` condition or branch each add
-one level. A flat chain of additions or subtractions adds none.
+Grouping, unary negation, entering a call argument and entering an `if`
+condition or branch each add one level. Sibling arguments have the same
+depth. A flat chain of additions or subtractions adds none.
 
 The compiler tokenizes the file, parses it, then checks names and types.
 It stops at the first error in these stages. On success it reports all
-unused constants (E0001) and functions (E0021) in declaration order. Source
-diagnostics go to standard error with a stable [error code](README.md#diagnostics-and-fixes),
+unused constants (E0001), functions (E0021) and parameters (E0033) in
+declaration order. Source diagnostics go to standard error with a stable
+[error code](README.md#diagnostics-and-fixes),
 one-based line and character column, highlighted source and help.
 
 - `cult check <file>` checks without writing files.
@@ -172,8 +204,9 @@ one-based line and character column, highlighted source and help.
   source. Failure preserves prior output.
 - `cult fix <file>` handles only E0001 and E0021. It removes unused chains
   in one pass, preserves shared dependencies and all `whisper` statements, and
-  rechecks before saving in place. Other errors block edits. Running it
-  again leaves the file unchanged.
+  rechecks before saving in place. Other errors, including any unused
+  parameter, block all edits. It never rewrites a signature or argument
+  list. Running it again leaves the file unchanged.
 
 See the [CLI guide](README.md#try-it) for usage examples and exit codes.
 
@@ -190,8 +223,11 @@ requires one import, ordered by first use. An empty program has no imports.
 | `bool` | `i32`: `0` for `false`, `1` for `true` | `env.whisper_bool: (i32) -> ()` |
 
 Relics use these representations directly. Constants use Wasm locals in
-`main`. Each source function is private, takes no parameters and returns
-one Wasm value of the indicated representation. Calls use direct `call`
+`main`. Each source function is private. Its parameters use the indicated
+Wasm representations in declaration order, starting at local index zero.
+It returns one Wasm value. Functions with identical ordered Wasm parameter
+and result types share a type entry. This does not change the distinction
+between `bool` and `int32` in Cult. Calls use direct `call`
 instructions. Even a source function named `main` is private. The
 module needs no linear memory, heap, garbage collector or linked runtime.
 The host controls output formatting; see the [Node example](examples/run.mjs).

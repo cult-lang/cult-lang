@@ -37,6 +37,32 @@ mod tests {
     use crate::check;
 
     #[test]
+    fn unused_parameters_block_even_whole_declaration_deletions() {
+        for call in ["", "whisper(f(true,false));"] {
+            let source = format!("const dead:bool=true; func f(x:bool,_y:bool)->bool{{x}} {call}");
+            let errors = check(&source).unwrap_err();
+            assert!(matches!(errors[0].error, Error::Unused { .. }));
+            assert_eq!(
+                errors.last().unwrap().error,
+                Error::UnusedParameter("_y".into())
+            );
+            assert_eq!(remove_unused(&source, &errors), None);
+        }
+    }
+
+    #[test]
+    fn argument_dependencies_follow_only_live_consumers() {
+        let live = "func id(x:bool)->bool{x}\nfunc yes()->bool{true}\nconst flag:bool=false;\n";
+        let dead = "func no()->bool{false}\nfunc g(x:bool)->bool{id(x==no())}\n\
+                    const extra:bool=true;\nconst unused:bool=g(id(extra));\n";
+        let output = "whisper(id(if flag {yes()} else {false}));";
+        let source = format!("{live}{dead}{output}");
+        let fixed = remove_unused(&source, &check(&source).unwrap_err()).unwrap();
+        assert_eq!(fixed, format!("{live}{output}"));
+        check(&fixed).unwrap();
+    }
+
+    #[test]
     fn removes_only_dead_declarations_and_keeps_surrounding_bytes() {
         let source = concat!(
             "const live: int32 = int32(1);\r\n",

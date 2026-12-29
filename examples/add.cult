@@ -1,0 +1,2 @@
+func add(a: int32, b: int32) -> int32 { a + b }
+whisper(add(int32(10), int32(20)));

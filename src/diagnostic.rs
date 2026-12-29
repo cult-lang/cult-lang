@@ -4,13 +4,19 @@ use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
-    Unused { name: String, declaration: Span },
+    Unused {
+        name: String,
+        declaration: Span,
+    },
     InvalidToken(char),
     ExpectedSymbol(char),
+    ExpectedSeparator,
+    TrailingComma,
     ExpectedName,
     ExpectedStatement,
     ExpectedOperand,
     Undefined(String),
+    UndefinedParameter(String),
     UndefinedFunction(String),
     Duplicate(String),
     InvalidInteger,
@@ -21,21 +27,49 @@ pub enum Error {
     BareInteger,
     ExpectedDecimal,
     ChainedComparison,
-    DeclarationMismatch { expected: Type, found: Type },
-    OperandMismatch { expected: Type, found: Type },
+    DeclarationMismatch {
+        expected: Type,
+        found: Type,
+    },
+    OperandMismatch {
+        expected: Type,
+        found: Type,
+    },
     ExpectedInteger,
     IfCondition(Type),
-    BranchMismatch { expected: Type, found: Type },
+    BranchMismatch {
+        expected: Type,
+        found: Type,
+    },
     MissingElse,
     ExpectedBoolLiteral,
-    UnusedFunction { name: String, declaration: Span },
+    UnusedFunction {
+        name: String,
+        declaration: Span,
+    },
     MissingReturnType,
-    ReturnMismatch { expected: Type, found: Type },
+    ReturnMismatch {
+        expected: Type,
+        found: Type,
+    },
     NotCallable(String),
+    ParameterNotCallable(String),
     FunctionValue(String),
     Capture(String),
-    Parameters,
-    Arguments,
+    MissingParameterType,
+    DuplicateParameter(String),
+    ArgumentCount {
+        name: String,
+        expected: usize,
+        found: usize,
+    },
+    ArgumentMismatch {
+        name: String,
+        position: usize,
+        expected: Type,
+        found: Type,
+    },
+    UnusedParameter(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -55,7 +89,7 @@ impl Diagnostic {
             Error::InvalidToken(c) => (
                 "E0002",
                 format!("unexpected character `{}`", c.escape_debug()),
-                "use ASCII names, decimal digits, or Cult punctuation: = ; : ( ) { } -> + - == != < <= > >=",
+                "use ASCII names, decimal digits, or Cult punctuation: = ; : , ( ) { } -> + - == != < <= > >=",
             ),
             Error::ExpectedSymbol(symbol) => (
                 "E0003",
@@ -64,8 +98,18 @@ impl Diagnostic {
                     ';' => "end `const` and `whisper` with a semicolon",
                     '=' => "use `const name: type = expression;`",
                     '{' | '}' => "enclose one expression in braces without a semicolon",
-                    _ => "balance parentheses; functions use empty `()`",
+                    _ => "balance parentheses around parameters, arguments and grouped expressions",
                 },
+            ),
+            Error::ExpectedSeparator => (
+                "E0003",
+                "expected `,` or `)`".into(),
+                "separate parameters or arguments with commas and end the list with `)`",
+            ),
+            Error::TrailingComma => (
+                "E0003",
+                "trailing comma".into(),
+                "remove the comma before `)` or supply another item",
             ),
             Error::ExpectedName => (
                 "E0003",
@@ -86,6 +130,11 @@ impl Diagnostic {
                 "E0004",
                 format!("undefined constant `{name}`"),
                 "check the spelling or declare the constant before this use",
+            ),
+            Error::UndefinedParameter(name) => (
+                "E0004",
+                format!("undefined parameter `{name}`"),
+                "check the spelling or declare a typed parameter on this function",
             ),
             Error::UndefinedFunction(name) => (
                 "E0004",
@@ -124,7 +173,7 @@ impl Diagnostic {
             Error::ExpectedType => (
                 "E0010",
                 "expected a supported type".into(),
-                "use `int32`, `int64` or `bool`; only integer types take decimal literals, and functions take no arguments",
+                "use `int32`, `int64` or `bool`; only integer types take decimal literals",
             ),
             Error::BareInteger => (
                 "E0011",
@@ -184,7 +233,7 @@ impl Diagnostic {
             Error::MissingReturnType => (
                 "E0022",
                 "missing explicit function return type".into(),
-                "write `-> int32`, `-> int64` or `-> bool` after `()`",
+                "write `-> int32`, `-> int64` or `-> bool` after the parameter list",
             ),
             Error::ReturnMismatch { expected, found } => (
                 "E0023",
@@ -196,25 +245,54 @@ impl Diagnostic {
                 format!("constant `{name}` cannot be called"),
                 "read a constant without parentheses at the top level",
             ),
+            Error::ParameterNotCallable(name) => (
+                "E0024",
+                format!("parameter `{name}` cannot be called"),
+                "read the parameter without parentheses or rename it if it hides a function",
+            ),
             Error::FunctionValue(name) => (
                 "E0025",
                 format!("function `{name}` cannot be used as a value"),
-                "add `()` after the function name to call it",
+                "call the function with its arguments in parentheses, using `()` for zero arguments",
             ),
             Error::Capture(name) => (
                 "E0026",
                 format!("function cannot capture top-level constant `{name}`"),
-                "use a literal or call an earlier function in the body",
+                "pass the value as an argument to a typed parameter",
             ),
-            Error::Parameters => (
-                "E0027",
-                "function parameters are not supported".into(),
-                "declare the function with empty parentheses",
+            Error::MissingParameterType => (
+                "E0029",
+                "missing parameter type annotation".into(),
+                "declare each parameter as `name: type`, for example `n: int32`",
             ),
-            Error::Arguments => (
-                "E0028",
-                "functions take no arguments".into(),
-                "call the function with empty parentheses",
+            Error::DuplicateParameter(name) => (
+                "E0030",
+                format!("duplicate parameter `{name}`"),
+                "choose a unique name for each parameter of this function",
+            ),
+            Error::ArgumentCount {
+                name,
+                expected,
+                found,
+            } => (
+                "E0031",
+                format!("wrong argument count for `{name}`: expected {expected}, found {found}"),
+                "supply one argument per parameter in declaration order",
+            ),
+            Error::ArgumentMismatch {
+                name,
+                position,
+                expected,
+                found,
+            } => (
+                "E0032",
+                format!("argument {position} to `{name}` expects `{expected}`, found `{found}`"),
+                "match the parameter type exactly; there are no implicit conversions",
+            ),
+            Error::UnusedParameter(name) => (
+                "E0033",
+                format!("unused parameter `{name}`"),
+                "use the parameter in the body or update the declaration and all calls manually",
             ),
         };
         let (line, column) = self.span.line_column(source);
@@ -245,10 +323,13 @@ mod tests {
             ),
             (InvalidToken('*'), "E0002"),
             (ExpectedSymbol(';'), "E0003"),
+            (ExpectedSeparator, "E0003"),
+            (TrailingComma, "E0003"),
             (ExpectedName, "E0003"),
             (ExpectedStatement, "E0003"),
             (ExpectedOperand, "E0003"),
             (Undefined("x".into()), "E0004"),
+            (UndefinedParameter("x".into()), "E0004"),
             (UndefinedFunction("x".into()), "E0004"),
             (Duplicate("x".into()), "E0005"),
             (InvalidInteger, "E0006"),
@@ -301,15 +382,51 @@ mod tests {
                 "E0023",
             ),
             (NotCallable("x".into()), "E0024"),
+            (ParameterNotCallable("x".into()), "E0024"),
             (FunctionValue("x".into()), "E0025"),
             (Capture("x".into()), "E0026"),
-            (Parameters, "E0027"),
-            (Arguments, "E0028"),
+            (MissingParameterType, "E0029"),
+            (DuplicateParameter("x".into()), "E0030"),
+            (
+                ArgumentCount {
+                    name: "f".into(),
+                    expected: 2,
+                    found: 1,
+                },
+                "E0031",
+            ),
+            (
+                ArgumentMismatch {
+                    name: "f".into(),
+                    position: 1,
+                    expected: Type::Int32,
+                    found: Type::Bool,
+                },
+                "E0032",
+            ),
+            (UnusedParameter("_x".into()), "E0033"),
         ] {
             let text = Diagnostic { span, error }.render(Path::new("test.cult"), "x");
             assert!(text.starts_with(&format!("error[{code}]: ")), "{text}");
             assert!(text.contains("= help: "));
         }
+    }
+
+    #[test]
+    fn mismatch_highlights_the_whole_argument_and_names_its_position() {
+        let source = "func f(a:bool,b:int64)->int64{if a{b}else{-b}}\nwhisper(f(true, (int32(3) + int32(4))));";
+        let errors = crate::check(source).unwrap_err();
+        assert_eq!(
+            errors[0].render(Path::new("test.cult"), source),
+            concat!(
+                "error[E0032]: argument 2 to `f` expects `int64`, found `int32`\n",
+                " --> test.cult:2:17\n",
+                "  |\n",
+                "2 | whisper(f(true, (int32(3) + int32(4))));\n",
+                "  |                 ^^^^^^^^^^^^^^^^^^^^^\n",
+                "  = help: match the parameter type exactly; there are no implicit conversions"
+            )
+        );
     }
 
     #[test]
