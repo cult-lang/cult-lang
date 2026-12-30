@@ -1,4 +1,4 @@
-func main() -> unit {
+func main() -> unit effects(console) {
     const n: int32 = int32(12);
     const large: int64 = int64(9223372036854775807);
     const ready: bool = n >= int32(10);

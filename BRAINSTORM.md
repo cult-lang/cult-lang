@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 4, noncapturing function relics and explicit by-value closures are implemented.
+The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 5, noncapturing function relics and explicit by-value closures are implemented.
 
 ## Agreed goals
 
@@ -23,7 +23,7 @@ Every declaration must state its type. Every integer literal must state its own 
 ```cult
 const n: int64 = int64(10);
 const ready: bool = n >= int64(5);
-func main() -> unit { whisper(if ready { n } else { int64(0) }); }
+func main() -> unit effects(console) { whisper(if ready { n } else { int64(0) }); }
 ```
 
 The scalar types are `int32`, `int64` and `bool`. The return annotation `unit` means no result. No aliases, implicit conversions, widening or narrowing. Integer literal syntax accepts only signed decimal digits. `true` and `false` explicitly denote `bool`. Wasm provides native `i32` and `i64`; `bool` uses `i32` zero or one while remaining a distinct Cult type.
@@ -50,22 +50,22 @@ Wasm isolates the guest from the host, but a guest can still use freed memory in
 Call a named function directly. Use `invoke` explicitly to call a function relic. Here a runtime condition selects which function to bind to `operation`:
 
 ```cult
-func add(a: int32, b: int32) -> int32 { a + b }
-func subtract(a: int32, b: int32) -> int32 { a - b }
-func calculate(condition: bool) -> int32 {
-    const operation: func(int32, int32) -> int32 = if condition { add } else { subtract };
+func add(a: int32, b: int32) -> int32 effects() { a + b }
+func subtract(a: int32, b: int32) -> int32 effects() { a - b }
+func calculate(condition: bool) -> int32 effects() {
+    const operation: func(int32, int32) -> int32 effects() = if condition { add } else { subtract };
     invoke(operation, int32(2), int32(3))
 }
-func main() -> unit { whisper(calculate(false)); }
+func main() -> unit effects(console) { whisper(calculate(false)); }
 ```
 
-The compiler checks exact structural signatures, including nested callable parameters and returns. A function relic can name only a pure function until we have typed effects. A `unit` helper can accept a function relic. Global constants can hold functions and evaluate `invoke` under the usual call depth and work limits.
+The compiler checks exact structural signatures, including nested callable parameters, returns and effects. Any helper except `main` may be a relic. Invoke `unit` helpers as statements. Global constants can hold functions and evaluate pure value calls under the usual call depth and work limits.
 
 A direct call compiles to a Wasm `call`. `invoke` evaluates the target first, then each argument, and emits a typed `call_indirect`. Each referenced function occupies one slot in a private `funcref` table. A plain function value uses a single `i32` index without boxing, generic argument arrays or wrappers.
 
 ### Explicit captures (implemented)
 
-`closure(int32) func(int32) -> int32` describes a pure callable with one `int32` capture. [Closures](SPEC.md#closures) copy 1–256 explicitly named scalars or plain function relics into an inline environment after the table index. A lifted private function takes those components before its ordinary parameters. Parameters, locals and multi-value results preserve component order. Branches must agree on the complete source type. Globals can hold closures and evaluate `invoke` at compile time.
+`closure(int32) func(int32) -> int32 effects()` describes a pure callable with one `int32` capture. [Closures](SPEC.md#closures) copy 1–256 explicitly named scalars or plain function relics into an inline environment after the table index. A lifted private function takes those components before its ordinary parameters. Parameters, locals and multi-value results preserve component order. Branches must agree on the complete source type. Globals can hold closures and evaluate `invoke` at compile time.
 
 Nested closures may explicitly copy a scalar or plain function from the enclosing closure. Whole-closure captures and by-reference captures remain unsupported. File-scope constants and earlier functions are directly accessible.
 
@@ -90,10 +90,10 @@ For every milestone, update the specification, add unit tests for each affected 
 1. **Parameterless functions (implemented).** Require an explicit return type and one pure expression. Call earlier functions directly. See the [scope rules](SPEC.md#statements-and-name-scope) and [answer.cult](examples/answer.cult), which prints `42` in 69 bytes of Wasm.
 2. **Typed parameters (implemented).** Require each parameter's type. Check argument count, order and exact types at every call. See [add.cult](examples/add.cult), which prints `30` in 78 bytes of Wasm.
 3. **Local constants and lexical scope (implemented).** Scalar function bodies, `if` arms and nested [blocks](SPEC.md#blocks-and-lexical-scope) accept typed immutable constants and require a final expression. Check shadowing, exact types and transitive usage. See [calculate.cult](examples/calculate.cult), which prints `40` in 87 bytes of Wasm.
-4. **Explicit `main`, no-result functions and statement sequences (implemented).** Require one host-called `func main() -> unit`. Unit bodies interleave local constants, `whisper` and direct unit calls. Evaluate immutable scalar globals at compile time with bounded pure calls. See [offset.cult](examples/offset.cult), which prints `40` in 87 bytes of Wasm.
+4. **Explicit `main`, no-result functions and statement sequences (implemented).** Require one host-called `main` returning `unit`. Unit bodies interleave local constants, `whisper` and unit calls. Evaluate immutable scalar globals at compile time with bounded pure calls. See [offset.cult](examples/offset.cult), which prints `40` in 87 bytes of Wasm.
    - **Noncapturing function relics (implemented).** [relics.cult](examples/relics.cult) returns and passes a function selected by a condition. It prints `5` in 158 bytes of Wasm.
    - **Explicit-capture closures (implemented).** [closures.cult](examples/closures.cult) returns an adder with a copied `int32` and prints `42` in 128 bytes of Wasm.
-5. **Typed effects.** Require explicit effect declarations and reject undeclared effects through chains of calls. Establish these checks before adding general host imports.
+5. **Typed effects (implemented).** Require explicit effect declarations and reject undeclared effects through chains of calls. See [effects.cult](examples/effects.cult), which prints `42` in 142 bytes of Wasm.
 6. **General Wasm exports.** Extend the fixed `main` export with explicit declarations for other functions such as callbacks. Verify their names and signatures and keep other functions private.
 7. **Explicit typed host imports.** Declare each import's module, name, signature and effects. Check calls against those declarations and inspect the emitted import table.
 8. **Linear memory and typed pointers.** Start with read-only static data in Wasm linear memory. Specify its layout, pointer types and bounds before adding general allocation.
@@ -101,18 +101,18 @@ For every milestone, update the specification, add unit tests for each affected 
 10. **Minimal browser bindings.** Declare just the operations to set a background color, create a button and show an alert. Test each binding against a mock host.
 11. **Complete Cult demo.** Compile the whole page to `index.wasm`. Have a deterministic mock host call `main`, check the color and button label, then simulate a click by calling `on_click`. Assert that no alert occurs at startup and exactly one `Hello!` alert occurs per click.
 
-### Typed effect declarations (future proposal)
+### Typed effect declarations (implemented)
 
-The syntax below is illustrative and outside the current grammar. It shows how later string and UI features could use the effect system.
+Every function, closure literal and callable type declares an [effect set](SPEC.md#effects).
 
-```text
+```cult
 func add(a: int32, b: int32) -> int32 effects() { a + b }
-func on_click() -> unit effects(ui.alert) { ui.alert("Hello!"); }
+func main() -> unit effects(console) { whisper(add(int32(10), int32(20))); }
 ```
 
-Every function and host import would declare an explicit set of effects. There is no effect inference. `effects()` means pure. The compiler checks each operation and requires the caller's set to cover every callee's declared effects, including calls in either branch of an `if`. A helper that calls `on_click` must therefore declare `ui.alert`, as must its callers.
+`effects()` means pure. `console` is the sole effect and `whisper` requires it. The caller must cover the callee's declared effects, including for `invoke` and in either branch of an `if`. Each closure uses its own declaration. An unused effect is allowed. Constructing a console relic is pure; invoking it requires `console`. These checks leave Wasm signatures unchanged.
 
-An effect describes what a computation may do. A typed error describes a failure it can report. A declaration alone grants no host permission: the host still decides which capabilities to supply. Open questions include whether to reject overdeclared effects and how effect names should relate to capabilities scoped to an origin.
+An effect describes what a computation may do. A declaration alone grants no host permission: the host still decides which capabilities to supply.
 
 Purity does not guarantee totality. A pure computation may fail to terminate or exhaust resources such as the Wasm call stack. Optimizations and `cult fix` must preserve behavior. Never erase an effectful call or initializer merely because its result is unused.
 
@@ -125,7 +125,7 @@ Purity does not guarantee totality. A pure computation may fail to terminate or 
 
 ### Future function milestone acceptance criteria
 
-This separate example sketches future syntax, including multiplication, effects and exports:
+This separate example sketches future syntax for multiplication and exports:
 
 ```text
 func square(x: int32) -> int32 effects() { x * x }

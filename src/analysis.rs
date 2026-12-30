@@ -4,7 +4,7 @@ use crate::parser::{
     Block, Closure, Constant, Expr, ExprKind, FunctionBody, Item, Name, Parameter, Statement,
 };
 use crate::source::Span;
-use crate::types::{Literal, Operator, Signature, Type};
+use crate::types::{Effects, Literal, Operator, Signature, Type};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -43,7 +43,7 @@ pub struct Program {
 #[derive(Clone)]
 enum Binding {
     Global(usize, Span),
-    Local(u32, Type, Span),
+    Local(u32, Type, Option<Span>),
     Parameter(u32, Type),
     Capture(u32, Type),
     Closure,
@@ -59,7 +59,9 @@ struct Declaration<'a> {
 
 #[derive(Default)]
 struct Body {
-    global_initializer: bool,
+    // Only global initializers have no enclosing signature.
+    effects: Option<Effects>,
+    effectful_calls: usize,
     parameter_count: u32,
     locals: Vec<Type>,
     ops: Vec<Op>,
@@ -68,16 +70,37 @@ struct Body {
 impl Body {
     fn function(signature: &Signature) -> Self {
         Self {
+            effects: Some(signature.effects),
             parameter_count: signature.inputs().count() as u32,
             ..Self::default()
         }
+    }
+
+    fn require(&mut self, required: Effects, span: Span) -> Result<(), Diagnostic> {
+        if required == Effects::Empty {
+            return Ok(());
+        }
+        let Some(allowed) = self.effects else {
+            return Err(Diagnostic {
+                span,
+                error: Error::GlobalEffect,
+            });
+        };
+        if !allowed.includes(required) {
+            return Err(Diagnostic {
+                span,
+                error: Error::UndeclaredEffect,
+            });
+        }
+        self.effectful_calls += 1;
+        Ok(())
     }
 
     fn slot(&mut self, ty: &Type, span: Span) -> Result<u32, Diagnostic> {
         let slot = self.locals.len() as u32;
         // Wasm engines count parameters towards the local limit. Folded
         // initializers have no Wasm frame and use the evaluator's budget.
-        if !self.global_initializer && self.parameter_count + slot + ty.width() > 50_000 {
+        if self.effects.is_some() && self.parameter_count + slot + ty.width() > 50_000 {
             return Err(Diagnostic {
                 span,
                 error: Error::LayoutLimit,
@@ -177,9 +200,15 @@ fn unused(declarations: &[Declaration], functions: &[Function], root: usize) -> 
         let name = decl.name.text.into();
         let error = match decl.binding {
             Binding::Global(_, declaration) => Error::Unused { name, declaration },
-            Binding::Local(_, _, declaration) => Error::UnusedLocal { name, declaration },
+            Binding::Local(_, _, Some(declaration)) => Error::UnusedLocal { name, declaration },
+            Binding::Local(_, _, None) => Error::UnusedEffectfulLocal(name),
             Binding::Function(i, _) if functions[i as usize].signature.result.is_none() => {
                 Error::UnusedUnitFunction(name)
+            }
+            Binding::Function(i, _)
+                if functions[i as usize].signature.effects != Effects::Empty =>
+            {
+                Error::UnusedEffectfulFunction(name)
             }
             Binding::Function(_, declaration) => Error::UnusedFunction { name, declaration },
             Binding::Parameter(..) => Error::UnusedParameter(name),
@@ -228,10 +257,7 @@ impl<'a> Analyzer<'a> {
         match item {
             Item::Const(c) => {
                 let id = self.declare(c.name, Binding::Global(self.globals.len(), c.span))?;
-                let mut body = Body {
-                    global_initializer: true,
-                    ..Body::default()
-                };
+                let mut body = Body::default();
                 let deps = self.initializer(c, &mut body)?;
                 let value = crate::eval::evaluate(
                     &body.ops,
@@ -249,6 +275,7 @@ impl<'a> Analyzer<'a> {
             Item::Function {
                 name,
                 params,
+                effects,
                 body,
                 span,
             } => {
@@ -265,11 +292,7 @@ impl<'a> Analyzer<'a> {
                 };
                 let is_main = matches!(binding, Binding::Main);
                 let id = self.declare(*name, binding)?;
-                let result = match body {
-                    FunctionBody::Pure(ty, _) => Some(ty.clone()),
-                    FunctionBody::Unit(_) => None,
-                };
-                let signature = self.parameters(&[], params, result)?;
+                let signature = self.parameters(&[], params, body, *effects)?;
                 let index = (!is_main).then(|| self.reserve(signature.clone()));
                 let mut code = Body::function(&signature);
                 let mut deps = Vec::new();
@@ -315,7 +338,8 @@ impl<'a> Analyzer<'a> {
         &mut self,
         captures: &[Parameter<'a>],
         params: &[Parameter<'a>],
-        result: Option<Type>,
+        body: &FunctionBody,
+        effects: Effects,
     ) -> Result<Rc<Signature>, Diagnostic> {
         self.scopes.push(HashMap::new());
         let mut index = 0;
@@ -338,11 +362,15 @@ impl<'a> Analyzer<'a> {
         Ok(Rc::new(Signature {
             captures: captures.iter().map(|p| p.ty.clone()).collect(),
             params: params.iter().map(|p| p.ty.clone()).collect(),
-            result,
+            result: match body {
+                FunctionBody::Value(ty, _) => Some(ty.clone()),
+                FunctionBody::Unit(_) => None,
+            },
+            effects,
         }))
     }
 
-    fn pure_body(
+    fn value_body(
         &mut self,
         ty: &Type,
         block: &Block<'a>,
@@ -369,12 +397,13 @@ impl<'a> Analyzer<'a> {
         deps: &mut Vec<usize>,
     ) -> Result<(), Diagnostic> {
         match source {
-            FunctionBody::Pure(ty, block) => self.pure_body(ty, block, body, deps),
+            FunctionBody::Value(ty, block) => self.value_body(ty, block, body, deps),
             FunctionBody::Unit(statements) => {
                 for statement in statements {
                     match statement {
                         Statement::Const(c) => self.local(c, body)?,
-                        Statement::Whisper(value) => {
+                        Statement::Whisper(span, value) => {
+                            body.require(Effects::Console, *span)?;
                             let ty = self.resolve(value, body, deps)?;
                             if matches!(ty, Type::Func(_)) {
                                 return Err(Diagnostic {
@@ -401,8 +430,15 @@ impl<'a> Analyzer<'a> {
 
     fn local(&mut self, c: &Constant<'a>, body: &mut Body) -> Result<(), Diagnostic> {
         let slot = body.slot(&c.ty, c.name.span)?;
-        let id = self.declare(c.name, Binding::Local(slot, c.ty.clone(), c.span))?;
+        let id = self.declare(c.name, Binding::Local(slot, c.ty.clone(), None))?;
+        // Count across nested initializers and both arms, but not lifted bodies.
+        let before = body.effectful_calls;
         let deps = self.initializer(c, body)?;
+        if before == body.effectful_calls
+            && let Binding::Local(_, _, removable) = &mut self.declarations[id].binding
+        {
+            *removable = Some(c.span);
+        }
         body.store(slot, &c.ty);
         self.bind(id, deps);
         Ok(())
@@ -522,12 +558,13 @@ impl<'a> Analyzer<'a> {
         let signature = self.parameters(
             &closure.captures,
             &closure.params,
-            Some(closure.result.clone()),
+            &closure.body,
+            closure.effects,
         )?;
         let i = self.reserve(signature.clone());
         let mut code = Body::function(&signature);
         let mut body_deps = Vec::new();
-        self.pure_body(&closure.result, &closure.body, &mut code, &mut body_deps)?;
+        self.function_body(&closure.body, &mut code, &mut body_deps)?;
         self.scopes.pop();
         self.closure_scope = previous;
         self.declarations[id].dependencies = body_deps;
@@ -615,6 +652,7 @@ impl<'a> Analyzer<'a> {
         body: &mut Body,
         deps: &mut Vec<usize>,
     ) -> Result<(), Diagnostic> {
+        body.require(sig.effects, name.span)?;
         let count = sig.params.len();
         if args.len() != count {
             return Err(Diagnostic {
@@ -679,9 +717,6 @@ impl<'a> Analyzer<'a> {
                     }
                     Some(Binding::Function(i, _)) => {
                         let sig = &self.functions[i as usize].signature;
-                        if sig.result.is_none() {
-                            return Err(error(Error::UnitReference));
-                        }
                         body.ops.push(Op::FunctionRef(i));
                         Type::Func(sig.clone())
                     }
@@ -692,14 +727,14 @@ impl<'a> Analyzer<'a> {
                             error: Error::MainReference,
                         });
                     }
-                    None if body.global_initializer => return Err(error(Error::Undefined)),
+                    None if body.effects.is_none() => return Err(error(Error::Undefined)),
                     None => return Err(error(Error::UndefinedParameter)),
                 };
                 Ok(ty)
             }
             ExprKind::Call(name, args) => self.call(*name, args, body, deps)?.ok_or(Diagnostic {
                 span: name.span,
-                error: if body.global_initializer {
+                error: if body.effects.is_none() {
                     Error::GlobalEffect
                 } else {
                     Error::StatementInExpression
@@ -800,15 +835,86 @@ mod tests {
     }
 
     #[test]
+    fn calls_check_declared_bounds_even_in_unreachable_code() {
+        let prefix = "func out()->unit effects(console){whisper(true);}
+                      func relay()->unit effects(console){out();}
+                      func flag()->bool effects(console){false}";
+        for (tail, token) in [
+            ("func main()->unit effects(){whisper(false);}", "whisper"),
+            ("func main()->unit effects(){relay();}", "relay"),
+            ("func dead()->unit effects(){out();}", "out"),
+            (
+                "func dead()->bool effects(){if true{true}else{flag()}}",
+                "flag",
+            ),
+            (
+                "func dead()->bool effects(){const x:bool=invoke(flag);false}",
+                "invoke",
+            ),
+            (
+                "func dead(f:func()->unit effects(console))->unit effects(){invoke(f);}",
+                "invoke",
+            ),
+            (
+                "func main()->unit effects(console){const x:bool=true;
+              invoke(closure(x:bool)func()->unit effects(){whisper(x);});}",
+                "whisper",
+            ),
+            (
+                "func main()->unit effects(){const x:bool=true;
+              invoke(closure(x:bool)func()->unit effects(console){whisper(x);});}",
+                "invoke",
+            ),
+        ] {
+            let source = format!("{prefix}{tail}");
+            let d = &check(&source).unwrap_err()[0];
+            assert_eq!(d.error, Error::UndeclaredEffect, "{tail}");
+            assert_eq!(&source[d.span.start..d.span.end], token);
+        }
+        check("func main()->unit effects(){}").unwrap();
+        check("func main()->unit effects(console){}").unwrap();
+    }
+
+    #[test]
+    fn globals_may_store_but_never_apply_effectful_relics() {
+        let prefix = "func f()->bool effects(console){true}
+                      const g:func()->bool effects(console)=f;";
+        for expr in [
+            "f()",
+            "invoke(g)",
+            "if false{invoke(f)}else{true}",
+            "{const x:bool=false;invoke(closure(x:bool)func()->bool effects(console){x})}",
+        ] {
+            let source = format!("{prefix} const x:bool={expr};");
+            assert_eq!(check(&source).unwrap_err()[0].error, Error::GlobalEffect);
+        }
+    }
+
+    #[test]
+    fn no_effect_widening_or_narrowing_even_in_returned_signatures() {
+        for (a, b) in [("console", ""), ("", "console")] {
+            let source = format!(
+                "func f()->bool effects({a}){{true}}
+                func make()->func()->bool effects({a}) effects(){{f}}
+                const g:func()->func()->bool effects({b}) effects()=make;"
+            );
+            assert!(matches!(
+                check(&source).unwrap_err()[0].error,
+                Error::DeclarationMismatch { .. }
+            ));
+        }
+    }
+
+    #[test]
     fn closure_invocation_orders_hidden_inputs_before_arguments_and_slot() {
         use Op::*;
         let p = check(
-            "func make(x:int32)->closure(int32)func(int32,int32)->int32{
-                closure(x:int32)func(a:int32,b:int32)->int32{x+a-b}
+            "func make(x:int32)->closure(int32)func(int32,int32)->int32 effects() effects(){
+                closure(x:int32)func(a:int32,b:int32)->int32 effects(){x+a-b}
              }
-             func first()->int32{int32(8)}
-             func second()->int32{int32(3)}
-             func main()->unit{whisper(invoke(make(int32(2)),first(),second()));}",
+             func first()->int32 effects(){int32(8)}
+             func second()->int32 effects(){int32(3)}
+             func main()->unit effects(console){whisper(invoke(make(int32(2)),first(),second()));}",
         )
         .unwrap();
         assert_eq!(p.functions[0].ops, [FunctionRef(1), Parameter(0)]);
@@ -845,37 +951,37 @@ mod tests {
         use Error::*;
         for (literal, error, token) in [
             (
-                "closure(x:bool)func()->bool{y}",
+                "closure(x:bool)func()->bool effects(){y}",
                 CaptureRequired("y".into()),
                 "y",
             ),
             (
-                "closure(x:bool)func()->bool{f()}",
+                "closure(x:bool)func()->bool effects(){f()}",
                 CaptureRequired("f".into()),
                 "f",
             ),
             (
-                "closure(x:bool)func()->bool{invoke(closure(y:bool)func()->bool{y})}",
+                "closure(x:bool)func()->bool effects(){invoke(closure(y:bool)func()->bool effects(){y})}",
                 CaptureRequired("y".into()),
                 "y",
             ),
             (
-                "closure(x:bool,x:bool)func()->bool{x}",
+                "closure(x:bool,x:bool)func()->bool effects(){x}",
                 DuplicateCapture("x".into()),
                 "x",
             ),
             (
-                "closure(x:bool)func(x:bool)->bool{x}",
+                "closure(x:bool)func(x:bool)->bool effects(){x}",
                 DuplicateParameter("x".into()),
                 "x",
             ),
             (
-                "closure(x:bool)func()->bool{const x:bool=x;x}",
+                "closure(x:bool)func()->bool effects(){const x:bool=x;x}",
                 Duplicate("x".into()),
                 "x",
             ),
             (
-                "closure(x:int32)func()->int32{x}",
+                "closure(x:int32)func()->int32 effects(){x}",
                 CaptureMismatch {
                     name: "x".into(),
                     expected: Type::Int32,
@@ -884,22 +990,22 @@ mod tests {
                 "x",
             ),
             (
-                "closure(global:bool)func()->bool{global}",
+                "closure(global:bool)func()->bool effects(){global}",
                 InvalidCapture("global".into()),
                 "global",
             ),
             (
-                "closure(named:func()->bool)func()->bool{invoke(named)}",
+                "closure(named:func()->bool effects())func()->bool effects(){invoke(named)}",
                 InvalidCapture("named".into()),
                 "named",
             ),
             (
-                "closure(gone:bool)func()->bool{gone}",
+                "closure(gone:bool)func()->bool effects(){gone}",
                 InvalidCapture("gone".into()),
                 "gone",
             ),
             (
-                "closure(x:bool)func()->bool{int32(1)}",
+                "closure(x:bool)func()->bool effects(){int32(1)}",
                 ReturnMismatch {
                     expected: Type::Bool,
                     found: Type::Int32,
@@ -907,29 +1013,29 @@ mod tests {
                 "int32(1)",
             ),
             (
-                "closure(x:bool)func()->bool{effect()}",
+                "closure(x:bool)func()->bool effects(){effect()}",
                 StatementInExpression,
                 "effect",
             ),
             (
-                "closure(f:func()->bool)func()->bool{f()}",
+                "closure(f:func()->bool effects())func()->bool effects(){f()}",
                 DirectRelicCall,
                 "f",
             ),
             (
-                "closure(x:bool)func()->bool{future()}",
+                "closure(x:bool)func()->bool effects(){future()}",
                 UndefinedFunction("future".into()),
                 "future",
             ),
         ] {
             let src = format!(
-                "const global:bool=true; const y:bool=false; func named()->bool{{true}}
-                func effect()->unit{{}} func f()->bool{{true}}
-                func test(x:bool)->bool{{
+                "const global:bool=true; const y:bool=false; func named()->bool effects(){{true}}
+                func effect()->unit effects(){{}} func f()->bool effects(){{true}}
+                func test(x:bool)->bool effects(){{
                     const y:bool={{const gone:bool=false;gone}};
-                    const f:func()->bool=named;
+                    const f:func()->bool effects()=named;
                     invoke({literal})
-                }} func future()->bool{{true}} func main()->unit{{}}"
+                }} func future()->bool effects(){{true}} func main()->unit effects(console){{}}"
             );
             let d = &check(&src).unwrap_err()[0];
             assert_eq!(d.error, error, "{literal}");
@@ -940,19 +1046,19 @@ mod tests {
     #[test]
     fn dead_closures_check_their_own_results_without_reviving_outer_dependencies() {
         let src = "const flag:bool=true;
-                   func helper()->bool{flag}
-                   func target()->bool{true}
-                   func run(p:bool)->bool{
-                       const f:func()->bool=target;
-                       const dead:closure(func()->bool,bool)func(bool)->bool=
-                           closure(f:func()->bool,p:bool)func(arg:bool)->bool{
+                   func helper()->bool effects(){flag}
+                   func target()->bool effects(){true}
+                   func run(p:bool)->bool effects(){
+                       const f:func()->bool effects()=target;
+                       const dead:closure(func()->bool effects(),bool)func(bool)->bool effects()=
+                           closure(f:func()->bool effects(),p:bool)func(arg:bool)->bool effects(){
                                const kept:bool=invoke(f)==helper();
                                const unused:bool=p==arg;
                                kept
                            };
                        true
                    }
-                   func main()->unit{whisper(run(true));}";
+                   func main()->unit effects(console){whisper(run(true));}";
         let errors = check(src).unwrap_err();
         let names: Vec<_> = errors
             .iter()
@@ -972,11 +1078,11 @@ mod tests {
     #[test]
     fn closure_layout_limits_count_physical_parameters_and_scratch_locals() {
         let captures = vec!["bool"; 256].join(",");
-        let ty = format!("closure({captures})func()->bool");
-        let src = format!("func f(a:{ty},b:{ty},c:{ty},d:{ty})->bool{{true}}");
+        let ty = format!("closure({captures})func()->bool effects()");
+        let src = format!("func f(a:{ty},b:{ty},c:{ty},d:{ty})->bool effects(){{true}}");
         assert_eq!(check(&src).unwrap_err()[0].error, Error::LayoutLimit);
         let src = format!(
-            "func f(a:{ty})->unit{{{}}}",
+            "func f(a:{ty})->unit effects(console){{{}}}",
             "whisper(invoke(a));".repeat(194)
         );
         assert_eq!(check(&src).unwrap_err()[0].error, Error::LayoutLimit);
@@ -986,12 +1092,12 @@ mod tests {
     fn invoke_evaluates_target_then_arguments_once_and_preserves_nested_targets() {
         use Op::*;
         let p = check(
-            "func sub(a:int32,b:int32)->int32{a-b}
-             func pick()->func(int32,int32)->int32{sub}
-             func first()->int32{int32(8)}
-             func second()->int32{int32(3)}
-             func third()->int32{int32(1)}
-             func main()->unit{whisper(invoke(pick(),first(),invoke(sub,second(),third())));}",
+            "func sub(a:int32,b:int32)->int32 effects(){a-b}
+             func pick()->func(int32,int32)->int32 effects() effects(){sub}
+             func first()->int32 effects(){int32(8)}
+             func second()->int32 effects(){int32(3)}
+             func third()->int32 effects(){int32(1)}
+             func main()->unit effects(console){whisper(invoke(pick(),first(),invoke(sub,second(),third())));}",
         )
         .unwrap();
         let sig = &p.functions[0].signature;
@@ -1019,21 +1125,24 @@ mod tests {
     #[test]
     fn references_obey_scope_and_pure_value_rules_even_in_dead_code() {
         use Error::*;
-        let prefix = "func id(x:bool)->bool{x} const f:func(bool)->bool=id; ";
+        let prefix = "func id(x:bool)->bool effects(){x} const f:func(bool)->bool effects()=id; ";
         for (tail, error) in [
-            ("func g()->bool{f(true)}", DirectRelicCall),
-            ("func g(f:func(bool)->bool)->bool{f(true)}", DirectRelicCall),
+            ("func g()->bool effects(){f(true)}", DirectRelicCall),
             (
-                "func g()->bool{const id:func(bool)->bool=id;id(true)}",
+                "func g(f:func(bool)->bool effects())->bool effects(){f(true)}",
                 DirectRelicCall,
             ),
             (
-                "func g()->bool{if true{true}else{invoke(false)}}",
+                "func g()->bool effects(){const id:func(bool)->bool effects()=id;id(true)}",
+                DirectRelicCall,
+            ),
+            (
+                "func g()->bool effects(){if true{true}else{invoke(false)}}",
                 InvalidTarget(Type::Bool),
             ),
-            ("func g()->bool{invoke()}", MissingTarget),
+            ("func g()->bool effects(){invoke()}", MissingTarget),
             (
-                "func g()->bool{invoke(id)}",
+                "func g()->bool effects(){invoke(id)}",
                 ArgumentCount {
                     name: "invoke".into(),
                     expected: 1,
@@ -1041,7 +1150,7 @@ mod tests {
                 },
             ),
             (
-                "func g()->bool{invoke(f,true,false)}",
+                "func g()->bool effects(){invoke(f,true,false)}",
                 ArgumentCount {
                     name: "invoke".into(),
                     expected: 1,
@@ -1049,7 +1158,7 @@ mod tests {
                 },
             ),
             (
-                "func g()->bool{invoke(f,int32(1))}",
+                "func g()->bool effects(){invoke(f,int32(1))}",
                 ArgumentMismatch {
                     name: "invoke".into(),
                     position: 1,
@@ -1057,23 +1166,32 @@ mod tests {
                     found: Type::Int32,
                 },
             ),
-            ("func g()->bool{invoke(g)}", UndefinedParameter("g".into())),
             (
-                "func g()->bool{invoke(h)} func h()->bool{true}",
+                "func g()->bool effects(){invoke(g)}",
+                UndefinedParameter("g".into()),
+            ),
+            (
+                "func g()->bool effects(){invoke(h)} func h()->bool effects(){true}",
                 UndefinedParameter("h".into()),
             ),
-            ("func g()->unit{invoke(f,true);}", DiscardedResult),
-            ("func g()->unit{whisper(f);}", WhisperRelic),
-            ("func g()->bool{f==id}", RelicOperand),
-            ("func g()->bool{-id}", RelicOperand),
-            ("func g()->bool{f+id}", RelicOperand),
             (
-                "func g()->unit{} const x:bool=invoke(g);",
-                UnitReference("g".into()),
+                "func g()->unit effects(console){invoke(f,true);}",
+                DiscardedResult,
             ),
-            ("func main()->unit{whisper(invoke(main));}", MainReference),
+            ("func g()->unit effects(console){whisper(f);}", WhisperRelic),
+            ("func g()->bool effects(){f==id}", RelicOperand),
+            ("func g()->bool effects(){-id}", RelicOperand),
+            ("func g()->bool effects(){f+id}", RelicOperand),
             (
-                "func main()->unit{} const x:bool=invoke(main);",
+                "func g()->unit effects(console){} const x:bool=invoke(g);",
+                GlobalEffect,
+            ),
+            (
+                "func main()->unit effects(console){whisper(invoke(main));}",
+                MainReference,
+            ),
+            (
+                "func main()->unit effects(console){} const x:bool=invoke(main);",
                 MainReference,
             ),
         ] {
@@ -1087,12 +1205,18 @@ mod tests {
 
     #[test]
     fn nested_signatures_must_match_in_returns_and_direct_arguments() {
-        let source = "func b(x:bool)->bool{x}
-                      func get()->func(bool)->bool{b}
-                      func take(make:func()->func(int32)->int32)->int32{invoke(invoke(make),int32(0))}";
+        let source = "func b(x:bool)->bool effects(){x}
+                      func get()->func(bool)->bool effects() effects(){b}
+                      func take(make:func()->func(int32)->int32 effects() effects())->int32 effects(){invoke(invoke(make),int32(0))}";
         for (tail, part) in [
-            ("func wrong()->func()->func(int32)->int32{get}", "get"),
-            ("func main()->unit{whisper(take(get));}", "get"),
+            (
+                "func wrong()->func()->func(int32)->int32 effects() effects() effects(){get}",
+                "get",
+            ),
+            (
+                "func main()->unit effects(console){whisper(take(get));}",
+                "get",
+            ),
         ] {
             let source = format!("{source}{tail}");
             let errors = check(&source).unwrap_err();
@@ -1105,8 +1229,14 @@ mod tests {
             else {
                 panic!("{d:?}");
             };
-            assert_eq!(expected.to_string(), "func() -> func(int32) -> int32");
-            assert_eq!(found.to_string(), "func() -> func(bool) -> bool");
+            assert_eq!(
+                expected.to_string(),
+                "func() -> func(int32) -> int32 effects() effects()"
+            );
+            assert_eq!(
+                found.to_string(),
+                "func() -> func(bool) -> bool effects() effects()"
+            );
         }
     }
 
@@ -1115,59 +1245,59 @@ mod tests {
         use Error::*;
         for (source, error) in [
             (
-                "func main()->unit{later();} func later()->unit{}",
+                "func main()->unit effects(console){later();} func later()->unit effects(console){}",
                 UndefinedFunction("later".into()),
             ),
             (
-                "func u()->unit{u();} func main()->unit{}",
+                "func u()->unit effects(console){u();} func main()->unit effects(console){}",
                 UndefinedFunction("u".into()),
             ),
             (
-                "func u()->unit{} func main()->unit{const u:bool=true;u();}",
+                "func u()->unit effects(console){} func main()->unit effects(console){const u:bool=true;u();}",
                 NotCallable("u".into()),
             ),
             (
-                "func u()->unit{} func f(u:bool)->unit{u();} func main()->unit{}",
+                "func u()->unit effects(console){} func f(u:bool)->unit effects(console){u();} func main()->unit effects(console){}",
                 ParameterNotCallable("u".into()),
             ),
             (
-                "func u()->unit{} func main()->unit{whisper(u);}",
-                UnitReference("u".into()),
+                "func u()->unit effects(console){} func main()->unit effects(console){whisper(u);}",
+                WhisperRelic,
             ),
             (
-                "func u()->unit{} func main()->unit{whisper(u());}",
+                "func u()->unit effects(console){} func main()->unit effects(console){whisper(u());}",
                 StatementInExpression,
             ),
             (
-                "func u()->unit{} func f()->bool{u()} func main()->unit{}",
+                "func u()->unit effects(){} func f()->bool effects(){u()} func main()->unit effects(console){}",
                 StatementInExpression,
             ),
             (
-                "func u()->unit{} func main()->unit{const v:bool=u();}",
+                "func u()->unit effects(console){} func main()->unit effects(console){const v:bool=u();}",
                 StatementInExpression,
             ),
             (
-                "func u()->unit{} func main()->unit{whisper(if true{false}else{u()});}",
+                "func u()->unit effects(console){} func main()->unit effects(console){whisper(if true{false}else{u()});}",
                 StatementInExpression,
             ),
             (
-                "func u()->unit{} const v:bool={const x:bool=u(); x}; func main()->unit{}",
+                "func u()->unit effects(console){} const v:bool={const x:bool=u(); x}; func main()->unit effects(console){}",
                 GlobalEffect,
             ),
             (
-                "func f()->bool{true} func main()->unit{f();}",
+                "func f()->bool effects(){true} func main()->unit effects(console){f();}",
                 DiscardedResult,
             ),
             (
-                "func u()->unit{whisper(missing);} func main()->unit{}",
+                "func u()->unit effects(console){whisper(missing);} func main()->unit effects(console){}",
                 UndefinedParameter("missing".into()),
             ),
             (
-                "func u()->unit{whisper(later);} const later:bool=true; func main()->unit{}",
+                "func u()->unit effects(console){whisper(later);} const later:bool=true; func main()->unit effects(console){}",
                 UndefinedParameter("later".into()),
             ),
             (
-                "func u(n:bool)->unit{whisper(n);} func main()->unit{u();}",
+                "func u(n:bool)->unit effects(console){whisper(n);} func main()->unit effects(console){u();}",
                 ArgumentCount {
                     name: "u".into(),
                     expected: 1,
@@ -1175,7 +1305,7 @@ mod tests {
                 },
             ),
             (
-                "func u(n:bool)->unit{whisper(n);} func main()->unit{u(int32(1));}",
+                "func u(n:bool)->unit effects(console){whisper(n);} func main()->unit effects(console){u(int32(1));}",
                 ArgumentMismatch {
                     name: "u".into(),
                     position: 1,
@@ -1184,7 +1314,7 @@ mod tests {
                 },
             ),
             (
-                "func u(n:bool)->unit{const n:bool=n;whisper(n);} func main()->unit{}",
+                "func u(n:bool)->unit effects(console){const n:bool=n;whisper(n);} func main()->unit effects(console){}",
                 Duplicate("n".into()),
             ),
         ] {
@@ -1196,15 +1326,15 @@ mod tests {
     fn only_main_reaches_globals_and_functions_through_unit_statements() {
         let source = "const dead:bool=true;
                       const live:bool=false;
-                      func scalar()->bool{dead}
-                      func print(x:bool)->unit{whisper(x);}
-                      func unused(x:bool,y:bool)->unit{
+                      func scalar()->bool effects(){dead}
+                      func print(x:bool)->unit effects(console){whisper(x);}
+                      func unused(x:bool,y:bool)->unit effects(console){
                           const kept:bool=scalar()==x;
                           const gone:bool=y;
                           print(kept);
                       }
-                      func show(n:bool)->unit{whisper(n);}
-                      func main()->unit{const n:bool=live;show(n);}";
+                      func show(n:bool)->unit effects(console){whisper(n);}
+                      func main()->unit effects(console){const n:bool=live;show(n);}";
         let errors = check(source).unwrap_err();
         let names: Vec<_> = errors
             .iter()
@@ -1220,12 +1350,12 @@ mod tests {
         use Op::*;
         let p = check(
             "const value:bool=true;
-             func pick()->bool{true}
-             func f(x:int32)->int32{
+             func pick()->bool effects(){true}
+             func f(x:int32)->int32 effects(){
                  const value:int32=x;
                  {const x:int32=x-value; {const x:int32=x+value; x}} + x
              }
-             func main()->unit{whisper(f(int32(4)));
+             func main()->unit effects(console){whisper(f(int32(4)));
              whisper({const value:bool=value; const pick:bool=pick(); value==pick});}",
         )
         .unwrap();
@@ -1254,47 +1384,47 @@ mod tests {
     fn block_visibility_and_duplicate_checks_apply_to_the_nearest_scope() {
         for (source, error) in [
             (
-                "func f(x:bool)->bool{const x:bool=true; x}",
+                "func f(x:bool)->bool effects(){const x:bool=true; x}",
                 Error::Duplicate("x".into()),
             ),
             (
-                "func main()->unit{whisper({const x:bool=true; const x:bool=x; x});}",
+                "func main()->unit effects(console){whisper({const x:bool=true; const x:bool=x; x});}",
                 Error::Duplicate("x".into()),
             ),
             (
-                "func main()->unit{whisper({const x:bool=x; x});}",
+                "func main()->unit effects(console){whisper({const x:bool=x; x});}",
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func main()->unit{whisper({const a:bool=x; const x:bool=true; a});}",
+                "func main()->unit effects(console){whisper({const a:bool=x; const x:bool=true; a});}",
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func main()->unit{whisper({const x:bool=true; x} == x);}",
+                "func main()->unit effects(console){whisper({const x:bool=true; x} == x);}",
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func main()->unit{whisper(if true {const x:bool=true; x} else {x});}",
+                "func main()->unit effects(console){whisper(if true {const x:bool=true; x} else {x});}",
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func f()->bool{if {const x:bool=true; x} {x} else {true}}",
+                "func f()->bool effects(){if {const x:bool=true; x} {x} else {true}}",
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func f()->bool{const x:bool=true; x} func main()->unit{whisper(x);}",
+                "func f()->bool effects(){const x:bool=true; x} func main()->unit effects(console){whisper(x);}",
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func x()->bool{true} func f()->bool{const x:bool=true; x()}",
+                "func x()->bool effects(){true} func f()->bool effects(){const x:bool=true; x()}",
                 Error::NotCallable("x".into()),
             ),
             (
-                "func f()->bool{{const x:bool=x; x}} const x:bool=true;",
+                "func f()->bool effects(){{const x:bool=x; x}} const x:bool=true;",
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func f()->bool{if true {false} else {const dead:bool=x; true}} const x:bool=true;",
+                "func f()->bool effects(){if true {false} else {const dead:bool=x; true}} const x:bool=true;",
                 Error::UndefinedParameter("x".into()),
             ),
         ] {
@@ -1311,7 +1441,7 @@ mod tests {
         use Type::*;
         for (source, part, error) in [
             (
-                "func f()->bool{if true{true}else{const dead:int32=int64(1); true}}",
+                "func f()->bool effects(){if true{true}else{const dead:int32=int64(1); true}}",
                 "int64(1)",
                 Error::DeclarationMismatch {
                     expected: Int32,
@@ -1319,7 +1449,7 @@ mod tests {
                 },
             ),
             (
-                "func main()->unit{whisper({const x:bool={const y:int32=int32(1); y}; x});}",
+                "func main()->unit effects(console){whisper({const x:bool={const y:int32=int32(1); y}; x});}",
                 "{const y:int32=int32(1); y}",
                 Error::DeclarationMismatch {
                     expected: Bool,
@@ -1327,7 +1457,7 @@ mod tests {
                 },
             ),
             (
-                "func f()->int32{const x:bool=false; x}",
+                "func f()->int32 effects(){const x:bool=false; x}",
                 "x",
                 Error::ReturnMismatch {
                     expected: Int32,
@@ -1335,7 +1465,7 @@ mod tests {
                 },
             ),
             (
-                "func main()->unit{whisper(if true{const a:bool=true; a}else{const b:int32=int32(1); b});}",
+                "func main()->unit effects(console){whisper(if true{const a:bool=true; a}else{const b:int32=int32(1); b});}",
                 "b",
                 Error::BranchMismatch {
                     expected: Bool,
@@ -1343,7 +1473,7 @@ mod tests {
                 },
             ),
             (
-                "func f(x:int64)->int64{x} func main()->unit{whisper(f({const y:int32=int32(1); y}));}",
+                "func f(x:int64)->int64 effects(){x} func main()->unit effects(console){whisper(f({const y:int32=int32(1); y}));}",
                 "{const y:int32=int32(1); y}",
                 Error::ArgumentMismatch {
                     name: "f".into(),
@@ -1370,13 +1500,13 @@ mod tests {
 
     #[test]
     fn unused_bodies_check_result_dependencies_without_reaching_global_callees() {
-        let source = "func id(n:bool)->bool{n}
-                      func old(x:bool,y:bool)->bool{
+        let source = "func id(n:bool)->bool effects(){n}
+                      func old(x:bool,y:bool)->bool effects(){
                           const keep:bool=id(x);
                           const first:bool=y;
                           const second:bool={const nested:bool=first; id(nested)};
                           if true {const _unused:bool=false; true} else {keep}
-                      } func main()->unit{}";
+                      } func main()->unit effects(console){}";
         let errors = check(source).unwrap_err();
         let names: Vec<_> = errors
             .iter()
@@ -1399,14 +1529,14 @@ mod tests {
 
     #[test]
     fn nested_dead_calls_do_not_hide_live_operands_conditions_or_sibling_arguments() {
-        let source = "func dead(v:int32)->int32{v}
-                      func add(a:int32,b:int32)->int32{a+b}
-                      func left()->int32{int32(1)}
-                      func right()->int32{int32(2)}
+        let source = "func dead(v:int32)->int32 effects(){v}
+                      func add(a:int32,b:int32)->int32 effects(){a+b}
+                      func left()->int32 effects(){int32(1)}
+                      func right()->int32 effects(){int32(2)}
                       const n:int32=int32(3);
                       const extra:int32=int32(4);
                       const flag:bool=true;
-                      func main()->unit{whisper(add(left()+n, if flag {
+                      func main()->unit effects(console){whisper(add(left()+n, if flag {
                           const old:int32=dead({const temp:int32=extra; temp});
                           int32(0)
                       } else {const live:int32=right(); live}));}";
@@ -1420,7 +1550,8 @@ mod tests {
 
     #[test]
     fn long_local_chains_are_checked_iteratively() {
-        let mut source = String::from("func main()->unit{whisper({ const x0:bool=true;");
+        let mut source =
+            String::from("func main()->unit effects(console){whisper({ const x0:bool=true;");
         for n in 1..=10_000 {
             source.push_str(&format!("const x{n}:bool=x{};", n - 1));
         }
@@ -1433,9 +1564,9 @@ mod tests {
         use crate::types::Literal::Int32;
         use Op::*;
         let program = check(
-            "func sub(a:int32,b:int32)->int32{a-b}
-             func flip(a:int32,b:int32)->int32{sub(b,a)}
-             func main()->unit{whisper(flip(sub(int32(7),int32(2)),int32(9)));}",
+            "func sub(a:int32,b:int32)->int32 effects(){a-b}
+             func flip(a:int32,b:int32)->int32 effects(){sub(b,a)}
+             func main()->unit effects(console){whisper(flip(sub(int32(7),int32(2)),int32(9)));}",
         )
         .unwrap();
         assert_eq!(program.functions[0].signature.params, vec![Type::Int32; 2]);
@@ -1459,13 +1590,13 @@ mod tests {
     #[test]
     fn parameters_shadow_constants_and_functions_only_inside_their_body() {
         check(
-            "const x:bool=true; func f()->bool{true}
-               func g(x:int64,f:int64)->int64{x-f}
-               func main()->unit{whisper(g(int64(1),int64(2))); whisper(f()==x);}",
+            "const x:bool=true; func f()->bool effects(){true}
+               func g(x:int64,f:int64)->int64 effects(){x-f}
+               func main()->unit effects(console){whisper(g(int64(1),int64(2))); whisper(f()==x);}",
         )
         .unwrap();
-        let source = "const x:bool=true; func f()->bool{false}
-                      func g(x:bool,f:bool)->bool{x==f} func main()->unit{whisper(g(true,false));}";
+        let source = "const x:bool=true; func f()->bool effects(){false}
+                      func g(x:bool,f:bool)->bool effects(){x==f} func main()->unit effects(console){whisper(g(true,false));}";
         let errors = check(source).unwrap_err();
         assert_eq!(errors.len(), 2);
         assert!(matches!(errors[0].error, Error::Unused { .. }));
@@ -1473,31 +1604,31 @@ mod tests {
 
         for (source, error) in [
             (
-                "func f(x:bool,x:int64)->bool{x}",
+                "func f(x:bool,x:int64)->bool effects(){x}",
                 Error::DuplicateParameter("x".into()),
             ),
             (
-                "func x()->bool{true} func f(x:bool)->bool{x()}",
+                "func x()->bool effects(){true} func f(x:bool)->bool effects(){x()}",
                 Error::ParameterNotCallable("x".into()),
             ),
             (
-                "func f(x:bool)->bool{x} func main()->unit{whisper(x);}",
+                "func f(x:bool)->bool effects(){x} func main()->unit effects(console){whisper(x);}",
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func f(x:bool)->bool{x} func g()->bool{f(x)}",
+                "func f(x:bool)->bool effects(){x} func g()->bool effects(){f(x)}",
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func f(a:bool)->bool{a} func g()->bool{f(x)} const x:bool=true;",
+                "func f(a:bool)->bool effects(){a} func g()->bool effects(){f(x)} const x:bool=true;",
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func x(a:bool)->bool{x(a)}",
+                "func x(a:bool)->bool effects(){x(a)}",
                 Error::UndefinedFunction("x".into()),
             ),
             (
-                "func f(a:bool)->bool{x(a)} func x(a:bool)->bool{a}",
+                "func f(a:bool)->bool effects(){x(a)} func x(a:bool)->bool effects(){a}",
                 Error::UndefinedFunction("x".into()),
             ),
         ] {
@@ -1518,11 +1649,14 @@ mod tests {
                 (Type::Int64, "int64(1)"),
             ] {
                 let source = format!(
-                    "func f(a:bool,b:{expected})->bool{{if a{{true}}else{{b==b}}}}
-                     func g()->bool{{if true{{true}}else{{f(false,{arg})}}}}"
+                    "func f(a:bool,b:{expected})->bool effects(){{if a{{true}}else{{b==b}}}}
+                     func g()->bool effects(){{if true{{true}}else{{f(false,{arg})}}}}"
                 );
                 if found == expected {
-                    check(&format!("{source} func main()->unit{{whisper(g());}}")).unwrap();
+                    check(&format!(
+                        "{source} func main()->unit effects(console){{whisper(g());}}"
+                    ))
+                    .unwrap();
                 } else {
                     let errors = check(&source).unwrap_err();
                     assert_eq!(errors.len(), 1);
@@ -1542,7 +1676,7 @@ mod tests {
         }
         for (args, found) in [("", 0), ("true,false", 2)] {
             let source = format!(
-                "func f(x:bool)->bool{{x}} func g()->bool{{if false{{f({args})}}else{{true}}}}"
+                "func f(x:bool)->bool effects(){{x}} func g()->bool effects(){{if false{{f({args})}}else{{true}}}}"
             );
             let errors = check(&source).unwrap_err();
             assert_eq!(
@@ -1559,9 +1693,9 @@ mod tests {
 
     #[test]
     fn parameter_usage_counts_reads_in_both_arms_and_in_dead_bodies() {
-        let source = "func id(x:bool)->bool{x}
-                      func dead(_:bool,a:bool,b:bool,_c:int32)->bool{if false{id(a)}else{b}}
-                      func live(x:bool,y:bool)->bool{x} func main()->unit{whisper(live(true,false));}";
+        let source = "func id(x:bool)->bool effects(){x}
+                      func dead(_:bool,a:bool,b:bool,_c:int32)->bool effects(){if false{id(a)}else{b}}
+                      func live(x:bool,y:bool)->bool effects(){x} func main()->unit effects(console){whisper(live(true,false));}";
         let errors = check(source).unwrap_err();
         assert_eq!(errors.len(), 5);
         assert!(matches!(errors[0].error, Error::UnusedFunction { .. }));
@@ -1576,9 +1710,9 @@ mod tests {
     fn calls_and_local_reads_use_independent_indices() {
         use Op::*;
         let p = check(
-            "func first() -> int64 { int64(1) }
-             func next() -> int64 { first() + first() }
-             func main()->unit{
+            "func first() -> int64 effects() { int64(1) }
+             func next() -> int64 effects() { first() + first() }
+             func main()->unit effects(console){
              const a: int64 = first();
              const b: int64 = next() - a;
              whisper(b);}",
@@ -1609,37 +1743,40 @@ mod tests {
     #[test]
     fn only_previous_functions_and_globals_are_visible() {
         for (source, error) in [
-            ("func f()->bool{f()}", Error::UndefinedFunction("f".into())),
             (
-                "func g()->bool{f()} func f()->bool{true}",
+                "func f()->bool effects(){f()}",
                 Error::UndefinedFunction("f".into()),
             ),
             (
-                "const x:bool=f(); func f()->bool{true}",
+                "func g()->bool effects(){f()} func f()->bool effects(){true}",
                 Error::UndefinedFunction("f".into()),
             ),
             (
-                "func f()->bool{true} func f()->bool{false}",
+                "const x:bool=f(); func f()->bool effects(){true}",
+                Error::UndefinedFunction("f".into()),
+            ),
+            (
+                "func f()->bool effects(){true} func f()->bool effects(){false}",
                 Error::Duplicate("f".into()),
             ),
             (
-                "func f()->bool{true} const f:bool=false;",
+                "func f()->bool effects(){true} const f:bool=false;",
                 Error::Duplicate("f".into()),
             ),
             (
-                "const f:bool=true; func f()->bool{false}",
+                "const f:bool=true; func f()->bool effects(){false}",
                 Error::Duplicate("f".into()),
             ),
             (
-                "const f:bool=true; func main()->unit{whisper(f());}",
+                "const f:bool=true; func main()->unit effects(console){whisper(f());}",
                 Error::NotCallable("f".into()),
             ),
             (
-                "func f()->bool{true} func main()->unit{whisper(f);}",
+                "func f()->bool effects(){true} func main()->unit effects(console){whisper(f);}",
                 Error::WhisperRelic,
             ),
             (
-                "func g()->bool{if true {false} else {f}} const f:bool=true;",
+                "func g()->bool effects(){if true {false} else {f}} const f:bool=true;",
                 Error::UndefinedParameter("f".into()),
             ),
         ] {
@@ -1659,9 +1796,14 @@ mod tests {
             (Type::Bool, "false"),
         ] {
             for expected in [Type::Bool, Type::Int32, Type::Int64] {
-                let source = format!("func f()->{found}{{{value}}} func g()->{expected}{{f()}}");
+                let source = format!(
+                    "func f()->{found} effects(){{{value}}} func g()->{expected} effects(){{f()}}"
+                );
                 if found == expected {
-                    check(&format!("{source} func main()->unit{{whisper(g());}}")).unwrap();
+                    check(&format!(
+                        "{source} func main()->unit effects(console){{whisper(g());}}"
+                    ))
+                    .unwrap();
                 } else {
                     let errors = check(&source).unwrap_err();
                     assert_eq!(errors.len(), 1);
@@ -1681,10 +1823,10 @@ mod tests {
 
     #[test]
     fn usage_reaches_both_arms_but_skips_dead_functions_and_initializers() {
-        let source = "func yes()->bool{true} func no()->bool{false}
-                      func dead()->bool{no()} const a:bool=dead();
-                      func both()->bool{if true {yes()} else {no()}}
-                      func _other()->bool{yes()} const b:bool=both(); func main()->unit{whisper(b);}";
+        let source = "func yes()->bool effects(){true} func no()->bool effects(){false}
+                      func dead()->bool effects(){no()} const a:bool=dead();
+                      func both()->bool effects(){if true {yes()} else {no()}}
+                      func _other()->bool effects(){yes()} const b:bool=both(); func main()->unit effects(console){whisper(b);}";
         let errors = check(source).unwrap_err();
         let names = errors
             .iter()
@@ -1700,7 +1842,7 @@ mod tests {
         use crate::types::Literal::Int32;
         use Op::*;
         let p = check(
-            "func main()->unit{const x:int32=int32(1); const y:int32=x+int32(1); whisper(y-x);}",
+            "func main()->unit effects(console){const x:int32=int32(1); const y:int32=x+int32(1); whisper(y-x);}",
         )
         .unwrap();
         assert_eq!(p.main.locals, [Type::Int32, Type::Int32]);
@@ -1725,8 +1867,10 @@ mod tests {
     fn negation_subtracts_the_whole_group_from_zero() {
         use crate::types::Literal::Int64;
         use Op::*;
-        let p =
-            check("func main()->unit{const n:int64=int64(7); whisper(-(n-int64(2)));}").unwrap();
+        let p = check(
+            "func main()->unit effects(console){const n:int64=int64(7); whisper(-(n-int64(2)));}",
+        )
+        .unwrap();
         assert_eq!(
             p.main.ops,
             [
@@ -1746,13 +1890,13 @@ mod tests {
     fn scope_starts_after_declaration_and_forbids_redefinition() {
         for (source, start, error) in [
             (
-                "func main()->unit{whisper(x);}",
-                26,
+                "func main()->unit effects(console){whisper(x);}",
+                43,
                 Error::UndefinedParameter("x".into()),
             ),
             (
-                "func main()->unit{whisper(x);} const x:bool=true;",
-                26,
+                "func main()->unit effects(console){whisper(x);} const x:bool=true;",
+                43,
                 Error::UndefinedParameter("x".into()),
             ),
             ("const x:bool=x;", 13, Error::Undefined("x".into())),
@@ -1779,8 +1923,7 @@ mod tests {
 
     #[test]
     fn reports_a_whole_unused_chain_but_keeps_shared_dependencies() {
-        let source =
-            "const a:bool=false; const b:bool=a; const c:bool=b; func main()->unit{whisper(a);}";
+        let source = "const a:bool=false; const b:bool=a; const c:bool=b; func main()->unit effects(console){whisper(a);}";
         let errors = check(source).unwrap_err();
         assert_eq!(errors.len(), 2);
         for (diagnostic, (expected, statement)) in errors
@@ -1804,7 +1947,7 @@ mod tests {
         use crate::types::Literal::{Bool, Int64};
         use Op::*;
         let p =
-            check("func main()->unit{whisper(if int64(1) < int64(2) { true } else { false });}")
+            check("func main()->unit effects(console){whisper(if int64(1) < int64(2) { true } else { false });}")
                 .unwrap();
         assert_eq!(
             p.main.ops,
@@ -1832,7 +1975,9 @@ mod tests {
         for op in ["+", "-", "==", "!=", "<", "<=", ">", ">="] {
             for (left, expected) in &values {
                 for (right, found) in &values {
-                    let source = format!("func main()->unit{{whisper({left} {op} {right});}}");
+                    let source = format!(
+                        "func main()->unit effects(console){{whisper({left} {op} {right});}}"
+                    );
                     let result = check(&source);
                     if *expected == Type::Bool && !matches!(op, "==" | "!=") {
                         assert_eq!(
@@ -1947,7 +2092,7 @@ mod tests {
                 Error::UndefinedParameter("missing".into()),
             ),
         ] {
-            let source = format!("func main()->unit{{{source}}}");
+            let source = format!("func main()->unit effects(console){{{source}}}");
             let start = source.find(part).unwrap();
             assert_eq!(
                 check(&source).unwrap_err(),

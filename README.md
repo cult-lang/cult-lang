@@ -1,18 +1,18 @@
 # Cult
 
 Cult compiles one source file directly to WebAssembly. Each program declares
-exactly one `func main() -> unit`. The host calls that export to run the
+exactly one parameterless `main` returning `unit`. The host calls that export to run the
 program. Instantiation runs no code. Here [offset.cult](examples/offset.cult)
 prints `40`:
 
 ```cult
 const offset: int32 = int32(10);
 
-func add(a: int32, b: int32) -> int32 {
+func add(a: int32, b: int32) -> int32 effects() {
     a + b + offset
 }
 
-func main() -> unit {
+func main() -> unit effects(console) {
     const result: int32 = add(int32(10), int32(20));
     whisper(result);
 }
@@ -21,20 +21,32 @@ func main() -> unit {
 **Migrating from the prototype:** Move top-level `whisper` calls and other
 executable code into `main`. Only `const` and `func` declarations belong at
 file scope. Cult code cannot call `main`. A `unit` function returns no value
-and can interleave typed local constants, `whisper` and direct calls to earlier
-`unit` helpers. End each statement with `;`. An empty body is valid.
+and can interleave typed local constants, `whisper` and direct or indirect
+`unit` calls. End each statement with `;`. An empty body is valid.
+
+### Effects
+
+Write `effects()` for a pure function or `effects(console)` to allow output.
+Every function, closure literal and callable type needs its own annotation
+after the result, including nested signatures. Older unannotated source is rejected.
+`console` is the only effect. `whisper` requires it, as does calling any
+function that declares it, directly or with `invoke`. The compiler checks
+unused bodies and both branches of `if`. Declaring an unused effect is valid.
 
 ```cult
-func show(n: int64) -> unit {
+func show(n: int64) -> unit effects(console) {
     whisper(n);
     const ready: bool = n >= int64(10);
     whisper(ready);
 }
-func main() -> unit { show(int64(12)); }
+func main() -> unit effects(console) {
+    const output: func(int64) -> unit effects(console) = show;
+    invoke(output, int64(12));
+}
 ```
 
 [Functions](examples/add.cult) require an explicit type for each parameter
-and the result. `unit` is a return type only. Pure functions return `int32`,
+and the result. `unit` is a return type only. Value functions return `int32`,
 `int64`, `bool` or a function relic. Use their results in expressions; discarding one is an error.
 Arguments evaluate left to right and must match the parameter
 count, order and types exactly. Use `()` for [zero arguments](examples/answer.cult).
@@ -42,23 +54,23 @@ Trailing commas are invalid.
 
 ### Function relics
 
-Use a pure function's name as a value. The [relics example](examples/relics.cult)
+Use a helper's name as a value. The [relics example](examples/relics.cult)
 selects a function at runtime, returns it, and passes it to `apply`:
 
 ```cult
-func add(a: int32, b: int32) -> int32 { a + b }
-func subtract(a: int32, b: int32) -> int32 { a - b }
+func add(a: int32, b: int32) -> int32 effects() { a + b }
+func subtract(a: int32, b: int32) -> int32 effects() { a - b }
 
-func choose(condition: bool) -> func(int32, int32) -> int32 {
+func choose(condition: bool) -> func(int32, int32) -> int32 effects() effects() {
     if condition { add } else { subtract }
 }
 
-func apply(operation: func(int32, int32) -> int32, a: int32, b: int32) -> int32 {
+func apply(operation: func(int32, int32) -> int32 effects(), a: int32, b: int32) -> int32 effects() {
     invoke(operation, a, b)
 }
 
-func main() -> unit {
-    const operation: func(int32, int32) -> int32 = choose(true);
+func main() -> unit effects(console) {
+    const operation: func(int32, int32) -> int32 effects() = choose(true);
     whisper(apply(operation, int32(2), int32(3)));
 }
 ```
@@ -70,10 +82,11 @@ once before the arguments. Use `invoke(target)` for zero arguments.
 `invoke` is now reserved.
 
 [Signatures](SPEC.md#function-relics) match exactly, including nested
-parameter and result types such as `func(func(bool) -> bool) -> bool`.
-Unit helpers may accept function relics. Only pure functions can be used as
-values. `main` and unit helpers are excluded. `whisper` takes
-only scalars.
+parameter and result types such as `func(func(bool) -> bool effects()) -> bool effects()`.
+Effect sets must match exactly, even for a pure helper passed to a function
+expecting a console helper. In `choose` above, the first `effects()` belongs
+to the returned function and the second to `choose`. `main` cannot be used
+as a value. `whisper` takes only scalars.
 
 ### Closures
 
@@ -81,12 +94,12 @@ The [closures example](examples/closures.cult) returns a callable that keeps
 its own copy of `base` after `make_adder` returns:
 
 ```cult
-func make_adder(base: int32) -> closure(int32) func(int32) -> int32 {
-    closure(base: int32) func(n: int32) -> int32 { base + n }
+func make_adder(base: int32) -> closure(int32) func(int32) -> int32 effects() effects() {
+    closure(base: int32) func(n: int32) -> int32 effects() { base + n }
 }
 
-func main() -> unit {
-    const add10: closure(int32) func(int32) -> int32 = make_adder(int32(10));
+func main() -> unit effects(console) {
+    const add10: closure(int32) func(int32) -> int32 effects() = make_adder(int32(10));
     whisper(invoke(add10, int32(32)));
 }
 ```
@@ -94,14 +107,16 @@ func main() -> unit {
 `closure` is reserved. List the capture types in the annotation and each
 `name: type` in the expression. The order is part of the type, including
 when passing a closure or choosing one with `if`. Use `invoke` to supply
-the ordinary arguments. Closures are pure and must return a value.
+the ordinary arguments. Each closure body has its own effect declaration.
+The [effects example](examples/effects.cult) uses a pure factory to create a
+`unit` closure that invokes a captured console helper.
 
 [Captures](SPEC.md#closures) are explicit copies of 1–256 visible locals,
 parameters or enclosing captures. Scalars and plain `func` values are
 supported. A nested closure can copy one of these from its enclosing closure.
 Capturing a whole closure or capturing by reference is unsupported. Use
 earlier globals and named functions directly. For zero captures, use a
-named pure function and a plain `func` type.
+named function and a plain `func` type.
 
 ### Globals and blocks
 
@@ -109,9 +124,10 @@ Functions can read earlier global constants. The compiler evaluates globals
 at compile time and emits their values as literals. Initializers can use
 blocks, conditionals, function relics, closures, direct pure calls and `invoke`.
 [Evaluation limits](SPEC.md#compiler-limits-and-diagnostics) bound the work.
-Global initializers cannot call unit helpers or `whisper`.
+Globals can store and pass effectful relics. Every direct or indirect call
+in a global initializer must produce a value and declare `effects()`.
 
-[Pure function bodies](examples/calculate.cult), `if` arms and nested `{ ... }` expressions are pure
+[Value function bodies](examples/calculate.cult), `if` arms and nested `{ ... }` expressions are
 [blocks](SPEC.md#blocks-and-lexical-scope). Each needs a result and allows
 only typed, immutable `const` declarations before it. Parameters share the
 function body's scope. A child block can shadow an outer name. The new binding
@@ -120,7 +136,7 @@ prints `6` and then `5`:
 
 ```cult
 const x: int32 = int32(5);
-func main() -> unit {
+func main() -> unit effects(console) {
     whisper({ const x: int32 = x + int32(1); x });
     whisper(x);
 }
@@ -158,6 +174,8 @@ target/debug/cult build examples/relics.cult
 node examples/run.mjs examples/relics.wasm
 target/debug/cult build examples/closures.cult
 node examples/run.mjs examples/closures.wasm
+target/debug/cult build examples/effects.cult
+node examples/run.mjs examples/effects.wasm
 ```
 
 [hello.cult](examples/hello.cult) prints `12` (**75 bytes** of Wasm).
@@ -167,6 +185,7 @@ node examples/run.mjs examples/closures.wasm
 `relics.cult` prints `5` (**158 bytes**). Change `choose(true)` to
 `choose(false)` to print `-1`.
 `closures.cult` prints `42` (**128 bytes**).
+`effects.cult` prints `42` (**142 bytes**).
 `typed.cult` prints the following (**135 bytes**). Adding one to the largest
 `int64` wraps to the smallest `int64`.
 
@@ -175,13 +194,13 @@ node examples/run.mjs examples/closures.wasm
 true
 ```
 
-The six scalar examples and `relics.cult` retain their exact Wasm bytes.
+All eight earlier examples retain their exact Wasm bytes after adding annotations.
 
 | Command | Effect |
 | --- | --- |
 | `cult check <file>` | Check the source without writing any files. |
 | `cult build <file> [-o path]` | Check and emit a binary. The default path replaces the source extension with `.wasm`. |
-| `cult fix <file>` | Remove unused constants and pure functions in place and recheck before saving. |
+| `cult fix <file>` | Remove eligible unused declarations in place and recheck before saving. |
 
 Success exits with `0`, compiler or file errors with `1`, and incorrect command
 syntax with `2`. A failed build leaves any previous output intact. The CLI writes
@@ -189,7 +208,7 @@ to a temporary file beside the destination and renames it on success.
 
 ## Diagnostics and fixes
 
-For `func main() -> unit { whisper(int32(1)); }` followed by an unused declaration, the compiler reports:
+For `func main() -> unit effects(console) { whisper(int32(1)); }` followed by an unused declaration, the compiler reports:
 
 ```text
 error[E0001]: unused constant `limit`
@@ -229,7 +248,7 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0022 | Missing `->` return annotation |
 | E0023 | Body differs from declared return type |
 | E0024 | Direct call on a constant, parameter or computed value |
-| E0025 | `unit` or `main` used as a function relic, or a function relic sent to `whisper` |
+| E0025 | `main` used as a function relic, or a function relic sent to `whisper` |
 | E0026 | Retired: functions can read earlier global constants |
 | E0027, E0028 | Retired: parameters and arguments were previously unsupported |
 | E0029 | Missing `: type` annotation on a parameter |
@@ -243,7 +262,7 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0037 | Direct call to `main` |
 | E0038 | Top-level executable statement |
 | E0039 | `unit` used outside a return annotation |
-| E0040 | Statement or unit call in a pure expression |
+| E0040 | Statement or unit call in a value expression |
 | E0041 | Invalid statement or trailing value in a unit body |
 | E0042 | Discarded call result |
 | E0043 | Impure global initializer |
@@ -254,11 +273,16 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0048 | Outer binding requires an explicit capture |
 | E0049 | Capture type differs from the outer binding |
 | E0050 | Unused capture |
+| E0051 | Missing effect declaration |
+| E0052 | Unknown effect |
+| E0053 | Duplicate effect |
+| E0054 | Operation requires an undeclared effect |
 
-`cult fix` removes unused pure functions and constants together (E0021 and E0001),
+`cult fix` removes unused pure value functions and constants with pure initializers (E0021 and E0001),
 including chains of unused locals. It preserves statements reachable from
 `main` and their dependencies, including referenced functions, arguments and both branches of an `if`.
-An unused unit helper requires manual review and blocks edits. Locals and parameters
+An unused unit or console helper blocks edits. So does an unused initializer
+that might call a console function, even in an unselected branch. Locals and parameters
 must contribute to the function result or a statement even in unused functions. A parameter
 read only by a dead local is unused and blocks all edits. Update the body
 or change the signature and calls manually. Each closure's own captures,
@@ -274,12 +298,13 @@ unused capture blocks edits; `cult fix` never rewrites a capture list.
 | [lexer](src/lexer.rs) | Recognize tokens and record their positions. |
 | [parser](src/parser.rs) | Build the statement and expression tree and check signed literal bounds. |
 | [types](src/types.rs) | Define types, literals, function signatures and operator rules. |
-| [analysis](src/analysis.rs) | Resolve names, check types and usage, and produce typed stack operations. |
+| [analysis](src/analysis.rs) | Resolve names, check types, effects and usage, and produce typed stack operations. |
 | [eval](src/eval.rs) | Evaluate global initializers with bounded work and call depth. |
 | [codegen](src/codegen.rs) | Encode the Wasm binary sections and instructions directly in Rust. |
 | [fix](src/fix.rs) | Apply safe declaration deletions using their original spans. |
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
 
+Effects are checked statically and erased from Wasm signatures.
 The encoder emits `call` for direct calls and typed `call_indirect` for
 `invoke`. Plain function relics are `i32` indices into a private `funcref`
 table. Closures carry that index followed by inline capture values. Their
@@ -316,8 +341,8 @@ modules, inspect imports and exports, verify silent instantiation and compare tw
 ## Later
 
 [BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and the roadmap.
-Noncapturing function relics and explicit by-value closures are implemented.
-Typed effects, general exports and imports,
+Function relics, explicit by-value closures and typed console effects are implemented.
+General exports and imports
 and mutation remain future work. Typed errors today are
 compiler diagnostics. For future Cult
 programs, a `Result`-like sum type
