@@ -20,15 +20,15 @@ const module = await WebAssembly.compile(bytes);
 const callbacks = process.argv[3] === "--callbacks";
 assert.deepEqual(
   WebAssembly.Module.imports(module),
-  process.argv.slice(callbacks ? 4 : 3).map((name) => ({ module: "env", name, kind: "function" })),
+  process.argv.slice(callbacks ? 4 : 3).map((name) => ({ module: "cult_console_v1", name, kind: "function" })),
 );
 const names = callbacks ? ["start", "next", "on_click", "Choose", "main"] : ["start"];
 assert.deepEqual(WebAssembly.Module.exports(module), names.map(name => ({ name, kind: "function" })));
 
 const output = [];
 const instance = await WebAssembly.instantiate(module, {
-  env: {
-    whisper(value) {
+  cult_console_v1: {
+    whisper_int32(value) {
       assert.equal(typeof value, "number");
       output.push(value);
     },

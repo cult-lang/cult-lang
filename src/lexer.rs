@@ -6,7 +6,7 @@ use crate::types::Operator;
 pub enum Kind<'a> {
     Const,
     Expose,
-    Whisper,
+    Require,
     Invoke,
     Closure,
     Unit,
@@ -56,7 +56,7 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
             }
             '<' => Kind::Compare(Operator::Lt),
             '>' => Kind::Compare(Operator::Gt),
-            '=' | '+' | '-' | '(' | ')' | ';' | ':' | ',' | '{' | '}' => Kind::Symbol(c),
+            '=' | '+' | '-' | '(' | ')' | ';' | ':' | ',' | '{' | '}' | '.' => Kind::Symbol(c),
             'a'..='z' | 'A'..='Z' | '_' | '0'..='9' => {
                 while chars
                     .next_if(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
@@ -74,7 +74,13 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                             error: Error::ReservedExport,
                         });
                     }
-                    "whisper" => Kind::Whisper,
+                    "import" => {
+                        return Err(Diagnostic {
+                            span,
+                            error: Error::ReservedImport,
+                        });
+                    }
+                    "require" => Kind::Require,
                     "invoke" => Kind::Invoke,
                     "closure" => Kind::Closure,
                     "unit" => Kind::Unit,
@@ -118,6 +124,25 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
 mod tests {
     use super::*;
     use Kind::*;
+
+    #[test]
+    fn require_is_reserved_and_host_paths_are_plain_names() {
+        let tokens = lex("require whisper from console_v1.output require2").unwrap();
+        assert_eq!(
+            tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            [
+                Require,
+                Name("whisper"),
+                Name("from"),
+                Name("console_v1"),
+                Symbol('.'),
+                Name("output"),
+                Name("require2"),
+                Eof
+            ]
+        );
+        assert_eq!(lex("import").unwrap_err().error, Error::ReservedImport);
+    }
 
     #[test]
     fn effect_names_are_contextual() {
@@ -201,7 +226,7 @@ mod tests {
                 Name("console"),
                 Symbol(')'),
                 Symbol('{'),
-                Whisper,
+                Name("whisper"),
                 Symbol('('),
                 Name("_a2"),
                 Symbol('-'),

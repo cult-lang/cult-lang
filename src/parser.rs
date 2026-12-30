@@ -41,6 +41,15 @@ pub struct Closure<'a> {
 #[derive(Debug)]
 pub enum Item<'a> {
     Const(Constant<'a>),
+    Require {
+        name: Name<'a>,
+        params: Vec<Parameter<'a>>,
+        result: Option<Type>,
+        effects: Effects,
+        module: Name<'a>,
+        field: Name<'a>,
+        span: Span,
+    },
     Function {
         exposed: bool,
         name: Name<'a>,
@@ -60,7 +69,6 @@ pub enum FunctionBody<'a> {
 #[derive(Debug)]
 pub enum Statement<'a> {
     Const(Constant<'a>),
-    Whisper(Span, Expr<'a>),
     Call(Name<'a>, Vec<Expr<'a>>),
 }
 
@@ -348,17 +356,26 @@ impl<'a> Parser<'_, 'a> {
                 diagnostic
             }),
             // `func` remains a valid name in existing constant declarations.
-            Kind::Expose | Kind::Name("func") => {
+            Kind::Require | Kind::Expose | Kind::Name("func") => {
                 let first = self.advance();
                 let start = first.span.start;
                 let exposed = first.kind == Kind::Expose;
-                if exposed {
+                let required = first.kind == Kind::Require;
+                if exposed || required {
                     if self.peek().kind != Kind::Name("func") {
-                        return Err(self.error(Error::ExpectedExposeFunc));
+                        return Err(self.error(if required {
+                            Error::ExpectedRequireFunc
+                        } else {
+                            Error::ExpectedExposeFunc
+                        }));
                     }
                     self.advance();
                 }
-                let name = self.name()?;
+                let name = if required {
+                    self.binding_name()?
+                } else {
+                    self.name()?
+                };
                 if name.text == "start" && !exposed {
                     return Err(Diagnostic {
                         span: name.span,
@@ -368,6 +385,26 @@ impl<'a> Parser<'_, 'a> {
                 self.expect('(')?;
                 let (params, _) = self.list(Self::parameter)?;
                 self.arrow()?;
+                if required {
+                    let (result, effects) = self.result(0)?;
+                    if self.peek().kind != Kind::Name("from") {
+                        return Err(self.error(Error::ExpectedFrom));
+                    }
+                    self.advance();
+                    let module = self.name()?;
+                    self.expect('.')?;
+                    let field = self.name()?;
+                    let end = self.expect(';')?.end;
+                    return Ok(Item::Require {
+                        name,
+                        params,
+                        result,
+                        effects,
+                        module,
+                        field,
+                        span: Span { start, end },
+                    });
+                }
                 let unit = self.peek().kind == Kind::Unit;
                 if name.text == "start" && (!params.is_empty() || !unit) {
                     return Err(Diagnostic {
@@ -385,7 +422,7 @@ impl<'a> Parser<'_, 'a> {
                     span: Span { start, end },
                 })
             }
-            Kind::Whisper | Kind::Invoke => Err(self.error(Error::TopLevelStatement)),
+            Kind::Invoke => Err(self.error(Error::TopLevelStatement)),
             Kind::Name(_) if self.tokens[1].kind == Kind::Symbol('(') => {
                 Err(self.error(Error::TopLevelStatement))
             }
@@ -418,14 +455,6 @@ impl<'a> Parser<'_, 'a> {
     fn statement(&mut self, depth: usize) -> Result<Statement<'a>, Diagnostic> {
         match self.peek().kind {
             Kind::Const => Ok(Statement::Const(self.constant(depth)?)),
-            Kind::Whisper => {
-                let span = self.advance().span;
-                self.expect('(')?;
-                let value = self.expression(depth)?;
-                self.expect(')')?;
-                self.expect(';')?;
-                Ok(Statement::Whisper(span, value))
-            }
             Kind::Name(_) | Kind::Invoke if self.tokens[1].kind == Kind::Symbol('(') => {
                 let name = self.callee()?;
                 self.advance();
@@ -528,7 +557,6 @@ impl<'a> Parser<'_, 'a> {
         let mut span = token.span;
         let kind = match token.kind {
             Kind::Unit => return Err(self.error(Error::UnitType)),
-            Kind::Whisper => return Err(self.error(Error::StatementInExpression)),
             Kind::Integer(_) => return Err(self.error(Error::BareInteger)),
             Kind::BoolType => return Err(self.error(Error::ExpectedBoolLiteral)),
             Kind::Int32 | Kind::Int64 => {
@@ -650,6 +678,65 @@ mod tests {
         format!("expose func start()->unit effects(console){{{statements}}}")
     }
 
+    #[test]
+    fn requirement_keeps_source_signature_path_and_deletion_span() {
+        let source =
+            "  require func whisper(a:bool,b:int64)->int32 effects() from device_v2 . read; ";
+        let ast = parse(&lex(source).unwrap()).unwrap();
+        let [
+            Item::Require {
+                name,
+                params,
+                result,
+                effects,
+                module,
+                field,
+                span,
+            },
+        ] = ast.as_slice()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (name.text, module.text, field.text),
+            ("whisper", "device_v2", "read")
+        );
+        assert_eq!(params[0].ty, Type::Bool);
+        assert_eq!(params[1].ty, Type::Int64);
+        assert_eq!(*result, Some(Type::Int32));
+        assert_eq!(*effects, Effects::Empty);
+        assert_eq!(&source[span.start..span.end], source.trim());
+    }
+
+    #[test]
+    fn requirements_need_an_explicit_signature_and_path() {
+        for (tail, error) in [
+            ("other", Error::ExpectedRequireFunc),
+            ("func start()", Error::ReservedStart),
+            ("func f(n)", Error::MissingParameterType),
+            ("func f()", Error::MissingReturnType),
+            ("func f()->unit from a.b;", Error::MissingEffects),
+            ("func f()->unit effects() {}", Error::ExpectedFrom),
+            (
+                "func f()->unit effects() from a;",
+                Error::ExpectedSymbol('.'),
+            ),
+            ("func f()->unit effects() from a.;", Error::ExpectedName),
+            (
+                "func f()->unit effects() from a.b",
+                Error::ExpectedSymbol(';'),
+            ),
+        ] {
+            let source = format!("require {tail}");
+            assert_eq!(parse(&lex(&source).unwrap()).unwrap_err().error, error);
+        }
+        let source = unit("require func f()->unit effects() from a.b;");
+        assert_eq!(
+            parse(&lex(&source).unwrap()).unwrap_err().error,
+            Error::ExpectedUnitStatement
+        );
+    }
+
     fn single_output<'a>(item: &'a Item<'a>) -> &'a Expr<'a> {
         let Item::Function {
             body: FunctionBody::Unit(statements),
@@ -658,10 +745,10 @@ mod tests {
         else {
             panic!()
         };
-        let [Statement::Whisper(_, expr)] = statements.as_slice() else {
+        let [Statement::Call(_, args)] = statements.as_slice() else {
             panic!()
         };
-        expr
+        &args[0]
     }
 
     #[test]
@@ -859,7 +946,7 @@ mod tests {
             ),
             (
                 "expose func start()->unit effects(whisper){}",
-                Error::ExpectedEffect,
+                Error::UnknownEffect("whisper".into()),
                 "whisper",
             ),
             (
@@ -896,9 +983,11 @@ mod tests {
             }
         }
         let source = format!(
-            "func id(b:bool)->bool effects(){{b}} expose func start()->unit effects(console){{whisper({}true{});}}",
-            "invoke(id,".repeat(64),
-            ")".repeat(64)
+            "func id(b:bool)->bool effects(){{b}}
+             require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
+             expose func start()->unit effects(console){{whisper({}true{});}}",
+            "invoke(id,".repeat(63),
+            ")".repeat(63)
         );
         crate::check(&source).unwrap();
         let source = source.replace("true", "invoke(id,true)");
@@ -942,7 +1031,7 @@ mod tests {
         let [
             Statement::Call(print, args),
             Statement::Const(n),
-            Statement::Whisper(_, value),
+            Statement::Call(_, values),
             Statement::Call(finish, empty),
         ] = statements.as_slice()
         else {
@@ -951,7 +1040,7 @@ mod tests {
         assert_eq!(&source[print.span.start..print.span.end], "print");
         assert_eq!(&source[args[0].span.start..args[0].span.end], "true");
         assert_eq!(&source[n.span.start..n.span.end], "const n:int32=int32(2);");
-        assert_eq!(&source[value.span.start..value.span.end], "n");
+        assert_eq!(&source[values[0].span.start..values[0].span.end], "n");
         assert_eq!(finish.text, "finish");
         assert!(empty.is_empty());
     }
@@ -1003,10 +1092,6 @@ mod tests {
             ),
             (
                 "expose func start()->unit effects(console){whisper({print(); true});}",
-                Error::StatementInExpression,
-            ),
-            (
-                "expose func start()->unit effects(console){const a:bool=whisper(true);}",
                 Error::StatementInExpression,
             ),
             (
@@ -1081,7 +1166,7 @@ mod tests {
             (
                 "const x:bool=true; whisper(x); x",
                 Error::StatementInExpression,
-                "whisper",
+                ";",
             ),
             (
                 "func g()->bool effects(){true} g()",
@@ -1332,10 +1417,10 @@ mod tests {
     fn syntax_errors_point_to_the_unexpected_token() {
         for (source, start, end, error) in [
             ("x = true;", 0, 1, Error::ExpectedStatement),
-            ("const whisper: bool=true;", 6, 13, Error::ExpectedName),
+            ("const require: bool=true;", 6, 13, Error::ExpectedName),
             ("const x: bool true;", 14, 18, Error::ExpectedSymbol('=')),
             ("whisper(int32(1)+);", 17, 18, Error::ExpectedOperand),
-            ("whisper((true);", 14, 15, Error::ExpectedSymbol(')')),
+            ("whisper((true);", 14, 15, Error::ExpectedSeparator),
             ("const x = true;", 8, 9, Error::MissingAnnotation),
             ("const x: = true;", 9, 10, Error::ExpectedType),
             ("const x: int16 = int32(1);", 9, 14, Error::ExpectedType),
@@ -1488,11 +1573,14 @@ mod tests {
                     close.repeat(n)
                 ))
             };
-            crate::check(&nested(64)).unwrap();
+            crate::check(&format!(
+                "require func whisper(b:bool)->unit effects(console) from cult_console_v1.whisper_bool; {}",
+                nested(63)
+            )).unwrap();
             for source in [
-                nested(65),
+                nested(64),
                 nested(10_000),
-                nested(64).replace("true", "(true)"),
+                nested(63).replace("true", "(true)"),
             ] {
                 let error = parse(&lex(&source).unwrap()).unwrap_err();
                 assert_eq!(error.error, Error::TooDeep);
@@ -1510,11 +1598,14 @@ mod tests {
                 ")".repeat(n)
             )
         };
-        crate::check(&nested(64)).unwrap();
+        crate::check(&format!(
+            "require func whisper(b:bool)->unit effects(console) from cult_console_v1.whisper_bool; {}",
+            nested(63)
+        )).unwrap();
         for source in [
-            nested(65),
+            nested(64),
             nested(10_000),
-            nested(64).replace("true", "(true)"),
+            nested(63).replace("true", "(true)"),
         ] {
             assert_eq!(
                 parse(&lex(&source).unwrap()).unwrap_err().error,
@@ -1535,6 +1626,6 @@ mod tests {
             Error::TooDeep
         );
         let flat = unit(&format!("whisper(int32(0){});", "+int32(1)".repeat(10_000)));
-        crate::check(&flat).unwrap();
+        crate::check(&format!("require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; {flat}")).unwrap();
     }
 }

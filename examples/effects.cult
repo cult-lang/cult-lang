@@ -1,3 +1,5 @@
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
 func show(n: int32) -> unit effects(console) { whisper(n); }
 
 func bind(output: func(int32) -> unit effects(console), n: int32)

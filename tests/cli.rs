@@ -2,6 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{self, Command};
 
+mod hosts;
+
 struct Case(PathBuf);
 
 impl Case {
@@ -9,7 +11,7 @@ impl Case {
         let name = format!(
             "{}-{}",
             process::id(),
-            std::thread::current().name().unwrap()
+            std::thread::current().name().unwrap().replace("::", "-")
         );
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir(&dir).unwrap();
@@ -48,6 +50,13 @@ impl Case {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
+        // Compare both shipping adapters against the independent ABI checks.
+        for host in hosts::HOSTS {
+            hosts::assert_output(
+                hosts::adapter(host).arg(self.0.join("main.wasm")),
+                &result.stdout,
+            );
+        }
         String::from_utf8(result.stdout).unwrap()
     }
 }
@@ -70,7 +79,7 @@ fn explicit_exports_run_independently_and_survive_fix() {
     assert_eq!(case.source(), source);
     case.cult(&["check", "main.cult"], 0);
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(&["--callbacks", "whisper"]), "42\n");
+    assert_eq!(case.execute(&["--callbacks", "whisper_int32"]), "42\n");
 }
 
 #[test]
@@ -152,7 +161,7 @@ fn export_errors_are_actionable_and_block_edits() {
 
 #[test]
 fn console_relics_and_captured_unit_closures_only_run_when_invoked() {
-    let case = Case::new("func show(n:int32)->unit effects(console){whisper(n);}
+    let case = Case::new("require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; func show(n:int32)->unit effects(console){whisper(n);}
         func other(n:int32)->unit effects(console){whisper(-n);}
         func pass(f:func(int32)->unit effects(console))->func(int32)->unit effects(console) effects(){f}
         const output:func(int32)->unit effects(console)=pass(if true{show}else{other});
@@ -167,7 +176,7 @@ fn console_relics_and_captured_unit_closures_only_run_when_invoked() {
         }");
     case.cult(&["build", "main.cult"], 0);
     let bytes = fs::read(case.0.join("main.wasm")).unwrap();
-    assert_eq!(case.execute(&["whisper"]), "12\n30\n");
+    assert_eq!(case.execute(&["whisper_int32"]), "12\n30\n");
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(bytes, fs::read(case.0.join("main.wasm")).unwrap());
 }
@@ -182,12 +191,12 @@ fn effect_diagnostics_prevent_cli_edits() {
             "E0053",
         ),
         (
-            "expose func start()->unit effects(){whisper(true);}",
+            "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(){whisper(true);}",
             "E0054",
         ),
         (
             "func f()->bool effects(console){true}
-          expose func start()->unit effects(console){const x:bool=invoke(f);whisper(f());}",
+          require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){const x:bool=invoke(f);whisper(f());}",
             "E0001",
         ),
     ] {
@@ -203,56 +212,56 @@ fn examples_are_compact_deterministic_and_executable() {
     for (source, size, imports, expected) in [
         (
             include_str!("../examples/hello.cult"),
-            76,
-            &["whisper"][..],
+            94,
+            &["whisper_int32"][..],
             "12\n",
         ),
         (
             include_str!("../examples/effects.cult"),
-            143,
-            &["whisper"],
+            161,
+            &["whisper_int32"],
             "42\n",
         ),
         (
             include_str!("../examples/typed.cult"),
-            136,
+            160,
             &["whisper_int64", "whisper_bool"],
             "-9223372036854775808\ntrue\n",
         ),
         (
             include_str!("../examples/answer.cult"),
-            70,
-            &["whisper"],
+            88,
+            &["whisper_int32"],
             "42\n",
         ),
         (
             include_str!("../examples/add.cult"),
-            79,
-            &["whisper"],
+            97,
+            &["whisper_int32"],
             "30\n",
         ),
         (
             include_str!("../examples/calculate.cult"),
-            88,
-            &["whisper"],
+            106,
+            &["whisper_int32"],
             "40\n",
         ),
         (
             include_str!("../examples/offset.cult"),
-            88,
-            &["whisper"],
+            106,
+            &["whisper_int32"],
             "40\n",
         ),
         (
             include_str!("../examples/relics.cult"),
-            159,
-            &["whisper"],
+            177,
+            &["whisper_int32"],
             "5\n",
         ),
         (
             include_str!("../examples/closures.cult"),
-            129,
-            &["whisper"],
+            147,
+            &["whisper_int32"],
             "42\n",
         ),
         (
@@ -262,16 +271,19 @@ fn examples_are_compact_deterministic_and_executable() {
              func compute() -> int64 effects() {
                  if ready() { if false { -wide() } else { wide() + int64(2) } } else { int64(0) }
              }
+             require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+             require func whisper_bool(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
+             require func whisper64(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
              expose func start() -> unit effects(console) {
                  const n: int32 = small() + small();
                  whisper(n);
                  const result: int64 = compute();
-                 whisper(ready());
-                 whisper(result);
+                 whisper_bool(ready());
+                 whisper64(result);
                  whisper(-small());
              }",
-            197,
-            &["whisper", "whisper_bool", "whisper_int64"],
+            239,
+            &["whisper_int32", "whisper_bool", "whisper_int64"],
             "42\ntrue\n9007199254740995\n-21\n",
         ),
     ] {
@@ -295,7 +307,7 @@ fn closure_instances_escape_pass_through_if_and_compose_in_node() {
          }
          func pick(a:closure(int32)func(int32)->int32 effects(),b:closure(int32)func(int32)->int32 effects(),flag:bool)
              ->closure(int32)func(int32)->int32 effects() effects(){if flag{a}else{b}}
-         func show(f:closure(int32)func(int32)->int32 effects(),n:int32)->unit effects(console){whisper(invoke(f,n));}
+         require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; func show(f:closure(int32)func(int32)->int32 effects(),n:int32)->unit effects(console){whisper(invoke(f,n));}
          expose func start()->unit effects(console){
              const a:closure(int32)func(int32)->int32 effects()=add(int32(10));
              const b:closure(int32)func(int32)->int32 effects()=invoke(add,int32(20));
@@ -308,7 +320,7 @@ fn closure_instances_escape_pass_through_if_and_compose_in_node() {
          }",
     );
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(&["whisper"]), "32\n33\n37\n10\n");
+    assert_eq!(case.execute(&["whisper_int32"]), "32\n33\n37\n10\n");
 }
 
 #[test]
@@ -333,7 +345,7 @@ fn mixed_closure_globals_and_function_captures_fold_and_execute_identically() {
              invoke(copy,k)+bias
          }
          const folded:int64=invoke(use_it,g,int32(5),int64(2));
-         expose func start()->unit effects(console){
+         require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){
              whisper(folded);
              whisper(invoke(use_it,g,int32(5),int64(2)));
              whisper(use_it(g,int32(9),int64(0)));
@@ -366,7 +378,7 @@ fn lifted_nested_bodies_and_global_blocks_keep_function_indices_and_scopes() {
              invoke(factory(int32(7),plus),int32(4));
          const answer:int32=invoke(inner);
          func later()->int32 effects(){invoke(invoke(invoke(factory,int32(2),plus),int32(3)))}
-         expose func start()->unit effects(console){
+         require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){
              whisper(answer);whisper(invoke(inner));whisper(later());
              const func:int32=int32(6);
              whisper(invoke(closure(func:int32)func(c:closure(int32)func()->int32 effects(),n:int32)->int32 effects(){
@@ -375,12 +387,14 @@ fn lifted_nested_bodies_and_global_blocks_keep_function_indices_and_scopes() {
          }",
     );
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(&["whisper"]), "42\n42\n36\n37\n");
+    assert_eq!(case.execute(&["whisper_int32"]), "42\n42\n36\n37\n");
 }
 
 #[test]
 fn closure_blocks_results_hidden_parameters_and_slots_cross_127() {
-    let mut src = String::from("expose func start()->unit effects(console){\n");
+    let mut src = String::from(
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){\n",
+    );
     let mut expected = String::new();
     let mut names = vec![];
     let mut captures = vec![];
@@ -407,7 +421,7 @@ fn closure_blocks_results_hidden_parameters_and_slots_cross_127() {
     let bytes = fs::read(case.0.join("main.wasm")).unwrap();
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(bytes, fs::read(case.0.join("main.wasm")).unwrap());
-    assert_eq!(case.execute(&["whisper"]), expected);
+    assert_eq!(case.execute(&["whisper_int32"]), expected);
 }
 
 #[test]
@@ -415,13 +429,13 @@ fn invalid_closures_preserve_source_and_existing_output() {
     let prefix = "const unused:bool=true;
         func take(c:closure(bool)func()->bool effects())->bool effects(){invoke(c)}
         const global:closure(bool)func()->bool effects()={const b:bool=false;closure(b:bool)func()->bool effects(){b}};
-        expose func start()->unit effects(console){
+        require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){
             const x:int32=int32(1); const b:bool=true;
             const f:closure(int32)func()->bool effects()=closure(x:int32)func()->bool effects(){x==int32(1)};";
     for (tail, code, part) in [
         ("whisper(global());", "E0024", "invoke(target"),
         ("whisper(f());", "E0024", "invoke(target"),
-        ("whisper(f);", "E0025", "whisper"),
+        ("whisper(f);", "E0032", "whisper"),
         ("whisper(f==f);", "E0046", "operators"),
         ("whisper(invoke(f,true));", "E0031", "expected 0"),
         ("invoke(f);", "E0042", "discard"),
@@ -502,6 +516,8 @@ fn callable_parameters_results_globals_and_nested_targets_execute_in_node() {
          func yes()->bool effects(){true}
          const selected:func(int64,int64)->int64 effects()=invoke(invoke(relay,choose),false);
          const folded:int64=invoke(selected,int64(50),int64(8));
+         require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
+         require func whisper_bool(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
          func show(f:func(int64,int64)->int64 effects(),flag:bool)->unit effects(console){
              const wide:int64=folded;
              const local:func(int64,int64)->int64 effects()=invoke(invoke(relay,choose),flag);
@@ -512,7 +528,7 @@ fn callable_parameters_results_globals_and_nested_targets_execute_in_node() {
          expose func start()->unit effects(console){
              show(selected,invoke(yes));
              show(choose(true),false);
-             whisper(invoke(yes));
+             whisper_bool(invoke(yes));
              whisper(invoke(selected,int64(1),folded));
          }",
     );
@@ -529,7 +545,7 @@ fn compile_time_invocation_can_be_the_only_use_of_a_helper() {
         "func yes()->bool effects(){true}
          func run(f:func()->bool effects())->bool effects(){invoke(f)}
          const ok:bool=run(yes);
-         expose func start()->unit effects(console){whisper(ok);}",
+         require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(ok);}",
     );
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_bool"]), "true\n");
@@ -551,7 +567,7 @@ fn global_indirect_calls_count_toward_both_evaluation_limits() {
             ));
         }
         source.push_str(&format!(
-            "const result:int32=invoke(f{depth});\nexpose func start()->unit effects(console){{whisper(result);}}"
+            "const result:int32=invoke(f{depth});\nrequire func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){{whisper(result);}}"
         ));
         let case = Case::new(&source);
         for cmd in ["check", "build", "fix"] {
@@ -566,7 +582,9 @@ fn global_indirect_calls_count_toward_both_evaluation_limits() {
 #[test]
 fn multibyte_table_slots_function_type_and_scratch_indices_are_deterministic() {
     let mut functions = String::new();
-    let mut start = String::from("expose func start()->unit effects(console){\n");
+    let mut start = String::from(
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){\n",
+    );
     let mut expected = String::new();
     let mut params = Vec::new();
     let mut args = Vec::new();
@@ -588,7 +606,7 @@ fn multibyte_table_slots_function_type_and_scratch_indices_are_deterministic() {
     let bytes = fs::read(case.0.join("main.wasm")).unwrap();
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(bytes, fs::read(case.0.join("main.wasm")).unwrap());
-    assert_eq!(case.execute(&["whisper"]), expected);
+    assert_eq!(case.execute(&["whisper_int32"]), expected);
 }
 
 #[test]
@@ -597,7 +615,7 @@ fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
                   func b(x:bool)->bool effects(){x}
                   func n(x:int32)->int32 effects(){x}
                   func get()->func(bool)->bool effects() effects(){b}
-                  func show()->unit effects(console){whisper(true);}
+                  require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; func show()->unit effects(console){whisper(true);}
                   const f:func(bool)->bool effects()=b;\n";
     for (body, code, message) in [
         ("whisper(f(true));", "E0024", "invoke(target"),
@@ -652,7 +670,7 @@ fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
             "func() -> unit effects(console)",
         ),
         ("whisper(invoke(start));", "E0025", "entry function `start`"),
-        ("whisper(f);", "E0025", "cannot output"),
+        ("whisper(f);", "E0032", "argument 1"),
         ("whisper(b==f);", "E0046", "operators"),
         ("invoke(f,true);", "E0042", "discard"),
         ("const x=get();", "E0009", "annotation"),
@@ -677,7 +695,7 @@ fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
 fn fix_follows_live_callable_results_arguments_and_branches() {
     let live = "func yes()->bool effects(){true}\nfunc no()->bool effects(){false}\n\
                 func choose(b:bool)->func()->bool effects() effects(){if b{yes}else{no}}\n\
-                func show(f:func()->bool effects())->unit effects(console){whisper(invoke(f));}\n";
+                require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; func show(f:func()->bool effects())->unit effects(console){whisper(invoke(f));}\n";
     let dead = "func old()->bool effects(){false}\nconst gone:func()->bool effects()=old;\n";
     let case = Case::new(&format!(
         "{live}{dead}expose func start()->unit effects(console){{const x:func()->bool effects()=gone;show(choose(true));}}"
@@ -703,24 +721,27 @@ fn global_evaluation_and_interleaved_unit_calls_are_deterministic() {
          const max:int64=int64(-9223372036854775808)-int64(1);
          const wrapped:int64=max+int64(1);
          const flag:bool=if min<int32(0) {wrapped<max} else {false};
+         require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+         require func whisper64(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
+         require func whisper_bool(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
          func show(x:int32)->unit effects(console){
              whisper(x);
              const offset:int32=offset+int32(1);
              whisper(add(offset,x));
          }
          func output(v:int64)->unit effects(console){
-             whisper(v);
+             whisper64(v);
              const n:int32={const result:int32=result+int32(1);result};
              show(n);
-             whisper(flag);
+             whisper_bool(flag);
          }
          expose func start()->unit effects(console){
-             whisper(flag!=true);
+             whisper_bool(flag!=true);
              output(if flag{wrapped}else{max});
              const x:int32=add(int32(10),int32(20));
              whisper(x);
              show(min);
-             whisper(max);
+             whisper64(max);
          }",
     );
     case.cult(&["build", "main.cult"], 0);
@@ -728,7 +749,7 @@ fn global_evaluation_and_interleaved_unit_calls_are_deterministic() {
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(fs::read(case.0.join("main.wasm")).unwrap(), bytes);
     assert_eq!(
-        case.execute(&["whisper", "whisper_int64", "whisper_bool"]),
+        case.execute(&["whisper_int32", "whisper_int64", "whisper_bool"]),
         "false\n-9223372036854775808\n41\n62\ntrue\n40\n-2147483648\n-2147483627\n9223372036854775807\n"
     );
 }
@@ -803,7 +824,7 @@ fn entry_and_purity_errors_preserve_source_and_output() {
             "unit=",
         ),
         (
-            "func f()->unit effects(console){} expose func start()->unit effects(console){whisper(f());}",
+            "func f()->unit effects(console){} require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(f());}",
             "E0040",
             "f(",
         ),
@@ -818,17 +839,17 @@ fn entry_and_purity_errors_preserve_source_and_output() {
             "f(",
         ),
         (
-            "func f()->unit effects(console){whisper(true);} const x:bool=if false{f()}else{true}; expose func start()->unit effects(console){whisper(x);}",
+            "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; func f()->unit effects(console){whisper(true);} const x:bool=if false{f()}else{true}; expose func start()->unit effects(console){whisper(x);}",
             "E0043",
             "f(",
         ),
         (
-            "const x:bool={whisper(false);true}; expose func start()->unit effects(console){}",
+            "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; const x:bool=whisper(false); expose func start()->unit effects(console){}",
             "E0043",
             "whisper",
         ),
         (
-            "func unused()->unit effects(console){whisper(true);} expose func start()->unit effects(console){}",
+            "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; func unused()->unit effects(console){whisper(true);} expose func start()->unit effects(console){whisper(false);}",
             "E0021",
             "unused",
         ),
@@ -861,7 +882,7 @@ fn global_call_depth_is_checked_before_build_or_fix() {
         declarations.push_str(&format!("func f{i}()->bool effects(){{f{}()}}\n", i - 1));
     }
     let source = format!(
-        "{declarations}const ok:bool=f65();\nexpose func start()->unit effects(console){{whisper(ok);}}"
+        "{declarations}const ok:bool=f65();\nrequire func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{whisper(ok);}}"
     );
     let case = Case::new(&source);
     for cmd in ["check", "build", "fix"] {
@@ -881,7 +902,7 @@ fn global_call_depth_is_checked_before_build_or_fix() {
     }
     // A 64-deep initializer is valid; the runtime can still call f65.
     let valid = format!(
-        "{declarations}const ok:bool=f64();\nexpose func start()->unit effects(console){{whisper(ok==f65());}}"
+        "{declarations}const ok:bool=f64();\nrequire func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{whisper(ok==f65());}}"
     );
     fs::write(case.0.join("main.cult"), valid).unwrap();
     case.cult(&["build", "main.cult"], 0);
@@ -892,7 +913,7 @@ fn global_call_depth_is_checked_before_build_or_fix() {
 fn fix_keeps_unit_statements_and_live_arguments_byte_for_byte() {
     let source = concat!(
         "const step:int32=int32(1);\r\n",
-        "func show(x:int32)->unit effects(console){\r\n",
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; func show(x:int32)->unit effects(console){\r\n",
         "\twhisper(x); const old:int32={const inner:int32=step;inner};\twhisper(x+step);\r\n",
         "}\r\n",
         "expose func start()->unit effects(console){show(step);const gone:bool=true;show(step+step);}\r\n",
@@ -904,7 +925,7 @@ fn fix_keeps_unit_statements_and_live_arguments_byte_for_byte() {
             case.source(),
             concat!(
                 "const step:int32=int32(1);\r\n",
-                "func show(x:int32)->unit effects(console){\r\n",
+                "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; func show(x:int32)->unit effects(console){\r\n",
                 "\twhisper(x); \twhisper(x+step);\r\n",
                 "}\r\n",
                 "expose func start()->unit effects(console){show(step);show(step+step);}\r\n",
@@ -912,7 +933,7 @@ fn fix_keeps_unit_statements_and_live_arguments_byte_for_byte() {
         );
     }
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(&["whisper"]), "1\n2\n2\n3\n");
+    assert_eq!(case.execute(&["whisper_int32"]), "1\n2\n2\n3\n");
 }
 
 #[test]
@@ -932,18 +953,21 @@ fn mixed_function_locals_and_nested_shadows_execute_in_lexical_scope() {
                  x-value
              }
          }
+         require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+         require func whisper64(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
+         require func whisper_bool(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
          expose func start()->unit effects(console){
          const result:int32={const value:int32=bump(value); value+int32(10)};
          whisper(result+value);
-         whisper(choose(int64(9007199254740993),true,value,int64(2)));
-         whisper(choose(int64(15),false,result,int64(5)));
-         whisper({const bump:int32=bump(value); bump==int32(8)});
+         whisper64(choose(int64(9007199254740993),true,value,int64(2)));
+         whisper64(choose(int64(15),false,result,int64(5)));
+         whisper_bool({const bump:int32=bump(value); bump==int32(8)});
          whisper(bump(value));}",
     );
     case.cult(&["check", "main.cult"], 0);
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(
-        case.execute(&["whisper", "whisper_int64", "whisper_bool"]),
+        case.execute(&["whisper_int32", "whisper_int64", "whisper_bool"]),
         "25\n9007199254740993\n-20\ntrue\n8\n"
     );
 }
@@ -956,7 +980,7 @@ fn function_local_indices_cross_127_after_parameters() {
     for i in 1..=130 {
         source.push_str(&format!("const n{i}:int32=n{}+int32(1);", i - 1));
     }
-    source.push_str("if n130==int32(135){wide}else{-wide}} expose func start()->unit effects(console){whisper(many(int64(9),int32(5)));}");
+    source.push_str("if n130==int32(135){wide}else{-wide}} require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){whisper(many(int64(9),int32(5)));}");
     let case = Case::new(&source);
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_int64"]), "9\n");
@@ -968,12 +992,12 @@ fn old_fn_declarations_are_rejected_with_func_help() {
         "fn answer() -> int32 effects() { int32(42) }\nexpose func start()->unit effects(console){whisper(answer());}",
     );
     let expected = concat!(
-        "error[E0003]: expected `const`, `func` or `expose func`\n",
+        "error[E0003]: expected `const`, `func`, `expose func` or `require func`\n",
         " --> main.cult:1:1\n",
         "  |\n",
         "1 | fn answer() -> int32 effects() { int32(42) }\n",
         "  | ^^\n",
-        "  = help: end `const` with `;` and `func` declarations with `}`\n"
+        "  = help: end constants and requirements with `;` and function bodies with `}`\n"
     );
     assert_eq!(case.cult(&["check", "main.cult"], 1), expected);
     assert_eq!(case.cult(&["build", "main.cult"], 1), expected);
@@ -982,15 +1006,16 @@ fn old_fn_declarations_are_rejected_with_func_help() {
 
 #[test]
 fn contextual_fn_preserves_previous_constant_programs() {
-    let case =
-        Case::new("const x: bool = true; expose func start()->unit effects(console){whisper(x);}");
+    let case = Case::new(
+        "const x: bool = true; require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(x);}",
+    );
     case.cult(&["build", "main.cult"], 0);
     let original = fs::read(case.0.join("main.wasm")).unwrap();
     for name in ["fn", "func"] {
         fs::write(
             case.0.join("main.cult"),
             format!(
-                "const {name}: bool = true; expose func start()->unit effects(console){{whisper({name});}}"
+                "const {name}: bool = true; require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{whisper({name});}}"
             ),
         )
         .unwrap();
@@ -1012,18 +1037,21 @@ fn mixed_arguments_preserve_order_types_and_caller_bindings() {
          func wrap(x:int64,n:int32)->int64 effects() {
              pick(x, sub(n,zero())>=int32(0), -int64(2), n)
          }
+         require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+         require func whisper64(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
+         require func whisper_bool(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
          expose func start()->unit effects(console){
          const x:int64=int64(9007199254740993);
          const flag:bool=same(true,sub(int32(8),int32(5))==int32(3));
          const n:int32=sub(if flag {int32(10)} else {zero()}, -int32(3)+int32(1));
          whisper(n);
-         whisper(pick(x,flag,int64(3),-n));
-         whisper(wrap(if same(flag,false) {int64(0)} else {x}, n));
-         whisper(same(flag,sub(n,n)==zero()));}",
+         whisper64(pick(x,flag,int64(3),-n));
+         whisper64(wrap(if same(flag,false) {int64(0)} else {x}, n));
+         whisper_bool(same(flag,sub(n,n)==zero()));}",
     );
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(
-        case.execute(&["whisper", "whisper_int64", "whisper_bool"]),
+        case.execute(&["whisper_int32", "whisper_int64", "whisper_bool"]),
         "12\n9007199254740990\n-9007199254740995\ntrue\n"
     );
 }
@@ -1031,7 +1059,9 @@ fn mixed_arguments_preserve_order_types_and_caller_bindings() {
 #[test]
 fn large_argument_lists_and_distinct_signatures_execute_deterministically() {
     let mut source = String::new();
-    let mut start = String::from("expose func start()->unit effects(console){\n");
+    let mut start = String::from(
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){\n",
+    );
     let mut expected = String::new();
     let mut params = Vec::new();
     let mut args = Vec::new();
@@ -1055,7 +1085,7 @@ fn large_argument_lists_and_distinct_signatures_execute_deterministically() {
     let module = fs::read(case.0.join("main.wasm")).unwrap();
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(fs::read(case.0.join("main.wasm")).unwrap(), module);
-    assert_eq!(case.execute(&["whisper"]), expected);
+    assert_eq!(case.execute(&["whisper_int32"]), expected);
 }
 
 #[test]
@@ -1067,7 +1097,7 @@ fn multibyte_function_counts_and_call_indices() {
             i - 1
         ));
     }
-    source.push_str("expose func start()->unit effects(console){whisper(f130() == int64(130));}");
+    source.push_str("require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(f130() == int64(130));}");
     let case = Case::new(&source);
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_bool"]), "true\n");
@@ -1076,7 +1106,7 @@ fn multibyte_function_counts_and_call_indices() {
 #[test]
 fn arithmetic_groups_wraps_and_preserves_output_order() {
     let case = Case::new(
-        "expose func start()->unit effects(console){
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){
          whisper(int32(10)-int32(3)-int32(2));
          whisper(int32(10)-(int32(3)-int32(2)));
          whisper(int32(2147483647)+int32(1));
@@ -1087,7 +1117,7 @@ fn arithmetic_groups_wraps_and_preserves_output_order() {
     );
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(
-        case.execute(&["whisper"]),
+        case.execute(&["whisper_int32"]),
         "5\n9\n-2147483648\n2147483647\n-2147483648\n5\n-3\n"
     );
 }
@@ -1097,7 +1127,7 @@ fn int64_limits_wrap_and_print_exactly_as_decimal() {
     let case = Case::new(
         "const min: int64 = int64(-9223372036854775808);
          const max: int64 = int64(9223372036854775807);
-         expose func start()->unit effects(console){whisper(min);
+         require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){whisper(min);
          whisper(max);
          whisper(max + int64(1));
          whisper(min - int64(1));
@@ -1118,7 +1148,9 @@ fn int64_limits_wrap_and_print_exactly_as_decimal() {
 
 #[test]
 fn signed_comparisons_and_boolean_equality_produce_canonical_bools() {
-    let mut source = String::from("expose func start()->unit effects(console){");
+    let mut source = String::from(
+        "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){",
+    );
     let mut expected = String::new();
     for ty in ["int32", "int64"] {
         for (op, outcomes) in [
@@ -1152,19 +1184,22 @@ fn signed_comparisons_and_boolean_equality_produce_canonical_bools() {
 #[test]
 fn nested_if_expressions_select_both_arms_and_all_result_types() {
     let case = Case::new(
-        "expose func start()->unit effects(console){const n: int64 = int64(-3);
+        "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
+         require func whisper32(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+         require func whisper64(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
+         expose func start()->unit effects(console){const n: int64 = int64(-3);
          const flag: bool = if n >= int64(0) { false } else { true };
          const small: int32 = if flag { int32(10) } else { int32(20) };
          const wide: int64 = if false { int64(0) } else { if flag { n } else { -n } };
          whisper(flag);
-         whisper(small + if false { int32(6) } else { int32(2) });
-         whisper(wide);
+         whisper32(small + if false { int32(6) } else { int32(2) });
+         whisper64(wide);
          whisper(if if true { false } else { true } { true } else { false });
-         whisper(if true { -wide } else { n });}",
+         whisper64(if true { -wide } else { n });}",
     );
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(
-        case.execute(&["whisper_bool", "whisper", "whisper_int64"]),
+        case.execute(&["whisper_bool", "whisper_int32", "whisper_int64"]),
         "true\n12\n-3\nfalse\n3\n"
     );
 }
@@ -1172,31 +1207,51 @@ fn nested_if_expressions_select_both_arms_and_all_result_types() {
 #[test]
 fn only_output_types_require_imports_and_signatures_are_shared() {
     for (source, imports, size, expected) in [
-        ("whisper(int32(1));", &["whisper"][..], 60, "1\n"),
-        ("whisper(int64(1));", &["whisper_int64"], 66, "1\n"),
-        ("whisper(false);", &["whisper_bool"], 65, "false\n"),
         (
-            "whisper(true);whisper(int32(0));",
-            &["whisper_bool", "whisper"],
-            83,
+            "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(int32(1));}",
+            &["whisper_int32"][..],
+            78,
+            "1\n",
+        ),
+        (
+            "require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){whisper(int64(1));}",
+            &["whisper_int64"],
+            78,
+            "1\n",
+        ),
+        (
+            "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(false);}",
+            &["whisper_bool"],
+            77,
+            "false\n",
+        ),
+        (
+            "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
+             require func whisper32(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+             expose func start()->unit effects(console){whisper(true);whisper32(int32(0));}",
+            &["whisper_bool", "whisper_int32"],
+            113,
             "true\n0\n",
         ),
         (
-            "whisper(int32(0));whisper(int64(1));",
-            &["whisper", "whisper_int64"],
-            88,
+            "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+             require func whisper64(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
+             expose func start()->unit effects(console){whisper(int32(0));whisper64(int64(1));}",
+            &["whisper_int32", "whisper_int64"],
+            118,
             "0\n1\n",
         ),
         (
-            "whisper(int64(1));whisper(true);whisper(int32(0));",
-            &["whisper_int64", "whisper_bool", "whisper"],
-            111,
+            "require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
+             require func whisper_bool(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
+             require func whisper32(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+             expose func start()->unit effects(console){whisper(int64(1));whisper_bool(true);whisper32(int32(0));}",
+            &["whisper_int64", "whisper_bool", "whisper_int32"],
+            153,
             "1\ntrue\n0\n",
         ),
     ] {
-        let case = Case::new(&format!(
-            "expose func start()->unit effects(console){{{source}}}"
-        ));
+        let case = Case::new(source);
         case.cult(&["build", "main.cult"], 0);
         assert_eq!(
             fs::metadata(case.0.join("main.wasm")).unwrap().len(),
@@ -1210,21 +1265,26 @@ fn only_output_types_require_imports_and_signatures_are_shared() {
 #[test]
 fn multibyte_section_lengths_and_local_indices() {
     let mut source = String::from(
-        "expose func start()->unit effects(console){const wide:int64=int64(130);\nconst x0:int32=int32(0);\n",
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+         require func whisper64(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
+         expose func start()->unit effects(console){const wide:int64=int64(130);\nconst x0:int32=int32(0);\n",
     );
     for i in 1..=130 {
         source.push_str(&format!("const x{i}:int32 = x{} + int32(1);\n", i - 1));
     }
-    source.push_str("whisper(-x130); whisper(wide);}");
+    source.push_str("whisper(-x130); whisper64(wide);}");
     let case = Case::new(&source);
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(&["whisper", "whisper_int64"]), "-130\n130\n");
+    assert_eq!(
+        case.execute(&["whisper_int32", "whisper_int64"]),
+        "-130\n130\n"
+    );
 }
 
 #[test]
 fn unused_prevents_build_and_preserves_existing_output() {
     let case = Case::new(
-        "expose func start()->unit effects(console){whisper(int32(1));}\r\n    const limit: int32 = int32(10);\r\n",
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(int32(1));}\r\n    const limit: int32 = int32(10);\r\n",
     );
     let expected = concat!(
         "error[E0001]: unused constant `limit`\n",
@@ -1232,7 +1292,7 @@ fn unused_prevents_build_and_preserves_existing_output() {
         "  |\n",
         "2 |     const limit: int32 = int32(10);\n",
         "  |           ^^^^^\n",
-        "  = help: use the value in `whisper` or remove the declaration with `cult fix`\n"
+        "  = help: use the value or remove the declaration with `cult fix`\n"
     );
     assert_eq!(case.cult(&["check", "main.cult"], 1), expected);
     assert_eq!(case.cult(&["build", "main.cult"], 1), expected);
@@ -1248,8 +1308,9 @@ fn unused_prevents_build_and_preserves_existing_output() {
 
 #[test]
 fn diagnostic_highlights_the_signed_literal() {
-    let case =
-        Case::new("expose func start()->unit effects(console){\nwhisper(int32(-2147483649));\n}");
+    let case = Case::new(
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){\nwhisper(int32(-2147483649));\n}",
+    );
     assert_eq!(
         case.cult(&["check", "main.cult"], 1),
         concat!(
@@ -1299,9 +1360,9 @@ fn invalid_programs_are_never_fixed_or_built() {
         ("whisper(int32(0xff));", "E0006", 15),
         ("whisper(int32(-2147483649));", "E0007", 15),
         ("whisper(int64(9223372036854775808));", "E0007", 15),
-        (nested.as_str(), "E0008", 74),
-        (blocks.as_str(), "E0008", 74),
-        (calls.as_str(), "E0008", 139),
+        (nested.as_str(), "E0008", 73),
+        (blocks.as_str(), "E0008", 73),
+        (calls.as_str(), "E0008", 137),
         ("const y = int64(1);", "E0009", 9),
         ("const y: i64 = int64(1);", "E0010", 10),
         ("whisper(int128(1));", "E0010", 9),
@@ -1354,7 +1415,7 @@ fn invalid_programs_are_never_fixed_or_built() {
             39,
         ),
         ("func f()->bool effects(){const y:bool=x; y}", "E0014", 39),
-        ("func f()->bool effects(){whisper(true);}", "E0040", 26),
+        ("func f()->bool effects(){whisper(true);}", "E0040", 39),
         (
             "func f()->bool effects(){func g()->bool effects(){true}}",
             "E0003",
@@ -1385,7 +1446,7 @@ fn invalid_programs_are_never_fixed_or_built() {
         ("whisper(x());", "E0024", 9),
         (
             "func f()->bool effects(){true} expose func start()->unit effects(console){whisper(f);}",
-            "E0025",
+            "E0032",
             83,
         ),
         ("func f()->int32 effects(){y} const y:int32=x;", "E0004", 27),
@@ -1487,12 +1548,16 @@ fn invalid_programs_are_never_fixed_or_built() {
         ),
     ] {
         let source = if bad.starts_with("whisper") {
-            format!("const x:int32=int32(1); expose func start()->unit effects(console){{\n{bad}}}")
+            format!(
+                "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; const x:int32=int32(1); expose func start()->unit effects(console){{\n{bad}}}"
+            )
         } else if bad.contains("expose func start") {
-            format!("const x:int32=int32(1);\n{bad}")
+            format!(
+                "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; const x:int32=int32(1);\n{bad}"
+            )
         } else {
             format!(
-                "const x:int32=int32(1);\n{bad}\nexpose func start()->unit effects(console){{}}"
+                "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; const x:int32=int32(1);\n{bad}\nexpose func start()->unit effects(console){{}}"
             )
         };
         let case = Case::new(&source);
@@ -1521,7 +1586,7 @@ fn invalid_programs_are_never_fixed_or_built() {
 fn parameters_used_only_by_dead_locals_prevent_even_overlapping_edits() {
     for call in ["", "whisper(f(true));"] {
         let source = format!(
-            "const old:bool=true;\nfunc f(p:bool)->bool effects(){{const x:bool={{const y:bool=p; y}}; false}}\nexpose func start()->unit effects(console){{{call}}}"
+            "const old:bool=true;\nfunc f(p:bool)->bool effects(){{const x:bool={{const y:bool=p; y}}; false}}\nrequire func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{{call}}}"
         );
         let case = Case::new(&source);
         let errors = case.cult(&["check", "main.cult"], 1);
@@ -1544,7 +1609,7 @@ fn fix_handles_dead_nested_calls_and_keeps_shared_local_and_global_dependencies(
         "}\n",
         "const value:int32=int32(7);\n",
         "const extra:int32=int32(8);\n",
-        "expose func start()->unit effects(console){whisper(pick(value)+{const a:int32=dead(extra);const b:int32=a;id(value)});}",
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(pick(value)+{const a:int32=dead(extra);const b:int32=a;id(value)});}",
     );
     let case = Case::new(source);
     let errors = case.cult(&["check", "main.cult"], 1);
@@ -1577,20 +1642,20 @@ fn fix_handles_dead_nested_calls_and_keeps_shared_local_and_global_dependencies(
                 "  if false {const n:int32=shared; n} else {shared}\n",
                 "}\n",
                 "const value:int32=int32(7);\n",
-                "expose func start()->unit effects(console){whisper(pick(value)+{id(value)});}",
+                "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(pick(value)+{id(value)});}",
             )
         );
     }
     case.cult(&["check", "main.cult"], 0);
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(&["whisper"]), "14\n");
+    assert_eq!(case.execute(&["whisper_int32"]), "14\n");
 }
 
 #[test]
 fn unused_parameters_block_all_edits_even_in_dead_functions() {
     for call in ["", "whisper(f(true, false));"] {
         let source = format!(
-            "const dead:bool=true;\nfunc f(x:bool,_y:bool)->bool effects(){{x}}\nexpose func start()->unit effects(console){{{call}}}"
+            "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; const dead:bool=true;\nfunc f(x:bool,_y:bool)->bool effects(){{x}}\nexpose func start()->unit effects(console){{{call}}}"
         );
         let case = Case::new(&source);
         let output = case.0.join("main.wasm");
@@ -1620,14 +1685,14 @@ fn fix_preserves_live_argument_reads_and_nested_calls_in_both_branches() {
                 const flag:bool=false;\nconst fallback:int32=int32(9);\n";
     let dead = "func old()->int32 effects(){int32(1)}\nfunc g(x:int32)->int32 effects(){id(old()+x)}\n\
                 const extra:int32=id(a());\nconst unused:int32=g(id(extra));\n";
-    let output = "expose func start()->unit effects(console){whisper(id(if true{choose(flag)}else{fallback}));}";
+    let output = "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(id(if true{choose(flag)}else{fallback}));}";
     let case = Case::new(&format!("{live}{dead}{output}"));
     for _ in 0..2 {
         case.cult(&["fix", "main.cult"], 0);
         assert_eq!(case.source(), format!("{live}{output}"));
     }
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(&["whisper"]), "5\n");
+    assert_eq!(case.execute(&["whisper_int32"]), "5\n");
 }
 
 #[test]
@@ -1636,17 +1701,17 @@ fn fix_removes_only_dead_chains_and_is_idempotent() {
         "const a:int32 = int32(3);\r\n",
         "  const b:int32 = a +\r\n  int32(2147483647);\r\n",
         "const c:int32 = b - int32(1);\r\n",
-        "expose func start()->unit effects(console){whisper(a);const d:int32 = int32(0);whisper(a + int32(1));}\r\n",
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(a);const d:int32 = int32(0);whisper(a + int32(1));}\r\n",
     ));
     for _ in 0..2 {
         case.cult(&["fix", "main.cult"], 0);
         assert_eq!(
             case.source(),
-            "const a:int32 = int32(3);\r\nexpose func start()->unit effects(console){whisper(a);whisper(a + int32(1));}\r\n"
+            "const a:int32 = int32(3);\r\nrequire func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(a);whisper(a + int32(1));}\r\n"
         );
     }
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(&["whisper"]), "3\n4\n");
+    assert_eq!(case.execute(&["whisper_int32"]), "3\n4\n");
 }
 
 #[test]
@@ -1657,13 +1722,15 @@ fn fix_keeps_transitive_condition_and_branch_dependencies() {
     let dead = "const other:int64=int64(5);\n\
                 const unused:int64=if choice {\nother\n} else { right };\n";
     let case = Case::new(&format!(
-        "{live}{dead}expose func start()->unit effects(console){{whisper(result);}}"
+        "{live}{dead}require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){{whisper(result);}}"
     ));
     for _ in 0..2 {
         case.cult(&["fix", "main.cult"], 0);
         assert_eq!(
             case.source(),
-            format!("{live}expose func start()->unit effects(console){{whisper(result);}}")
+            format!(
+                "{live}require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){{whisper(result);}}"
+            )
         );
     }
     case.cult(&["build", "main.cult"], 0);
@@ -1677,7 +1744,7 @@ fn fix_removes_dead_calls_and_constants_together_and_keeps_shared_dependencies()
     let dead = "func leaf()->int32 effects(){int32(3)}\r\n  func unused()->int32 effects(){\r\n    leaf()+a()\r\n  }\r\n\
                 const x:int32=unused();\r\nconst y:int32=n+x;\r\n";
     let case = Case::new(&format!(
-        "{live}{dead}expose func start()->unit effects(console){{whisper(n);}}"
+        "{live}{dead}require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){{whisper(n);}}"
     ));
     let errors = case.cult(&["build", "main.cult"], 1);
     assert!(!case.0.join("main.wasm").exists());
@@ -1697,11 +1764,13 @@ fn fix_removes_dead_calls_and_constants_together_and_keeps_shared_dependencies()
         case.cult(&["fix", "main.cult"], 0);
         assert_eq!(
             case.source(),
-            format!("{live}expose func start()->unit effects(console){{whisper(n);}}")
+            format!(
+                "{live}require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){{whisper(n);}}"
+            )
         );
     }
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(&["whisper"]), "2\n");
+    assert_eq!(case.execute(&["whisper_int32"]), "2\n");
 }
 
 #[test]
@@ -1721,7 +1790,9 @@ fn fix_can_leave_an_empty_start() {
 
 #[test]
 fn cli_refuses_bad_arguments_and_source_overwrite() {
-    let case = Case::new("expose func start()->unit effects(console){whisper(int32(42));}");
+    let case = Case::new(
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(int32(42));}",
+    );
     assert!(
         case.cult(&["build", "main.cult", "-o"], 2)
             .contains("usage:")
@@ -1729,7 +1800,7 @@ fn cli_refuses_bad_arguments_and_source_overwrite() {
     case.cult(&["build", "main.cult", "-o", "./main.cult"], 1);
     assert_eq!(
         case.source(),
-        "expose func start()->unit effects(console){whisper(int32(42));}"
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(int32(42));}"
     );
     fs::create_dir(case.0.join("main.wasm")).unwrap();
     case.cult(&["build", "main.cult"], 1);
