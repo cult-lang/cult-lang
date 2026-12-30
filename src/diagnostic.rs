@@ -82,7 +82,18 @@ pub enum Error {
     UnusedEffectfulLocal(String),
     UnusedEffectfulFunction(String),
     StartReference,
-    WhisperRelic,
+    ExpectedRequireFunc,
+    ExpectedFrom,
+    ReservedImport,
+    UnknownHost(String),
+    HostSignature {
+        expected: Type,
+        found: Type,
+    },
+    UnusedRequirement {
+        name: String,
+        declaration: Span,
+    },
     MissingTarget,
     InvalidTarget(Type),
     RelicOperand,
@@ -132,7 +143,7 @@ impl Diagnostic {
             Error::Unused { name, .. } => (
                 "E0001",
                 format!("unused constant `{name}`"),
-                "use the value in `whisper` or remove the declaration with `cult fix`",
+                "use the value or remove the declaration with `cult fix`",
             ),
             Error::UnusedLocal { name, .. } => (
                 "E0001",
@@ -171,8 +182,8 @@ impl Diagnostic {
             ),
             Error::ExpectedStatement => (
                 "E0003",
-                "expected `const`, `func` or `expose func`".into(),
-                "end `const` with `;` and `func` declarations with `}`",
+                "expected `const`, `func`, `expose func` or `require func`".into(),
+                "end constants and requirements with `;` and function bodies with `}`",
             ),
             Error::ExpectedOperand => (
                 "E0003",
@@ -192,7 +203,7 @@ impl Diagnostic {
             Error::UndefinedFunction(name) => (
                 "E0004",
                 format!("undefined function `{name}`"),
-                "declare the function before this call; recursive and forward calls are forbidden",
+                "declare the function before this call; use `require func` for host functions",
             ),
             Error::Duplicate(name) => (
                 "E0005",
@@ -342,7 +353,7 @@ impl Diagnostic {
             Error::UnusedFunction { name, .. } => (
                 "E0021",
                 format!("unused function `{name}`"),
-                "use the result in `whisper` or remove the declaration with `cult fix`",
+                "use the result or remove the declaration with `cult fix`",
             ),
             Error::MissingReturnType => (
                 "E0022",
@@ -404,10 +415,35 @@ impl Diagnostic {
                 "entry function `start` cannot be used as a function relic".into(),
                 "only the host can call `start`; use a helper as the target",
             ),
-            Error::WhisperRelic => (
-                "E0025",
-                "`whisper` cannot output a function relic".into(),
-                "use `invoke` to obtain an `int32`, `int64` or `bool` result",
+            Error::ExpectedRequireFunc => (
+                "E0003",
+                "expected `func` after `require`".into(),
+                "only top-level host functions can be required",
+            ),
+            Error::ExpectedFrom => (
+                "E0003",
+                "expected `from` after the host signature".into(),
+                "end the requirement with `from module.field;`",
+            ),
+            Error::ReservedImport => (
+                "E0059",
+                "`import` is reserved for future Cult modules".into(),
+                "use `require func` to request a host function",
+            ),
+            Error::UnknownHost(target) => (
+                "E0060",
+                format!("unsupported host function `{target}`"),
+                "check the versioned module and field in the Cult Host Interface",
+            ),
+            Error::HostSignature { expected, found } => (
+                "E0061",
+                format!("host signature mismatch: expected `{expected}`, found `{found}`"),
+                "match the host parameter types, result and effects exactly",
+            ),
+            Error::UnusedRequirement { name, .. } => (
+                "E0062",
+                format!("unused requirement `{name}`"),
+                "use the host function or remove the requirement with `cult fix`",
             ),
             Error::MissingTarget => (
                 "E0045",
@@ -531,12 +567,12 @@ impl Diagnostic {
             Error::StatementInExpression => (
                 "E0040",
                 "statement where a value expression is required".into(),
-                "use `whisper` and unit calls only as statements in a `unit` body",
+                "use unit calls only as statements in a `unit` body",
             ),
             Error::ExpectedUnitStatement => (
                 "E0041",
                 "expected a statement in a `unit` body".into(),
-                "use `const`, `whisper(...)` or a unit call, each ending in `;`",
+                "use `const` or a unit call, each ending in `;`",
             ),
             Error::DiscardedResult => (
                 "E0042",
@@ -572,7 +608,7 @@ mod tests {
     fn higher_order_argument_diagnostic_names_the_source_signatures() {
         let source = "func b(f:func(bool)->bool effects())->bool effects(){invoke(f,true)}
                       func accept(g:func(func(int32)->int32 effects())->bool effects())->bool effects(){true}
-                      expose func start()->unit effects(console){whisper(invoke(accept,b));}";
+                      require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(invoke(accept,b));}";
         let errors = crate::check(source).unwrap_err();
         let text = errors[0].render(Path::new("test.cult"), source);
         assert!(text.starts_with("error[E0032]: argument 1 to `invoke` expects `func(func(int32) -> int32 effects()) -> bool effects()`, found `func(func(bool) -> bool effects()) -> bool effects()`"));
@@ -582,7 +618,7 @@ mod tests {
 
     #[test]
     fn unused_local_points_at_the_name_and_suggests_a_pure_result() {
-        let source = "expose func start()->unit effects(console){whisper({\r\n\tconst old:bool=true;\r\n\tfalse\r\n});}";
+        let source = "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper({\r\n\tconst old:bool=true;\r\n\tfalse\r\n});}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -692,7 +728,24 @@ mod tests {
             (UnusedEffectfulLocal("x".into()), "E0001"),
             (UnusedEffectfulFunction("x".into()), "E0021"),
             (StartReference, "E0025"),
-            (WhisperRelic, "E0025"),
+            (ReservedImport, "E0059"),
+            (ExpectedRequireFunc, "E0003"),
+            (ExpectedFrom, "E0003"),
+            (UnknownHost("a.b".into()), "E0060"),
+            (
+                HostSignature {
+                    expected: Type::Bool,
+                    found: Type::Int32,
+                },
+                "E0061",
+            ),
+            (
+                UnusedRequirement {
+                    name: "x".into(),
+                    declaration: Span { start: 0, end: 1 },
+                },
+                "E0062",
+            ),
             (MissingTarget, "E0045"),
             (InvalidTarget(Type::Int32), "E0045"),
             (RelicOperand, "E0046"),
@@ -743,7 +796,7 @@ mod tests {
 
     #[test]
     fn mismatch_highlights_the_whole_argument_and_names_its_position() {
-        let source = "func f(a:bool,b:int64)->int64 effects(){if a{b}else{-b}} expose func start()->unit effects(console){\nwhisper(f(true, (int32(3) + int32(4))));\n}";
+        let source = "func f(a:bool,b:int64)->int64 effects(){if a{b}else{-b}} require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){\nwhisper(f(true, (int32(3) + int32(4))));\n}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -771,7 +824,7 @@ mod tests {
                 "  |\n",
                 "1 | func old() -> bool effects() { false }\n",
                 "  |      ^^^\n",
-                "  = help: use the result in `whisper` or remove the declaration with `cult fix`"
+                "  = help: use the result or remove the declaration with `cult fix`"
             )
         );
     }

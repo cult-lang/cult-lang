@@ -1,6 +1,6 @@
 # Cult: a small language for WebAssembly
 
-The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 6, noncapturing function relics and explicit by-value closures are implemented.
+The type rule and language foundation below are agreed design decisions. See the [language specification](SPEC.md) for what Cult implements today and the [README](README.md) for how to run the compiler. The [language roadmap](#language-roadmap) comes first. The [browser roadmap](#browser-roadmap) starts after Cult can compile and test the complete demo. Language milestones 1 through 7, noncapturing function relics and explicit by-value closures are implemented.
 
 ## Agreed goals
 
@@ -18,9 +18,11 @@ An **expression** is source code that evaluates to a relic. For example, `int32(
 
 ## Firm rule: NO INFERRED TYPES
 
-Every declaration must state its type. Every integer literal must state its own width, even in an annotated initializer, an operator, an `if` branch or a `whisper`. Never supply a default integer width or choose one from context.
+Every declaration must state its type. Every integer literal must state its own width, even in an annotated initializer, an operator, an `if` branch or a host call. Never supply a default integer width or choose one from context.
 
 ```cult
+require func whisper(n: int64) -> unit effects(console) from cult_console_v1.whisper_int64;
+
 const n: int64 = int64(10);
 const ready: bool = n >= int64(5);
 expose func start() -> unit effects(console) { whisper(if ready { n } else { int64(0) }); }
@@ -50,6 +52,8 @@ Wasm isolates the guest from the host, but a guest can still use freed memory in
 Call a named function directly. Use `invoke` explicitly to call a function relic. Here a runtime condition selects which function to bind to `operation`:
 
 ```cult
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
 func add(a: int32, b: int32) -> int32 effects() { a + b }
 func subtract(a: int32, b: int32) -> int32 effects() { a - b }
 func calculate(condition: bool) -> int32 effects() {
@@ -71,13 +75,13 @@ Nested closures may explicitly copy a scalar or plain function from the enclosin
 
 ## Compiler and host
 
-Prefer **Rust** for both the compiler and an optional standalone host. It offers memory safety and mature Wasm libraries. C++ is also viable. The size of the guest module depends on the code and data emitted and any runtime linked into it, not the compiler’s implementation language.
+The compiler and standalone Wasmi host use Rust. The compiler emits portable Wasm independently of the host. Node and Wasmi implement the same [Cult Host Interface v1](SPEC.md#webassembly-host-abi) and are tested against the same modules.
 
 1. **Lexer:** turn source into tokens with source spans.
 2. **Parser:** build an abstract syntax tree (AST), preserving spans for diagnostics.
 3. **Semantic analysis:** resolve names, check types, and enforce rules for usage, mutation, and control flow.
 4. **Code generation:** encode checked stack operations directly as binary Wasm. Consider [wasm-encoder](https://docs.rs/wasm-encoder/latest/wasm_encoder/) and optimization passes if future features warrant them.
-5. **Validation:** use Node's WebAssembly engine in tests. Consider [wasmparser](https://docs.rs/wasmparser/latest/wasmparser/) for compiler-side validation later.
+5. **Validation:** execute modules with Node's WebAssembly engine and Wasmi. Inspect imports, exports and sections independently.
 
 Other targets could include browsers or Wasmtime. The host supplies capabilities through imports and calls exported functions. A custom host can [embed Wasmtime](https://docs.wasmtime.dev/lang.html); writing an execution engine is a separate, optional project.
 
@@ -87,16 +91,16 @@ Build the language first, in small, independently testable PRs. The goal is to c
 
 For every milestone, update the specification, add unit tests for each affected compiler stage and exercise the change end to end. Include invalid inputs, source diagnostics and fix safety. Validate and execute generated Wasm, compare repeated builds byte for byte and track size on small examples.
 
-1. **Parameterless functions (implemented).** Require an explicit return type and one pure expression. Call earlier functions directly. See the [scope rules](SPEC.md#statements-and-name-scope) and [answer.cult](examples/answer.cult), which prints `42` in 70 bytes of Wasm.
-2. **Typed parameters (implemented).** Require each parameter's type. Check argument count, order and exact types at every call. See [add.cult](examples/add.cult), which prints `30` in 79 bytes of Wasm.
-3. **Local constants and lexical scope (implemented).** Scalar function bodies, `if` arms and nested [blocks](SPEC.md#blocks-and-lexical-scope) accept typed immutable constants and require a final expression. Check shadowing, exact types and transitive usage. See [calculate.cult](examples/calculate.cult), which prints `40` in 88 bytes of Wasm.
-4. **Explicit `start`, no-result functions and statement sequences (implemented).** Require one host-called `start` returning `unit`. Unit bodies interleave local constants, `whisper` and unit calls. Evaluate immutable scalar globals at compile time with bounded pure calls. See [offset.cult](examples/offset.cult), which prints `40` in 88 bytes of Wasm.
-   - **Noncapturing function relics (implemented).** [relics.cult](examples/relics.cult) returns and passes a function selected by a condition. It prints `5` in 159 bytes of Wasm.
-   - **Explicit-capture closures (implemented).** [closures.cult](examples/closures.cult) returns an adder with a copied `int32` and prints `42` in 129 bytes of Wasm.
-5. **Typed effects (implemented).** Require explicit effect declarations and reject undeclared effects through chains of calls. See [effects.cult](examples/effects.cult), which prints `42` in 143 bytes of Wasm.
+1. **Parameterless functions (implemented).** Require an explicit return type and one pure expression. Call earlier functions directly. See the [scope rules](SPEC.md#statements-and-name-scope) and [answer.cult](examples/answer.cult), which prints `42` in 88 bytes of Wasm.
+2. **Typed parameters (implemented).** Require each parameter's type. Check argument count, order and exact types at every call. See [add.cult](examples/add.cult), which prints `30` in 97 bytes of Wasm.
+3. **Local constants and lexical scope (implemented).** Scalar function bodies, `if` arms and nested [blocks](SPEC.md#blocks-and-lexical-scope) accept typed immutable constants and require a final expression. Check shadowing, exact types and transitive usage. See [calculate.cult](examples/calculate.cult), which prints `40` in 106 bytes of Wasm.
+4. **Explicit `start`, no-result functions and statement sequences (implemented).** Require one host-called `start` returning `unit`. Unit bodies interleave local constants and unit calls. Evaluate immutable scalar globals at compile time with bounded pure calls. See [offset.cult](examples/offset.cult), which prints `40` in 106 bytes of Wasm.
+   - **Noncapturing function relics (implemented).** [relics.cult](examples/relics.cult) returns and passes a function selected by a condition. It prints `5` in 177 bytes of Wasm.
+   - **Explicit-capture closures (implemented).** [closures.cult](examples/closures.cult) returns an adder with a copied `int32` and prints `42` in 147 bytes of Wasm.
+5. **Typed effects (implemented).** Require explicit effect declarations and reject undeclared effects through chains of calls. See [effects.cult](examples/effects.cult), which prints `42` in 161 bytes of Wasm.
 6. **Explicit Wasm exports (implemented).** Every program must explicitly expose its entry, for example `expose func start() -> unit effects() {}`. Browser, server and CLI hosts instantiate the module and call `start` explicitly. There is no automatic Wasm start section. Hosts can call other exposed functions such as `on_click` independently. Each export is a usage root. Only scalar values cross this boundary; `unit` means no result. See [exports.cult](examples/exports.cult).
-   - **Source modules (future).** Reserve `export` for visibility to other Cult modules. Only `expose` grants host access. Plain functions stay private. The compiler rejects `export` today. WASI support is also deferred.
-7. **Explicit typed host imports.** Declare each import's module, name, signature and effects. Check calls against those declarations and inspect the emitted import table.
+   - **Source modules (future).** Reserve `import` and `export` for Cult modules. Only `expose` grants host access. Plain functions stay private. WASI support is also deferred.
+7. **Explicit typed host imports (implemented).** Bind each host function with `require func`. Check the versioned target, exact signature, effects and usage. `whisper` is an ordinary local name. Only the three scalar console outputs are available. [Run or bundle](README.md#running-and-bundling) with Node (default) or the native Wasmi interpreter. Browser packaging remains future work.
 8. **Linear memory and typed pointers.** Start with read-only static data in Wasm linear memory. Specify its layout, pointer types and bounds before adding general allocation.
 9. **UTF-8 string literals.** Represent a literal by a pointer and byte length. Test empty strings and multibyte characters across the host boundary.
 10. **Minimal browser bindings.** Declare just the operations to set a background color, create a button and show an alert. Test each binding against a mock host.
@@ -107,11 +111,13 @@ For every milestone, update the specification, add unit tests for each affected 
 Every function, closure literal and callable type declares an [effect set](SPEC.md#effects).
 
 ```cult
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
 func add(a: int32, b: int32) -> int32 effects() { a + b }
 expose func start() -> unit effects(console) { whisper(add(int32(10), int32(20))); }
 ```
 
-`effects()` means pure. `console` is the sole effect and `whisper` requires it. The caller must cover the callee's declared effects, including for `invoke` and in either branch of an `if`. Each closure uses its own declaration. An unused effect is allowed. Constructing a console relic is pure; invoking it requires `console`. These checks leave Wasm signatures unchanged.
+`effects()` means pure. `console` is the sole effect and the required function above declares it. The caller must cover the callee's declared effects, including for `invoke` and in either branch of an `if`. Each closure uses its own declaration. An unused effect is allowed. Constructing a console relic is pure; invoking it requires `console`. These checks leave Wasm signatures unchanged.
 
 An effect describes what a computation may do. A declaration alone grants no host permission: the host still decides which capabilities to supply.
 
@@ -151,7 +157,7 @@ error[E0001]: unused constant `limit`
   |
 2 |     const limit: int32 = int32(10);
   |           ^^^^^
-  = help: use the value in `whisper` or remove the declaration with `cult fix`
+  = help: use the value or remove the declaration with `cult fix`
 ```
 
 `cult check` reports errors, `cult fix` applies safe edits on request, and `cult build` emits Wasm. A future `cult test` could run tests.

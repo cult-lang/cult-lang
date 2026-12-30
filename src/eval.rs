@@ -1,5 +1,5 @@
 //! Interpret checked pure operations. Function IDs are independent of Wasm slots.
-use crate::analysis::{Function, Op};
+use crate::analysis::{Function, FunctionId, Op};
 use crate::types::{Effects, Literal, Operator};
 
 pub const BUDGET: usize = 1_000_000;
@@ -9,7 +9,7 @@ const MAX_CALLS: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Value {
     Scalar(Literal),
-    Function(u32),
+    Function(FunctionId),
 }
 
 pub fn evaluate(
@@ -36,7 +36,10 @@ fn frame(
     *fuel = fuel.checked_sub(ops.len() + local_count)?;
     let mut locals = vec![None; local_count];
     let mut stack = Vec::new();
-    let mut call = |i: u32, stack: &mut Vec<Value>| {
+    let mut call = |target, stack: &mut Vec<Value>| {
+        let FunctionId::Defined(i) = target else {
+            return None;
+        };
         let f = &functions[i as usize];
         if f.signature.effects != Effects::Empty {
             return None;
@@ -99,7 +102,6 @@ fn frame(
                 };
                 call(i, &mut stack)?;
             }
-            Op::Whisper(_) => return None,
         }
     }
     Some(stack)
@@ -143,7 +145,8 @@ mod tests {
     use super::*;
     use crate::check;
     use crate::diagnostic::Error;
-    use crate::types::{Literal::*, Type};
+    use crate::types::Literal::*;
+    use FunctionId::{Defined, Import};
 
     #[test]
     fn nested_closure_calls_share_the_global_depth_limit() {
@@ -155,7 +158,7 @@ mod tests {
             if depth >= 63 {
                 let src = format!(
                     "func run(x:bool)->bool effects(){{{body}}}
-                    const ok:bool=run(true);expose func start()->unit effects(console){{whisper(ok);}}"
+                    const ok:bool=run(true);require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{whisper(ok);}}"
                 );
                 if depth == 63 {
                     check(&src).unwrap();
@@ -174,7 +177,7 @@ mod tests {
                        }
                        const chosen:closure(int64,bool)func()->int64 effects()=make(int64(42),false);
                        const folded:int64=invoke(chosen);
-                       expose func start()->unit effects(console){whisper(folded);whisper(invoke(make(int64(42),false)));}",
+                       require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){whisper(folded);whisper(invoke(make(int64(42),false)));}",
         )
         .unwrap();
         assert_eq!(p.start.ops[0], Op::Literal(Int64(-42)));
@@ -185,7 +188,7 @@ mod tests {
         assert_eq!(
             evaluate(init, 0, &p.functions, &mut fuel),
             Some(vec![
-                Value::Function(1),
+                Value::Function(Defined(1)),
                 Value::Scalar(Int64(42)),
                 Value::Scalar(Bool(false))
             ])
@@ -201,15 +204,15 @@ mod tests {
              func pick(b:bool)->func(int64)->int64 effects() effects(){if b{inc}else{dec}}
              const chosen:func(int64)->int64 effects()=invoke(pick,false);
              const answer:int64={const f:func(int64)->int64 effects()=chosen;invoke(f,invoke(inc,int64(42)))};
-             expose func start()->unit effects(console){whisper(answer);whisper(invoke(chosen,int64(1)));}",
+             require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){whisper(answer);whisper(invoke(chosen,int64(1)));}",
         )
         .unwrap();
         assert_eq!(
             &p.start.ops[..3],
             &[
                 Op::Literal(Int64(42)),
-                Op::Whisper(Type::Int64),
-                Op::FunctionRef(1)
+                Op::Call(Import(0)),
+                Op::FunctionRef(Defined(1))
             ]
         );
     }
@@ -217,7 +220,7 @@ mod tests {
     #[test]
     fn indirect_calls_share_fuel_and_depth_even_for_a_cyclic_instruction_stream() {
         let mut p =
-            check("func one()->bool effects(){true} expose func start()->unit effects(console){whisper(invoke(one));}").unwrap();
+            check("func one()->bool effects(){true} require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(invoke(one));}").unwrap();
         let init = &p.start.ops[..2];
         let mut fuel = 3;
         assert_eq!(
@@ -228,7 +231,7 @@ mod tests {
         // A self-reference cannot be written in Cult. Exercise the evaluator
         // independently of that restriction.
         p.functions[0].ops = vec![
-            Op::FunctionRef(0),
+            Op::FunctionRef(Defined(0)),
             Op::Invoke(p.functions[0].signature.clone()),
         ];
         for budget in [8, BUDGET] {
@@ -278,7 +281,9 @@ mod tests {
                            else {choose(flag,base+int32(9))};
              const m:int64=if n==int32(8) {-int64(-9223372036854775808)}
                            else {if false {int64(0)} else {int64(1)}};
-             expose func start()->unit effects(console){whisper(base);whisper(n);whisper(m);}",
+             require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+             require func whisper64(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
+             expose func start()->unit effects(console){whisper(base);whisper(n);whisper64(m);}",
         )
         .unwrap();
         assert!(program.start.locals.is_empty());
@@ -286,11 +291,11 @@ mod tests {
             program.start.ops,
             [
                 Op::Literal(Int32(i32::MIN)),
-                Op::Whisper(Type::Int32),
+                Op::Call(Import(0)),
                 Op::Literal(Int32(8)),
-                Op::Whisper(Type::Int32),
+                Op::Call(Import(0)),
                 Op::Literal(Int64(i64::MIN)),
-                Op::Whisper(Type::Int64),
+                Op::Call(Import(1)),
             ]
         );
     }
@@ -311,7 +316,7 @@ mod tests {
             let call = format!("f{count}()");
             let program = |value: &str| {
                 format!(
-                    "{source} const result:int32={value}; expose func start()->unit effects(console){{whisper(result);}}"
+                    "{source} const result:int32={value}; require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){{whisper(result);}}"
                 )
             };
             let bad = program(&call);
@@ -339,22 +344,22 @@ mod tests {
     fn evaluator_cannot_dispatch_an_overdeclared_function() {
         let p = check(
             "func f()->bool effects(console){true}
-                       expose func start()->unit effects(console){whisper(f());}",
+                       require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(f());}",
         )
         .unwrap();
         let indirect = [
-            Op::FunctionRef(0),
+            Op::FunctionRef(Defined(0)),
             Op::Invoke(p.functions[0].signature.clone()),
         ];
         let mut fuel = BUDGET;
-        for ops in [&[Op::Call(0)][..], &indirect] {
+        for ops in [&[Op::Call(Defined(0))][..], &indirect] {
             assert_eq!(evaluate(ops, 0, &p.functions, &mut fuel), None);
         }
     }
 
     #[test]
     fn evaluator_has_no_host_dispatch() {
-        let ops = [Op::Literal(Bool(true)), Op::Whisper(Type::Bool)];
+        let ops = [Op::Literal(Bool(true)), Op::Call(Import(0))];
         let mut fuel = BUDGET;
         assert_eq!(evaluate(&ops, 0, &[], &mut fuel), None);
     }

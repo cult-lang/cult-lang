@@ -1,3 +1,5 @@
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
 func make_adder(base: int32) -> closure(int32) func(int32) -> int32 effects() effects() {
     closure(base: int32) func(n: int32) -> int32 effects() { base + n }
 }
