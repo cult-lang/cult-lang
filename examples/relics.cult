@@ -9,7 +9,7 @@ func apply(operation: func(int32, int32) -> int32 effects(), a: int32, b: int32)
     invoke(operation, a, b)
 }
 
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     const operation: func(int32, int32) -> int32 effects() = choose(true);
     whisper(apply(operation, int32(2), int32(3)));
 }

@@ -23,7 +23,7 @@ pub fn emit(program: &Program) -> Vec<u8> {
     let indices = interface(&mut module, program);
     let mut code = Vec::new();
     unsigned(&mut code, 1 + program.functions.len() as u32);
-    for function in std::iter::once(&program.main).chain(&program.functions) {
+    for function in std::iter::once(&program.start).chain(&program.functions) {
         encode_body(
             &mut code,
             &function.ops,
@@ -96,8 +96,7 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
             next
         })
     };
-    // Scan helpers before main for source-order imports. In a checked program
-    // any declaration following main would be unreachable and rejected.
+    // Keep the existing helper-first order for imports and table slots.
     let mut targets = Vec::new();
     let mut indirect = Vec::new();
     let mut blocks = Vec::new();
@@ -105,7 +104,7 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
     for op in program
         .functions
         .iter()
-        .chain([&program.main])
+        .chain([&program.start])
         .flat_map(|f| &f.ops)
     {
         match op {
@@ -122,9 +121,9 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
             _ => {}
         }
     }
-    let main_index = imports.len() as u32;
+    let start_index = imports.len() as u32;
     let mut data = Vec::new();
-    unsigned(&mut data, main_index);
+    unsigned(&mut data, start_index);
     for ty in imports.iter() {
         let name = import_name(ty);
         data.extend(b"\x03env");
@@ -141,7 +140,7 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
     }
     let mut functions = Vec::new();
     unsigned(&mut functions, 1 + program.functions.len() as u32);
-    for function in std::iter::once(&program.main).chain(&program.functions) {
+    for function in std::iter::once(&program.start).chain(&program.functions) {
         unsigned(&mut functions, intern(function.signature.as_ref().into()));
     }
     // An invoke may occur in a helper used only during global evaluation.
@@ -166,14 +165,20 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
         unsigned(&mut table, targets.len() as u32);
         section(module, 4, &table);
     }
-    let mut export = b"\x01\x04main\x00".to_vec();
-    unsigned(&mut export, main_index);
+    let mut export = Vec::new();
+    unsigned(&mut export, program.exports.len() as u32);
+    for (name, index) in &program.exports {
+        unsigned(&mut export, name.len() as u32);
+        export.extend(name.as_bytes());
+        export.push(0); // function
+        unsigned(&mut export, start_index + index);
+    }
     section(module, 7, &export);
     if !targets.is_empty() {
         let mut elements = vec![1, 0, 0x41, 0, 0x0b]; // active segment at offset 0
         unsigned(&mut elements, targets.len() as u32);
         for i in targets {
-            unsigned(&mut elements, main_index + 1 + i);
+            unsigned(&mut elements, start_index + 1 + i);
         }
         section(module, 9, &elements);
     }
@@ -201,7 +206,7 @@ fn instructions(body: &mut Vec<u8>, ops: &[Op], indices: &Indices, locals: &[u32
                 unsigned(body, i);
             }
             Op::Call(i) => {
-                body.push(0x10); // call, skipping all imports and main
+                body.push(0x10); // call, skipping all imports and start
                 unsigned(body, indices.imports.len() as u32 + 1 + i);
             }
             Op::FunctionRef(i) => {
@@ -306,15 +311,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exports_use_exact_names_and_indices_after_imports() {
+        let p = crate::check(
+            "func id(n:int64)->int64 effects(){n}
+            expose func Pick(x:bool,y:int64,z:int32)->int64 effects(){
+                if x {id(y)} else {if z==int32(0){y}else{-y}}
+            }
+            expose func start()->unit effects(console){whisper(true);}",
+        )
+        .unwrap();
+        let mut sections = Vec::new();
+        interface(&mut sections, &p);
+        let expected: &[&[u8]] = &[
+            &[
+                1, 20, 4, 0x60, 1, 0x7f, 0, 0x60, 0, 0, 0x60, 1, 0x7e, 1, 0x7e, 0x60, 3, 0x7f,
+                0x7e, 0x7f, 1, 0x7e,
+            ],
+            b"\x02\x14\x01\x03env\x0cwhisper_bool\0\0",
+            &[3, 4, 3, 1, 2, 3],
+            b"\x07\x10\x02\x04Pick\0\x03\x05start\0\x01",
+        ];
+        assert_eq!(sections, expected.concat());
+    }
+
+    #[test]
     fn source_effects_are_erased_including_indirect_calls() {
         let source = "func f()->bool effects(){true}
-                      func main()->unit effects(console){whisper(invoke(f));}";
+                      expose func start()->unit effects(console){whisper(invoke(f));}";
         let annotated = source.replace("effects()", "effects(console)");
         assert_eq!(
             emit(&crate::check(source).unwrap()),
             emit(&crate::check(&annotated).unwrap())
         );
-        let empty = "func main()->unit effects(){}";
+        let empty = "expose func start()->unit effects(){}";
         assert_eq!(
             emit(&crate::check(empty).unwrap()),
             emit(&crate::check(&empty.replace("effects()", "effects(console)")).unwrap())
@@ -324,14 +353,14 @@ mod tests {
     #[test]
     fn multi_value_blocks_use_signed_type_indices_and_ordered_results() {
         let p = crate::check(
-            "func main()->unit effects(console){
+            "expose func start()->unit effects(console){
             const x:int64=int64(1); const b:bool=true;
             whisper(invoke(if b{closure(x:int64,b:bool)func()->int64 effects(){if b{x}else{-x}}}
                            else{closure(x:int64,b:bool)func()->int64 effects(){if b{-x}else{x}}}));
         }",
         )
         .unwrap();
-        let ty = &p.main.locals[2];
+        let ty = &p.start.locals[2];
         let block = WasmSignature::block(ty);
         assert_eq!(block.results, [0x7f, 0x7e, 0x7f]);
         let mut indices = interface(&mut Vec::new(), &p);
@@ -357,7 +386,7 @@ mod tests {
             ],
             b"\x02\x0f\x01\x03env\x07whisper\0\0",
             &[3, 4, 3, 1, 2, 3, 4, 4, 1, 112, 0, 1],
-            b"\x07\x08\x01\x04main\0\x01",
+            b"\x07\x09\x01\x05start\0\x01",
             &[9, 7, 1, 0, 65, 0, 11, 1, 3, 10, 48, 3],
             &[
                 31, 1, 4, 127, 65, 10, 16, 2, 33, 1, 33, 0, 32, 0, 32, 1, 33, 3, 33, 2, 32, 3, 65,
@@ -379,7 +408,7 @@ mod tests {
             ],
             b"\x02\x0f\x01\x03env\x07whisper\0\0",
             &[3, 6, 5, 1, 2, 2, 3, 4, 4, 4, 1, 0x70, 0, 2],
-            b"\x07\x08\x01\x04main\0\x01",
+            b"\x07\x09\x01\x05start\0\x01",
             &[9, 8, 1, 0, 0x41, 0, 0x0b, 2, 2, 3, 10, 69, 5],
             &[
                 20, 1, 1, 127, 0x41, 1, 0x10, 4, 0x21, 0, 0x20, 0, 0x41, 2, 0x41, 3, 0x10, 5, 0x10,
@@ -405,24 +434,24 @@ mod tests {
             "func direct()->int32 effects(){int32(7)}
              func b(x:bool)->bool effects(){x}
              func n(x:int32)->int32 effects(){x}
-             func main()->unit effects(console){
+             expose func start()->unit effects(console){
                 whisper(invoke(n,direct()));whisper(invoke(b,true));whisper(invoke(n,int32(1)));
              }",
         )
         .unwrap();
         let mut bytes = Vec::new();
         let indices = interface(&mut bytes, &program);
-        assert_eq!(indices.types.len(), 4); // whisper(s), main, direct, b/n
+        assert_eq!(indices.types.len(), 4); // whisper(s), start, direct, b/n
         assert_eq!(indices.slots, HashMap::from([(2, 0), (1, 1)]));
         let expected: &[&[u8]] = &[
             &[3, 5, 4, 1, 2, 3, 3],
             &[4, 4, 1, 0x70, 0, 2],
-            b"\x07\x08\x01\x04main\0\x02",
+            b"\x07\x09\x01\x05start\0\x02",
             &[9, 8, 1, 0, 0x41, 0, 0x0b, 2, 5, 4],
         ];
         assert!(bytes.ends_with(&expected.concat()));
         let mut body = Vec::new();
-        instructions(&mut body, &program.main.ops, &indices, &[0, 1, 2]);
+        instructions(&mut body, &program.start.ops, &indices, &[0, 1, 2]);
         assert_eq!(
             body,
             [
@@ -437,7 +466,7 @@ mod tests {
     fn compile_time_only_references_need_no_table_or_runtime_initializer() {
         let build = |value| {
             emit(&crate::check(&format!(
-            "func answer()->bool effects(){{true}} const ok:bool={value};func main()->unit effects(console){{whisper(ok);}}"
+            "func answer()->bool effects(){{true}} const ok:bool={value};expose func start()->unit effects(console){{whisper(ok);}}"
         )).unwrap())
         };
         assert_eq!(build("invoke(answer)"), build("answer()"));
@@ -447,13 +476,13 @@ mod tests {
     fn global_blocks_emit_only_literals_and_unit_calls_have_no_result() {
         let source = "const n:int32={const a:int32=int32(40);a+int32(2)};
                       func show()->unit effects(console){whisper(n);}
-                      func main()->unit effects(console){show();}";
+                      expose func start()->unit effects(console){show();}";
         let expected: &[&[u8]] = &[
             b"\0asm\x01\0\0\0",
             &[1, 8, 2, 0x60, 1, 0x7f, 0, 0x60, 0, 0],
             b"\x02\x0f\x01\x03env\x07whisper\0\0",
-            &[3, 3, 2, 1, 1], // main and show share () -> ()
-            b"\x07\x08\x01\x04main\0\x01",
+            &[3, 3, 2, 1, 1], // start and show share () -> ()
+            b"\x07\x09\x01\x05start\0\x01",
             &[10, 13, 2],
             &[4, 0, 0x10, 2, 0x0b],
             &[6, 0, 0x41, 42, 0x10, 0, 0x0b],
@@ -470,7 +499,7 @@ mod tests {
                 const z:bool=b;
                 if z {const w:int64=x; w} else {if y==int32(0){x}else{-x}}
              }
-             func main()->unit effects(console){whisper(f(int64(1),true,int32(2)));}",
+             expose func start()->unit effects(console){whisper(f(int64(1),true,int32(2)));}",
         )
         .unwrap();
         let expected: &[&[u8]] = &[
@@ -497,7 +526,7 @@ mod tests {
     fn blocks_preserve_existing_example_modules_byte_for_byte() {
         let header = b"\0asm\x01\0\0\0";
         let whisper = b"\x02\x0f\x01\x03env\x07whisper\0\0";
-        let main = b"\x07\x08\x01\x04main\0\x01";
+        let start = b"\x07\x09\x01\x05start\0\x01";
         let add: &[&[u8]] = &[
             header,
             &[
@@ -505,7 +534,7 @@ mod tests {
             ],
             whisper,
             &[3, 3, 2, 1, 2],
-            main,
+            start,
             &[10, 20, 2, 10, 0, 0x41, 10, 0x41, 20, 0x10, 2, 0x10, 0, 0x0b],
             &[7, 0, 0x20, 0, 0x20, 1, 0x6a, 0x0b],
         ];
@@ -514,7 +543,7 @@ mod tests {
             &[1, 8, 2, 0x60, 1, 0x7f, 0, 0x60, 0, 0],
             whisper,
             &[3, 2, 1, 1],
-            main,
+            start,
             &[10, 24, 1, 22, 1, 2, 0x7f, 0x41, 10, 0x21, 0],
             &[
                 0x20, 0, 0x41, 5, 0x6a, 0x21, 1, 0x20, 1, 0x41, 3, 0x6b, 0x10, 0, 0x0b,
@@ -525,7 +554,7 @@ mod tests {
             &[1, 12, 3, 0x60, 1, 0x7e, 0, 0x60, 1, 0x7f, 0, 0x60, 0, 0],
             b"\x02\x28\x02\x03env\x0dwhisper_int64\0\0\x03env\x0cwhisper_bool\0\x01",
             &[3, 2, 1, 2],
-            b"\x07\x08\x01\x04main\0\x02",
+            b"\x07\x09\x01\x05start\0\x02",
             &[10, 55, 1, 53, 2, 2, 0x7f, 2, 0x7e, 0x41, 12, 0x21, 0, 0x42],
             &[0xff; 9],
             &[0, 0x21, 2, 0x20, 0, 0x41, 10, 0x4e, 0x21, 1],
@@ -568,7 +597,7 @@ mod tests {
     fn mixed_parameters_use_source_indices_without_local_declarations() {
         let program = crate::check(
             "func choose(a:int64,b:bool,c:int64)->int64 effects(){if b{a}else{c}}
-             func main()->unit effects(console){whisper(choose(int64(4),false,int64(6)));}",
+             expose func start()->unit effects(console){whisper(choose(int64(4),false,int64(6)));}",
         )
         .unwrap();
         let expected: &[&[u8]] = &[
@@ -577,7 +606,7 @@ mod tests {
             &[0x60, 3, 0x7e, 0x7f, 0x7e, 1, 0x7e],
             b"\x02\x15\x01\x03env\x0dwhisper_int64\0\0",
             &[3, 3, 2, 1, 2],
-            b"\x07\x08\x01\x04main\0\x01",
+            b"\x07\x09\x01\x05start\0\x01",
             &[10, 27, 2],
             &[12, 0, 0x42, 4, 0x41, 0, 0x42, 6, 0x10, 2, 0x10, 0, 0x0b],
             &[
@@ -594,7 +623,7 @@ mod tests {
              func b(x:int32,y:int64)->int32 effects(){if y==int64(1){x}else{-x}}
              func c(y:int64,x:int32)->int32 effects(){b(x,y)}
              func d(x:int32,y:int64)->int64 effects(){if x==int32(0){y}else{-y}}
-             func main()->unit effects(console){whisper(a(b(int32(1),int64(2))==c(int64(3),int32(4)),d(int32(5),int64(6))));}",
+             expose func start()->unit effects(console){whisper(a(b(int32(1),int64(2))==c(int64(3),int32(4)),d(int32(5),int64(6))));}",
         )
         .unwrap();
         let mut bytes = Vec::new();
@@ -606,7 +635,7 @@ mod tests {
             &[0x60, 2, 0x7f, 0x7e, 1, 0x7e],
             b"\x02\x14\x01\x03env\x0cwhisper_bool\0\0",
             &[3, 6, 5, 1, 2, 2, 3, 4],
-            b"\x07\x08\x01\x04main\0\x01",
+            b"\x07\x09\x01\x05start\0\x01",
         ];
         assert_eq!(bytes, expected.concat());
     }
@@ -615,7 +644,7 @@ mod tests {
     fn signature_counts_indices_and_parameter_counts_cross_127() {
         use crate::analysis::Function;
         use crate::types::Signature;
-        let mut program = crate::check("func main()->unit effects(console){}").unwrap();
+        let mut program = crate::check("expose func start()->unit effects(console){}").unwrap();
         for n in (1..=128).chain([128]) {
             program.functions.push(Function {
                 signature: Signature {
@@ -631,7 +660,7 @@ mod tests {
         }
         let mut bytes = Vec::new();
         interface(&mut bytes, &program);
-        let mut expected = vec![1, 0xc6, 0x44, 0x81, 1, 0x60, 0, 0]; // 129 types including main
+        let mut expected = vec![1, 0xc6, 0x44, 0x81, 1, 0x60, 0, 0]; // 129 types including start
         for n in 1..=128 {
             expected.extend([0x60, n]);
             if n == 128 {
@@ -643,7 +672,7 @@ mod tests {
         expected.extend([3, 0x86, 1, 0x82, 1]); // 130 functions
         expected.extend(0..=127);
         expected.extend([0x80, 1, 0x80, 1]); // type 128 twice
-        expected.extend(b"\x07\x08\x01\x04main\0\0");
+        expected.extend(b"\x07\x09\x01\x05start\0\0");
         assert_eq!(bytes, expected);
         let mut body = Vec::new();
         instructions(
@@ -664,36 +693,36 @@ mod tests {
             &[1, 12, 3, 0x60, 1, 0x7f, 0, 0x60, 0, 0, 0x60, 0, 1, 0x7f],
             b"\x02\x0f\x01\x03env\x07whisper\0\0",
             &[3, 3, 2, 1, 2],
-            b"\x07\x08\x01\x04main\0\x01",
+            b"\x07\x09\x01\x05start\0\x01",
             &[10, 13, 2],
-            &[6, 0, 0x10, 2, 0x10, 0, 0x0b], // main: call answer; call whisper
+            &[6, 0, 0x10, 2, 0x10, 0, 0x0b], // start: call answer; call whisper
             &[4, 0, 0x41, 42, 0x0b],         // answer: i32.const 42
         ];
         assert_eq!(emit(&program), expected.concat());
     }
 
     #[test]
-    fn private_results_share_signatures_and_calls_follow_imports_and_main() {
+    fn private_results_share_signatures_and_calls_follow_imports_and_start() {
         let program = crate::check(
             "func n()->int64 effects(){int64(1)}
              func ok()->bool effects(){n()==int64(1)}
              func answer()->int32 effects(){if ok() {int32(42)} else {int32(0)}}
-             func main()->unit effects(console){whisper(answer());}",
+             expose func start()->unit effects(console){whisper(answer());}",
         )
         .unwrap();
         let mut interface_bytes = Vec::new();
         let indices = interface(&mut interface_bytes, &program);
         assert_eq!(indices.imports, [Type::Int32]);
         let expected: &[&[u8]] = &[
-            &[1, 16, 4, 0x60, 1, 0x7f, 0, 0x60, 0, 0], // whisper, main
+            &[1, 16, 4, 0x60, 1, 0x7f, 0, 0x60, 0, 0], // whisper, start
             &[0x60, 0, 1, 0x7e, 0x60, 0, 1, 0x7f],     // () -> i64, () -> i32
             b"\x02\x0f\x01\x03env\x07whisper\0\0",
-            &[3, 5, 4, 1, 2, 3, 3], // main, n, ok, answer
-            b"\x07\x08\x01\x04main\0\x01",
+            &[3, 5, 4, 1, 2, 3, 3], // start, n, ok, answer
+            b"\x07\x09\x01\x05start\0\x01",
         ];
         assert_eq!(interface_bytes, expected.concat());
         let mut body = Vec::new();
-        encode_body(&mut body, &program.main.ops, &indices, &[], 0);
+        encode_body(&mut body, &program.start.ops, &indices, &[], 0);
         assert_eq!(body, [6, 0, 0x10, 4, 0x10, 0, 0x0b]); // call answer; call whisper
     }
 
@@ -701,9 +730,9 @@ mod tests {
     fn module_encodes_the_abi_locals_and_instruction_stream() {
         use crate::types::{Literal::Int32, Type};
         use Op::*;
-        let mut program = crate::check("func main()->unit effects(console){}").unwrap();
-        program.main.locals = vec![Type::Int32];
-        program.main.ops = vec![
+        let mut program = crate::check("expose func start()->unit effects(console){}").unwrap();
+        program.start.locals = vec![Type::Int32];
+        program.start.ops = vec![
             Literal(Int32(-65)),
             Bind(0),
             Read(0),
@@ -723,9 +752,9 @@ mod tests {
             b"whisper",
             &[0, 0],       // import function 0
             &[3, 2, 1, 1], // one defined function of type 1
-            &[7, 8, 1, 4],
-            b"main",
-            &[0, 1],                         // export function 1
+            &[7, 9, 1, 5],
+            b"start",
+            &[0, 1],                         // expose function 1
             &[10, 21, 1, 19],                // one 19-byte body
             &[1, 1, 0x7f],                   // one i32 local
             &[0x41, 0xbf, 0x7f, 0x21, 0],    // i32.const -65; local.set 0
@@ -738,12 +767,12 @@ mod tests {
     #[test]
     fn signed_i64_condition_and_result_use_native_block_instructions() {
         let program = crate::check(
-            "func main()->unit effects(console){whisper(if int64(-1) < int64(0) { int64(3)+int64(4) } else { int64(5)-int64(6) });}",
+            "expose func start()->unit effects(console){whisper(if int64(-1) < int64(0) { int64(3)+int64(4) } else { int64(5)-int64(6) });}",
         )
         .unwrap();
         let mut body = Vec::new();
         let indices = interface(&mut Vec::new(), &program);
-        instructions(&mut body, &program.main.ops, &indices, &[]);
+        instructions(&mut body, &program.start.ops, &indices, &[]);
         assert_eq!(
             body,
             [

@@ -7,6 +7,6 @@ func bind(output: func(int32) -> unit effects(console), n: int32)
     }
 }
 
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     invoke(bind(show, int32(42)));
 }

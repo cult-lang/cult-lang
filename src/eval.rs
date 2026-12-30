@@ -155,7 +155,7 @@ mod tests {
             if depth >= 63 {
                 let src = format!(
                     "func run(x:bool)->bool effects(){{{body}}}
-                    const ok:bool=run(true);func main()->unit effects(console){{whisper(ok);}}"
+                    const ok:bool=run(true);expose func start()->unit effects(console){{whisper(ok);}}"
                 );
                 if depth == 63 {
                     check(&src).unwrap();
@@ -174,11 +174,11 @@ mod tests {
                        }
                        const chosen:closure(int64,bool)func()->int64 effects()=make(int64(42),false);
                        const folded:int64=invoke(chosen);
-                       func main()->unit effects(console){whisper(folded);whisper(invoke(make(int64(42),false)));}",
+                       expose func start()->unit effects(console){whisper(folded);whisper(invoke(make(int64(42),false)));}",
         )
         .unwrap();
-        assert_eq!(p.main.ops[0], Op::Literal(Int64(-42)));
-        let init = &p.main.ops[2..5];
+        assert_eq!(p.start.ops[0], Op::Literal(Int64(-42)));
+        let init = &p.start.ops[2..5];
         let mut fuel = 7;
         assert_eq!(evaluate(init, 0, &p.functions, &mut fuel), None);
         let mut fuel = 8;
@@ -201,11 +201,11 @@ mod tests {
              func pick(b:bool)->func(int64)->int64 effects() effects(){if b{inc}else{dec}}
              const chosen:func(int64)->int64 effects()=invoke(pick,false);
              const answer:int64={const f:func(int64)->int64 effects()=chosen;invoke(f,invoke(inc,int64(42)))};
-             func main()->unit effects(console){whisper(answer);whisper(invoke(chosen,int64(1)));}",
+             expose func start()->unit effects(console){whisper(answer);whisper(invoke(chosen,int64(1)));}",
         )
         .unwrap();
         assert_eq!(
-            &p.main.ops[..3],
+            &p.start.ops[..3],
             &[
                 Op::Literal(Int64(42)),
                 Op::Whisper(Type::Int64),
@@ -217,8 +217,8 @@ mod tests {
     #[test]
     fn indirect_calls_share_fuel_and_depth_even_for_a_cyclic_instruction_stream() {
         let mut p =
-            check("func one()->bool effects(){true} func main()->unit effects(console){whisper(invoke(one));}").unwrap();
-        let init = &p.main.ops[..2];
+            check("func one()->bool effects(){true} expose func start()->unit effects(console){whisper(invoke(one));}").unwrap();
+        let init = &p.start.ops[..2];
         let mut fuel = 3;
         assert_eq!(
             evaluate(init, 0, &p.functions, &mut fuel),
@@ -278,12 +278,12 @@ mod tests {
                            else {choose(flag,base+int32(9))};
              const m:int64=if n==int32(8) {-int64(-9223372036854775808)}
                            else {if false {int64(0)} else {int64(1)}};
-             func main()->unit effects(console){whisper(base);whisper(n);whisper(m);}",
+             expose func start()->unit effects(console){whisper(base);whisper(n);whisper(m);}",
         )
         .unwrap();
-        assert!(program.main.locals.is_empty());
+        assert!(program.start.locals.is_empty());
         assert_eq!(
-            program.main.ops,
+            program.start.ops,
             [
                 Op::Literal(Int32(i32::MIN)),
                 Op::Whisper(Type::Int32),
@@ -311,7 +311,7 @@ mod tests {
             let call = format!("f{count}()");
             let program = |value: &str| {
                 format!(
-                    "{source} const result:int32={value}; func main()->unit effects(console){{whisper(result);}}"
+                    "{source} const result:int32={value}; expose func start()->unit effects(console){{whisper(result);}}"
                 )
             };
             let bad = program(&call);
@@ -339,7 +339,7 @@ mod tests {
     fn evaluator_cannot_dispatch_an_overdeclared_function() {
         let p = check(
             "func f()->bool effects(console){true}
-                       func main()->unit effects(console){whisper(f());}",
+                       expose func start()->unit effects(console){whisper(f());}",
         )
         .unwrap();
         let indirect = [
