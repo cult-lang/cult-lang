@@ -1,15 +1,15 @@
-func add(a: int32, b: int32) -> int32 { a + b }
-func subtract(a: int32, b: int32) -> int32 { a - b }
+func add(a: int32, b: int32) -> int32 effects() { a + b }
+func subtract(a: int32, b: int32) -> int32 effects() { a - b }
 
-func choose(condition: bool) -> func(int32, int32) -> int32 {
+func choose(condition: bool) -> func(int32, int32) -> int32 effects() effects() {
     if condition { add } else { subtract }
 }
 
-func apply(operation: func(int32, int32) -> int32, a: int32, b: int32) -> int32 {
+func apply(operation: func(int32, int32) -> int32 effects(), a: int32, b: int32) -> int32 effects() {
     invoke(operation, a, b)
 }
 
-func main() -> unit {
-    const operation: func(int32, int32) -> int32 = choose(true);
+func main() -> unit effects(console) {
+    const operation: func(int32, int32) -> int32 effects() = choose(true);
     whisper(apply(operation, int32(2), int32(3)));
 }

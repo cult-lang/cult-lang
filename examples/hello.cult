@@ -1,4 +1,4 @@
-func main() -> unit {
+func main() -> unit effects(console) {
     const a: int32 = int32(10);
     const b: int32 = a + int32(5);
     whisper(b - int32(3));

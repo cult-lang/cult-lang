@@ -1,7 +1,7 @@
 use crate::diagnostic::{Diagnostic, Error};
 use crate::lexer::{Kind, Token};
 use crate::source::Span;
-use crate::types::{Literal, Operator, Signature, Type};
+use crate::types::{Effects, Literal, Operator, Signature, Type};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Name<'a> {
@@ -34,8 +34,8 @@ pub struct Block<'a> {
 pub struct Closure<'a> {
     pub captures: Vec<Parameter<'a>>,
     pub params: Vec<Parameter<'a>>,
-    pub result: Type,
-    pub body: Block<'a>,
+    pub effects: Effects,
+    pub body: FunctionBody<'a>,
 }
 
 #[derive(Debug)]
@@ -44,6 +44,7 @@ pub enum Item<'a> {
     Function {
         name: Name<'a>,
         params: Vec<Parameter<'a>>,
+        effects: Effects,
         body: FunctionBody<'a>,
         span: Span,
     },
@@ -51,14 +52,14 @@ pub enum Item<'a> {
 
 #[derive(Debug)]
 pub enum FunctionBody<'a> {
-    Pure(Type, Block<'a>),
+    Value(Type, Block<'a>),
     Unit(Vec<Statement<'a>>),
 }
 
 #[derive(Debug)]
 pub enum Statement<'a> {
     Const(Constant<'a>),
-    Whisper(Expr<'a>),
+    Whisper(Span, Expr<'a>),
     Call(Name<'a>, Vec<Expr<'a>>),
 }
 
@@ -186,12 +187,14 @@ impl<'a> Parser<'_, 'a> {
                     }
                     Ok(ty)
                 })?;
-                let result = Some(self.pure_result(depth + 1)?);
+                self.arrow()?;
+                let (result, effects) = self.result(depth + 1)?;
                 return Ok(Type::Func(
                     Signature {
                         captures,
                         params,
                         result,
+                        effects,
                     }
                     .into(),
                 ));
@@ -202,12 +205,34 @@ impl<'a> Parser<'_, 'a> {
         Ok(ty)
     }
 
-    fn pure_result(&mut self, depth: usize) -> Result<Type, Diagnostic> {
-        self.arrow()?;
-        if self.peek().kind == Kind::Unit {
-            return Err(self.error(Error::UnitRelic));
+    fn result(&mut self, depth: usize) -> Result<(Option<Type>, Effects), Diagnostic> {
+        let ty = if self.peek().kind == Kind::Unit {
+            self.advance();
+            None
+        } else {
+            Some(self.ty(depth)?)
+        };
+        if self.peek().kind != Kind::Name("effects") {
+            return Err(self.error(Error::MissingEffects));
         }
-        self.ty(depth)
+        self.advance();
+        self.expect('(')?;
+        let mut effects = Effects::Empty;
+        self.list(|p| {
+            let token = p.peek();
+            match token.kind {
+                Kind::Name("console") => (),
+                Kind::Name(other) => return Err(p.error(Error::UnknownEffect(other.into()))),
+                _ => return Err(p.error(Error::ExpectedEffect)),
+            }
+            if effects == Effects::Console {
+                return Err(p.error(Error::DuplicateEffect));
+            }
+            p.advance();
+            effects = Effects::Console;
+            Ok(())
+        })?;
+        Ok((ty, effects))
     }
 
     fn capture_type(&mut self, depth: usize) -> Result<Type, Diagnostic> {
@@ -258,7 +283,7 @@ impl<'a> Parser<'_, 'a> {
         Ok(name)
     }
 
-    fn closure(&mut self, depth: usize) -> Result<Closure<'a>, Diagnostic> {
+    fn closure(&mut self, depth: usize) -> Result<(Closure<'a>, usize), Diagnostic> {
         let captures = self.captures(|p| {
             let name = p.typed_name()?;
             Ok(Parameter {
@@ -269,14 +294,17 @@ impl<'a> Parser<'_, 'a> {
         self.advance();
         self.expect('(')?;
         let (params, _) = self.list(Self::parameter)?;
-        let result = self.pure_result(0)?;
-        let body = self.block(depth + 1)?;
-        Ok(Closure {
-            captures,
-            params,
-            result,
-            body,
-        })
+        self.arrow()?;
+        let (effects, body, end) = self.function_body(depth + 1)?;
+        Ok((
+            Closure {
+                captures,
+                params,
+                effects,
+                body,
+            },
+            end,
+        ))
     }
 
     // The caller consumed '('. A comma always requires another item.
@@ -325,23 +353,11 @@ impl<'a> Parser<'_, 'a> {
                         error: Error::MainSignature,
                     });
                 }
-                let (body, end) = if unit {
-                    self.advance();
-                    self.expect('{')?;
-                    let mut statements = Vec::new();
-                    while !matches!(self.peek().kind, Kind::Symbol('}') | Kind::Eof) {
-                        statements.push(self.statement()?);
-                    }
-                    (FunctionBody::Unit(statements), self.expect('}')?.end)
-                } else {
-                    let ty = self.ty(0)?;
-                    let block = self.block(0)?;
-                    let end = block.span.end;
-                    (FunctionBody::Pure(ty, block), end)
-                };
+                let (effects, body, end) = self.function_body(0)?;
                 Ok(Item::Function {
                     name,
                     params,
+                    effects,
                     body,
                     span: Span { start, end },
                 })
@@ -354,21 +370,43 @@ impl<'a> Parser<'_, 'a> {
         }
     }
 
-    fn statement(&mut self) -> Result<Statement<'a>, Diagnostic> {
+    fn function_body(
+        &mut self,
+        depth: usize,
+    ) -> Result<(Effects, FunctionBody<'a>, usize), Diagnostic> {
+        let (result, effects) = self.result(0)?;
+        if let Some(ty) = result {
+            let block = self.block(depth)?;
+            let end = block.span.end;
+            return Ok((effects, FunctionBody::Value(ty, block), end));
+        }
+        self.expect('{')?;
+        let mut statements = Vec::new();
+        while !matches!(self.peek().kind, Kind::Symbol('}') | Kind::Eof) {
+            statements.push(self.statement(depth)?);
+        }
+        Ok((
+            effects,
+            FunctionBody::Unit(statements),
+            self.expect('}')?.end,
+        ))
+    }
+
+    fn statement(&mut self, depth: usize) -> Result<Statement<'a>, Diagnostic> {
         match self.peek().kind {
-            Kind::Const => Ok(Statement::Const(self.constant(0)?)),
+            Kind::Const => Ok(Statement::Const(self.constant(depth)?)),
             Kind::Whisper => {
-                self.advance();
+                let span = self.advance().span;
                 self.expect('(')?;
-                let value = self.expression(0)?;
+                let value = self.expression(depth)?;
                 self.expect(')')?;
                 self.expect(';')?;
-                Ok(Statement::Whisper(value))
+                Ok(Statement::Whisper(span, value))
             }
             Kind::Name(_) | Kind::Invoke if self.tokens[1].kind == Kind::Symbol('(') => {
                 let name = self.callee()?;
                 self.advance();
-                let (args, _) = self.list(|p| p.expression(1))?;
+                let (args, _) = self.list(|p| p.expression(depth + 1))?;
                 if self.peek().kind == Kind::Symbol('(') {
                     return Err(self.error(Error::DirectRelicCall));
                 }
@@ -481,8 +519,8 @@ impl<'a> Parser<'_, 'a> {
                 ExprKind::Literal(Literal::Bool(value))
             }
             Kind::Closure => {
-                let closure = self.closure(depth)?;
-                span.end = closure.body.span.end;
+                let (closure, end) = self.closure(depth)?;
+                span.end = end;
                 ExprKind::Closure(Box::new(closure))
             }
             Kind::Symbol('-') => {
@@ -586,7 +624,7 @@ mod tests {
     use crate::lexer::lex;
 
     fn unit(statements: &str) -> String {
-        format!("func main()->unit{{{statements}}}")
+        format!("func main()->unit effects(console){{{statements}}}")
     }
 
     fn single_output<'a>(item: &'a Item<'a>) -> &'a Expr<'a> {
@@ -597,7 +635,7 @@ mod tests {
         else {
             panic!()
         };
-        let [Statement::Whisper(expr)] = statements.as_slice() else {
+        let [Statement::Whisper(_, expr)] = statements.as_slice() else {
             panic!()
         };
         expr
@@ -605,8 +643,10 @@ mod tests {
 
     #[test]
     fn closure_annotations_and_expressions_keep_distinct_spans() {
-        let expr = "closure(func:int32,f:func(int32)->bool) func(n:int32)->bool {invoke(f,func+n)}";
-        let source = format!("const c:closure(int32,func(int32)->bool)func(int32)->bool={expr};");
+        let expr = "closure(func:int32,f:func(int32)->bool effects()) func(n:int32)->bool effects() {invoke(f,func+n)}";
+        let source = format!(
+            "const c:closure(int32,func(int32)->bool effects())func(int32)->bool effects()={expr};"
+        );
         let ast = parse(&lex(&source).unwrap()).unwrap();
         let Item::Const(c) = &ast[0] else { panic!() };
         let ExprKind::Closure(literal) = &c.value.kind else {
@@ -615,14 +655,17 @@ mod tests {
         let text = |s: Span| &source[s.start..s.end];
         assert_eq!(
             c.ty.to_string(),
-            "closure(int32, func(int32) -> bool) func(int32) -> bool"
+            "closure(int32, func(int32) -> bool effects()) func(int32) -> bool effects()"
         );
         assert_eq!(text(c.value.span), expr);
         assert_eq!(text(literal.captures[0].name.span), "func");
         assert_eq!(text(literal.captures[1].name.span), "f");
         assert_eq!(text(literal.params[0].name.span), "n");
-        assert_eq!(text(literal.body.span), "{invoke(f,func+n)}");
-        assert_eq!(text(literal.body.result.span), "invoke(f,func+n)");
+        let FunctionBody::Value(_, block) = &literal.body else {
+            panic!()
+        };
+        assert_eq!(text(block.span), "{invoke(f,func+n)}");
+        assert_eq!(text(block.result.span), "invoke(f,func+n)");
         for end in 1..source.len() {
             let prefix = &source[..end];
             if let Ok(tokens) = lex(prefix) {
@@ -636,59 +679,63 @@ mod tests {
     fn malformed_capture_lists_and_bodies_point_to_the_offending_token() {
         for (src, error, token) in [
             ("const closure:bool=true;", Error::ExpectedName, "closure"),
-            ("const c:closure()func()->bool=x;", Error::EmptyCapture, ")"),
             (
-                "const c:closure(x:bool)func()->bool=x;",
+                "const c:closure()func()->bool effects()=x;",
+                Error::EmptyCapture,
+                ")",
+            ),
+            (
+                "const c:closure(x:bool)func()->bool effects()=x;",
                 Error::ExpectedType,
                 "x",
             ),
             (
-                "const c:closure(bool,)func()->bool=x;",
+                "const c:closure(bool,)func()->bool effects()=x;",
                 Error::TrailingComma,
                 ",",
             ),
             (
-                "const c:closure(bool)fn()->bool=x;",
+                "const c:closure(bool)fn()->bool effects()=x;",
                 Error::ExpectedFunc,
                 "fn",
             ),
             (
-                "const c:closure(closure(bool)func()->bool)func()->bool=x;",
+                "const c:closure(closure(bool)func()->bool effects())func()->bool effects()=x;",
                 Error::CaptureClosure,
                 "closure",
             ),
             (
                 "const c:closure(bool)func()->unit=x;",
-                Error::UnitRelic,
-                "unit",
+                Error::MissingEffects,
+                "=",
             ),
             (
-                "const c:bool=closure()func()->bool{true};",
+                "const c:bool=closure()func()->bool effects(){true};",
                 Error::EmptyCapture,
                 ")",
             ),
             (
-                "const c:bool=closure(x)func()->bool{x};",
+                "const c:bool=closure(x)func()->bool effects(){x};",
                 Error::MissingParameterType,
                 ")",
             ),
             (
-                "const c:bool=closure(x:bool,)func()->bool{x};",
+                "const c:bool=closure(x:bool,)func()->bool effects(){x};",
                 Error::TrailingComma,
                 ",",
             ),
             (
                 "const c:bool=closure(x:bool)func()->unit{};",
-                Error::UnitRelic,
-                "unit",
+                Error::MissingEffects,
+                "{",
             ),
             (
-                "const c:bool=closure(x:bool)func()->bool{};",
+                "const c:bool=closure(x:bool)func()->bool effects(){};",
                 Error::ExpectedOperand,
                 "}",
             ),
             (
-                "const c:bool=closure(x:bool)func()->bool{x}();",
+                "const c:bool=closure(x:bool)func()->bool effects(){x}();",
                 Error::DirectRelicCall,
                 "(",
             ),
@@ -704,7 +751,7 @@ mod tests {
         for (prefix, repeated, error) in [
             (
                 "const c:bool=",
-                "closure(x:bool)func()->bool{",
+                "closure(x:bool)func()->bool effects(){",
                 Error::TooDeep,
             ),
             ("const c:", "closure(bool)func()->", Error::TypeTooDeep),
@@ -713,37 +760,45 @@ mod tests {
             ("const c:bool=closure(", "x:bool,", Error::CaptureLimit),
             (
                 "const c:closure(bool)func(",
-                "closure(bool)func()->bool,",
+                "closure(bool)func()->bool effects(),",
                 Error::LayoutLimit,
             ),
         ] {
             let src = format!("{prefix}{}", repeated.repeat(10_000));
             assert_eq!(parse(&lex(&src).unwrap()).unwrap_err().error, error);
         }
-        let src = format!("const c:{}bool=x;", "closure(bool)func()->".repeat(64));
+        let src = format!(
+            "const c:{}bool{}=x;",
+            "closure(bool)func()->".repeat(64),
+            " effects()".repeat(64)
+        );
         parse(&lex(&src).unwrap()).unwrap();
     }
 
     #[test]
-    fn function_annotations_require_explicit_pure_signatures() {
-        let source = "const f:func(func()->int64,bool)->func(int32)->bool=g;";
+    fn function_annotations_require_explicit_signatures() {
+        let source =
+            "const f:func(func()->int64 effects(),bool)->func(int32)->bool effects() effects()=g;";
         let ast = parse(&lex(source).unwrap()).unwrap();
         let [Item::Const(c)] = ast.as_slice() else {
             panic!()
         };
         assert_eq!(
             c.ty.to_string(),
-            "func(func() -> int64, bool) -> func(int32) -> bool"
+            "func(func() -> int64 effects(), bool) -> func(int32) -> bool effects() effects()"
         );
         for (ty, error) in [
             ("func", Error::ExpectedSymbol('(')),
             ("func(bool)", Error::MissingReturnType),
             ("func()->", Error::ExpectedType),
-            ("func(a:bool)->bool", Error::ExpectedType),
-            ("func(bool,)->bool", Error::TrailingComma),
-            ("func(unit)->bool", Error::UnitType),
-            ("func(func()->unit)->bool", Error::UnitRelic),
-            ("func()->func(int32)->unit", Error::UnitRelic),
+            ("func(a:bool)->bool effects()", Error::ExpectedType),
+            ("func(bool,)->bool effects()", Error::TrailingComma),
+            ("func(unit)->bool effects()", Error::UnitType),
+            ("func(func()->unit)->bool effects()", Error::MissingEffects),
+            (
+                "func()->func(int32)->unit effects(console)",
+                Error::MissingEffects,
+            ),
         ] {
             let source = format!("const f:{ty}=g;");
             assert_eq!(
@@ -755,8 +810,58 @@ mod tests {
     }
 
     #[test]
+    fn effect_annotation_errors_point_at_the_first_offending_token() {
+        for (source, error, token) in [
+            ("func main()->unit {}", Error::MissingEffects, "{"),
+            ("func f()->bool", Error::MissingEffects, ""),
+            (
+                "func f(g:func()->bool)->bool effects(){true}",
+                Error::MissingEffects,
+                ")",
+            ),
+            (
+                "const x:closure(bool)func()->bool=g;",
+                Error::MissingEffects,
+                "=",
+            ),
+            (
+                "const x:bool=closure(a:bool)func()->bool{a};",
+                Error::MissingEffects,
+                "{",
+            ),
+            (
+                "func main()->unit effects(io){}",
+                Error::UnknownEffect("io".into()),
+                "io",
+            ),
+            (
+                "func main()->unit effects(whisper){}",
+                Error::ExpectedEffect,
+                "whisper",
+            ),
+            (
+                "const f:func()->unit effects(console,console)=x;",
+                Error::DuplicateEffect,
+                "console",
+            ),
+            (
+                "func main()->unit effects(console,){}",
+                Error::TrailingComma,
+                ",",
+            ),
+        ] {
+            let d = parse(&lex(source).unwrap()).unwrap_err();
+            assert_eq!(d.error, error, "{source}");
+            assert_eq!(&source[d.span.start..d.span.end], token);
+            if error == Error::DuplicateEffect {
+                assert_eq!(d.span.start, source.rfind(token).unwrap());
+            }
+        }
+    }
+
+    #[test]
     fn type_depth_is_bounded_along_parameters_and_results() {
-        for (open, close) in [("func(", ")->bool"), ("func()->", "")] {
+        for (open, close) in [("func(", ")->bool effects()"), ("func()->", " effects()")] {
             for n in [64, 65, 10_000] {
                 let source = format!("const f:{}bool{}=g;", open.repeat(n), close.repeat(n));
                 let ast = parse(&lex(&source).unwrap());
@@ -768,7 +873,7 @@ mod tests {
             }
         }
         let source = format!(
-            "func id(b:bool)->bool{{b}} func main()->unit{{whisper({}true{});}}",
+            "func id(b:bool)->bool effects(){{b}} func main()->unit effects(console){{whisper({}true{});}}",
             "invoke(id,".repeat(64),
             ")".repeat(64)
         );
@@ -797,7 +902,7 @@ mod tests {
         let [
             Statement::Call(print, args),
             Statement::Const(n),
-            Statement::Whisper(value),
+            Statement::Whisper(_, value),
             Statement::Call(finish, empty),
         ] = statements.as_slice()
         else {
@@ -815,39 +920,63 @@ mod tests {
     fn unit_is_return_only_and_statement_bodies_have_no_result() {
         for (source, error) in [
             ("const x:unit=true;", Error::UnitType),
-            ("func f(x:unit)->unit{}", Error::UnitType),
-            ("func main()->unit{const x:unit=true;}", Error::UnitType),
-            ("func main()->unit{whisper(unit);}", Error::UnitType),
-            ("func main()->unit{true}", Error::ExpectedUnitStatement),
-            ("func main()->unit{int32(1);}", Error::ExpectedUnitStatement),
-            ("func main()->unit{(f());}", Error::ExpectedUnitStatement),
-            ("func main()->unit{f()}", Error::ExpectedSymbol(';')),
-            ("func main()->unit{f(true,);}", Error::TrailingComma),
+            ("func f(x:unit)->unit effects(console){}", Error::UnitType),
             (
-                "func main()->unit{whisper(false)}",
+                "func main()->unit effects(console){const x:unit=true;}",
+                Error::UnitType,
+            ),
+            (
+                "func main()->unit effects(console){whisper(unit);}",
+                Error::UnitType,
+            ),
+            (
+                "func main()->unit effects(console){true}",
+                Error::ExpectedUnitStatement,
+            ),
+            (
+                "func main()->unit effects(console){int32(1);}",
+                Error::ExpectedUnitStatement,
+            ),
+            (
+                "func main()->unit effects(console){(f());}",
+                Error::ExpectedUnitStatement,
+            ),
+            (
+                "func main()->unit effects(console){f()}",
                 Error::ExpectedSymbol(';'),
             ),
             (
-                "func main()->unit{func nested()->unit{}}",
+                "func main()->unit effects(console){f(true,);}",
+                Error::TrailingComma,
+            ),
+            (
+                "func main()->unit effects(console){whisper(false)}",
+                Error::ExpectedSymbol(';'),
+            ),
+            (
+                "func main()->unit effects(console){func nested()->unit effects(console){}}",
                 Error::ExpectedUnitStatement,
             ),
             (
-                "func main()->unit{if true{true}else{false}}",
+                "func main()->unit effects(console){if true{true}else{false}}",
                 Error::ExpectedUnitStatement,
             ),
             (
-                "func main()->unit{whisper({print(); true});}",
+                "func main()->unit effects(console){whisper({print(); true});}",
                 Error::StatementInExpression,
             ),
             (
-                "func main()->unit{const a:bool=whisper(true);}",
+                "func main()->unit effects(console){const a:bool=whisper(true);}",
                 Error::StatementInExpression,
             ),
             (
-                "func main()->unit{whisper(false);",
+                "func main()->unit effects(console){whisper(false);",
                 Error::ExpectedSymbol('}'),
             ),
-            ("func main()->unit{};", Error::ExpectedStatement),
+            (
+                "func main()->unit effects(console){};",
+                Error::ExpectedStatement,
+            ),
         ] {
             assert_eq!(
                 parse(&lex(source).unwrap()).unwrap_err().error,
@@ -859,11 +988,11 @@ mod tests {
 
     #[test]
     fn block_declarations_and_results_keep_separate_spans() {
-        let source = "func f()->bool{const x:bool={ true }; if x {const y:bool=x; y} else {false}}";
+        let source = "func f()->bool effects(){const x:bool={ true }; if x {const y:bool=x; y} else {false}}";
         let ast = parse(&lex(source).unwrap()).unwrap();
         let [
             Item::Function {
-                body: FunctionBody::Pure(_, body),
+                body: FunctionBody::Value(_, body),
                 ..
             },
         ] = ast.as_slice()
@@ -871,7 +1000,7 @@ mod tests {
             panic!()
         };
         let text = |s: Span| &source[s.start..s.end];
-        assert_eq!(text(body.span), &source[14..]);
+        assert_eq!(text(body.span), &source[24..]);
         let [x] = body.locals.as_slice() else {
             panic!()
         };
@@ -914,7 +1043,11 @@ mod tests {
                 Error::StatementInExpression,
                 "whisper",
             ),
-            ("func g()->bool{true} g()", Error::ExpectedSymbol('}'), "g"),
+            (
+                "func g()->bool effects(){true} g()",
+                Error::ExpectedSymbol('}'),
+                "g",
+            ),
             (
                 "true const x:bool=false; x",
                 Error::ExpectedSymbol('}'),
@@ -922,7 +1055,7 @@ mod tests {
             ),
         ] {
             for source in [
-                format!("func f()->bool{{{contents}}}"),
+                format!("func f()->bool effects(){{{contents}}}"),
                 unit(&format!("whisper({{{contents}}});")),
                 unit(&format!("whisper(if true{{{contents}}}else{{false}});")),
                 unit(&format!("whisper(if false{{true}}else{{{contents}}});")),
@@ -940,14 +1073,15 @@ mod tests {
 
     #[test]
     fn function_and_call_spans_include_delimiters_but_names_do_not() {
-        let source = "func ready() -> bool { true }\nfunc main()->unit{whisper(ready ( ));}";
+        let source = "func ready() -> bool effects() { true }\nfunc main()->unit effects(console){whisper(ready ( ));}";
         let ast = parse(&lex(source).unwrap()).unwrap();
         let [
             Item::Function {
                 params,
                 name,
-                body: FunctionBody::Pure(Type::Bool, body),
+                body: FunctionBody::Value(Type::Bool, body),
                 span,
+                effects: Effects::Empty,
             },
             main,
         ] = ast.as_slice()
@@ -956,7 +1090,7 @@ mod tests {
         };
         assert_eq!(
             &source[span.start..span.end],
-            "func ready() -> bool { true }"
+            "func ready() -> bool effects() { true }"
         );
         assert_eq!(&source[name.span.start..name.span.end], "ready");
         assert!(params.is_empty());
@@ -975,8 +1109,8 @@ mod tests {
 
     #[test]
     fn parameter_names_and_argument_expressions_keep_their_own_spans() {
-        let source = "func f(a: int64, flag: bool) -> int64 { a }
-                      func main()->unit{whisper(f( -n + g(n, true), (x != y) ));}";
+        let source = "func f(a: int64, flag: bool) -> int64 effects() { a }
+                      func main()->unit effects(console){whisper(f( -n + g(n, true), (x != y) ));}";
         let ast = parse(&lex(source).unwrap()).unwrap();
         let [Item::Function { params, .. }, main] = ast.as_slice() else {
             panic!("{ast:?}");
@@ -1005,8 +1139,14 @@ mod tests {
     #[test]
     fn functions_require_parentheses_a_type_and_a_result() {
         for (source, error) in [
-            ("func f -> bool { true }", Error::ExpectedSymbol('(')),
-            ("func f(x) -> bool { x }", Error::MissingParameterType),
+            (
+                "func f -> bool effects() { true }",
+                Error::ExpectedSymbol('('),
+            ),
+            (
+                "func f(x) -> bool effects() { x }",
+                Error::MissingParameterType,
+            ),
             ("func f(x bool)", Error::MissingParameterType),
             ("func f(: bool)", Error::ExpectedName),
             ("func f(bool: bool)", Error::ExpectedName),
@@ -1017,46 +1157,55 @@ mod tests {
             ("func f(,x: bool)", Error::ExpectedName),
             ("func f(x: bool,,y: bool)", Error::ExpectedName),
             (
-                "func f(x: bool) -> bool { x = false }",
+                "func f(x: bool) -> bool effects() { x = false }",
                 Error::ExpectedSymbol('}'),
             ),
             (
-                "func f(x: bool) -> bool { const a: bool = x; }",
+                "func f(x: bool) -> bool effects() { const a: bool = x; }",
                 Error::ExpectedOperand,
             ),
             ("func f() { true }", Error::MissingReturnType),
             ("func f() - > bool { true }", Error::MissingReturnType),
             ("func f() -> { true }", Error::ExpectedType),
             ("func f() -> i32 { int32(1) }", Error::ExpectedType),
-            ("func f() -> int32 { 1 }", Error::BareInteger),
-            ("func f() -> bool {}", Error::ExpectedOperand),
-            ("func f() -> bool { true; }", Error::ExpectedSymbol('}')),
+            ("func f() -> int32 effects() { 1 }", Error::BareInteger),
+            ("func f() -> bool effects() {}", Error::ExpectedOperand),
             (
-                "func f() -> bool { true false }",
+                "func f() -> bool effects() { true; }",
                 Error::ExpectedSymbol('}'),
             ),
-            ("func f() -> bool { true };", Error::ExpectedStatement),
             (
-                "func main()->unit{whisper(f(true false));}",
+                "func f() -> bool effects() { true false }",
+                Error::ExpectedSymbol('}'),
+            ),
+            (
+                "func f() -> bool effects() { true };",
+                Error::ExpectedStatement,
+            ),
+            (
+                "func main()->unit effects(console){whisper(f(true false));}",
                 Error::ExpectedSeparator,
             ),
             (
-                "func main()->unit{whisper(f(true,));}",
+                "func main()->unit effects(console){whisper(f(true,));}",
                 Error::TrailingComma,
             ),
             (
-                "func main()->unit{whisper(f(,true));}",
+                "func main()->unit effects(console){whisper(f(,true));}",
                 Error::ExpectedOperand,
             ),
             (
-                "func main()->unit{whisper(f(true,,false));}",
+                "func main()->unit effects(console){whisper(f(true,,false));}",
                 Error::ExpectedOperand,
             ),
             (
-                "func main()->unit{whisper(f(x: true));}",
+                "func main()->unit effects(console){whisper(f(x: true));}",
                 Error::ExpectedSeparator,
             ),
-            ("func main()->unit{whisper(f(", Error::ExpectedSymbol(')')),
+            (
+                "func main()->unit effects(console){whisper(f(",
+                Error::ExpectedSymbol(')'),
+            ),
         ] {
             assert_eq!(
                 parse(&lex(source).unwrap()).unwrap_err().error,
@@ -1129,9 +1278,10 @@ mod tests {
     #[test]
     fn missing_semicolon_points_at_eof() {
         assert_eq!(
-            parse(&lex("func main()->unit{whisper(int32(1))").unwrap()).unwrap_err(),
+            parse(&lex("func main()->unit effects(console){whisper(int32(1))").unwrap())
+                .unwrap_err(),
             Diagnostic {
-                span: Span { start: 35, end: 35 },
+                span: Span { start: 52, end: 52 },
                 error: Error::ExpectedSymbol(';'),
             }
         );
@@ -1169,7 +1319,7 @@ mod tests {
             ("whisper(if true { false });", 25, 26, Error::MissingElse),
         ] {
             let (source, offset) = if source.starts_with("whisper") {
-                (unit(source), "func main()->unit{".len())
+                (unit(source), "func main()->unit effects(console){".len())
             } else {
                 (source.into(), 0)
             };
@@ -1267,10 +1417,10 @@ mod tests {
     #[test]
     fn every_truncated_list_and_block_reports_a_valid_span() {
         for source in [
-            "func f(x: bool, n: int32) -> bool { x }",
-            "func main()->unit{whisper(f(true, g(int32(-1), false)));}",
-            "func f(x: bool) -> bool { const a: bool = {const b: bool=x; b}; a }",
-            "func main()->unit{whisper(if {const x:bool=true; x} {false} else {const y:bool=true; y});}",
+            "func f(x: bool, n: int32) -> bool effects() { x }",
+            "func main()->unit effects(console){whisper(f(true, g(int32(-1), false)));}",
+            "func f(x: bool) -> bool effects() { const a: bool = {const b: bool=x; b}; a }",
+            "func main()->unit effects(console){whisper(if {const x:bool=true; x} {false} else {const y:bool=true; y});}",
         ] {
             parse(&lex(source).unwrap()).unwrap();
             for end in 1..source.len() {
@@ -1311,7 +1461,7 @@ mod tests {
     fn call_arguments_share_the_expression_depth_limit() {
         let nested = |n| {
             format!(
-                "func f(x:bool)->bool{{x}} func main()->unit{{whisper({}true{});}}",
+                "func f(x:bool)->bool effects(){{x}} func main()->unit effects(console){{whisper({}true{});}}",
                 "f(".repeat(n),
                 ")".repeat(n)
             )

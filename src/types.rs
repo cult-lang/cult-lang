@@ -1,6 +1,28 @@
 use std::fmt;
 use std::rc::Rc;
 
+/// The two possible sets over the single supported effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effects {
+    Empty,
+    Console,
+}
+
+impl Effects {
+    pub fn includes(self, required: Self) -> bool {
+        required == Self::Empty || self == required
+    }
+}
+
+impl fmt::Display for Effects {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "effects()",
+            Self::Console => "effects(console)",
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {
     Int32,
@@ -14,8 +36,9 @@ pub enum Type {
 pub struct Signature {
     pub captures: Vec<Type>,
     pub params: Vec<Type>,
-    /// `None` is the explicit `unit` result, allowed only on declarations.
+    /// `None` is the explicit `unit` result.
     pub result: Option<Type>,
+    pub effects: Effects,
 }
 
 impl Type {
@@ -70,7 +93,11 @@ impl fmt::Display for Type {
                 }
                 f.write_str("func(")?;
                 type_list(f, &sig.params)?;
-                write!(f, ") -> {}", sig.result.as_ref().expect("pure signature"))
+                match &sig.result {
+                    Some(ty) => write!(f, ") -> {ty}")?,
+                    None => f.write_str(") -> unit")?,
+                }
+                write!(f, " {}", sig.effects)
             }
         }
     }
@@ -125,10 +152,36 @@ mod tests {
     use super::{Literal, Operator::*, Signature, Type::*};
 
     #[test]
+    fn effect_inclusion_is_distinct_from_nested_signature_equality() {
+        use super::Effects::{Console, Empty};
+        assert!(Console.includes(Empty));
+        assert!(Console.includes(Console));
+        assert!(!Empty.includes(Console));
+        let callable = |effects, captures| {
+            Func(
+                Signature {
+                    effects,
+                    captures,
+                    params: vec![],
+                    result: None,
+                }
+                .into(),
+            )
+        };
+        let pure = callable(Empty, vec![]);
+        let output = callable(Console, vec![]);
+        assert_ne!(pure, output);
+        assert_eq!(output.to_string(), "func() -> unit effects(console)");
+        assert_ne!(callable(Empty, vec![pure]), callable(Empty, vec![output]));
+        assert_ne!(callable(Empty, vec![Bool]), callable(Console, vec![Bool]));
+    }
+
+    #[test]
     fn closure_layout_is_ordered_and_compared_before_lowering() {
         let callable = |captures| {
             Func(
                 Signature {
+                    effects: crate::types::Effects::Empty,
                     captures,
                     params: vec![Bool],
                     result: Some(Int64),
@@ -140,7 +193,7 @@ mod tests {
         assert_eq!(ty.width(), 4);
         assert_eq!(
             ty.to_string(),
-            "closure(int32, bool, func(bool) -> int64) func(bool) -> int64"
+            "closure(int32, bool, func(bool) -> int64 effects()) func(bool) -> int64 effects()"
         );
         assert_eq!(ty, callable(vec![Int32, Bool, callable(vec![])]));
         assert_ne!(ty, callable(vec![Bool, Int32, callable(vec![])]));
@@ -152,6 +205,7 @@ mod tests {
     #[test]
     fn signatures_distinguish_source_types_order_arity_and_result() {
         let signature = |params, result| Signature {
+            effects: crate::types::Effects::Empty,
             captures: vec![],
             params,
             result,
@@ -168,6 +222,7 @@ mod tests {
         let nested = |arg| {
             let inner = Func(
                 Signature {
+                    effects: crate::types::Effects::Empty,
                     captures: vec![],
                     params: vec![arg],
                     result: Some(Int64),
@@ -176,6 +231,7 @@ mod tests {
             );
             Func(
                 Signature {
+                    effects: crate::types::Effects::Empty,
                     captures: vec![],
                     params: vec![inner.clone(), Bool],
                     result: Some(inner),
@@ -188,7 +244,7 @@ mod tests {
         assert_ne!(ty, nested(Bool));
         assert_eq!(
             ty.to_string(),
-            "func(func(int32) -> int64, bool) -> func(int32) -> int64"
+            "func(func(int32) -> int64 effects(), bool) -> func(int32) -> int64 effects() effects()"
         );
         for op in [Add, Sub, Eq, Ne, Lt, Le, Gt, Ge] {
             assert_eq!(op.result(&ty), None);
