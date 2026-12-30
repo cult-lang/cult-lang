@@ -2,7 +2,7 @@ func make_adder(base: int32) -> closure(int32) func(int32) -> int32 effects() ef
     closure(base: int32) func(n: int32) -> int32 effects() { base + n }
 }
 
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     const add10: closure(int32) func(int32) -> int32 effects() = make_adder(int32(10));
     whisper(invoke(add10, int32(32)));
 }

@@ -13,7 +13,7 @@ program sends the `int32` value −2147483648 followed by the `bool` value `true
 const limit: int32 = int32(2147483647);
 const next: int32 = limit + int32(1);
 const wrapped: bool = next < limit;
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     whisper(if wrapped { next } else { limit });
     whisper(wrapped);
 }
@@ -21,15 +21,16 @@ func main() -> unit effects(console) {
 
 ## Source and grammar
 
-A program is one UTF-8 file with exactly one parameterless `main` returning `unit`
-and declaring its effects. Space, horizontal tab,
+A program is one UTF-8 file with exactly one `expose func start() -> unit`
+declaration. The effects annotation is mandatory, even for an empty entry:
+`expose func start() -> unit effects() {}`. Space, horizontal tab,
 line feed, carriage return and form feed are ignored between tokens. Newlines
 have no special meaning. Constants and call statements end in `;`. There are
 no comments.
 
 The lexer reads each maximal run of ASCII letters, digits and underscores as
 one word. A word starting with a digit must consist entirely of digits.
-Names are case-sensitive. The exact words `const`, `whisper`, `invoke`, `closure`, `if`, `else`,
+Names are case-sensitive. The exact words `const`, `expose`, `export`, `whisper`, `invoke`, `closure`, `if`, `else`,
 `int32`, `int64`, `bool`, `unit`, `true` and `false` are reserved. `relic` and `fn`
 are ordinary names. `func` introduces a function at the start of a file-scope declaration
 or a function type in an annotation, and follows the capture list in a closure.
@@ -45,7 +46,7 @@ ASCII character classes. `name` excludes the reserved words.
 ```text
 file        = declaration+
 declaration = constant
-            | "func" name "(" parameters? ")" "->" definition
+            | "expose"? "func" name "(" parameters? ")" "->" definition
 definition  = type effects block | "unit" effects body
 effects     = "effects" "(" "console"? ")"
 body        = "{" statement* "}"
@@ -99,7 +100,7 @@ and cannot be a constant type, parameter type or expression value.
 ### Effects
 
 Every declaration of a function, closure literal and callable type ends its
-signature with `effects()` (pure) or `effects(console)`. This includes `main`
+signature with `effects()` (pure) or `effects(console)`. This includes `start`
 and every nested signature. Missing annotations (E0051), unknown effects
 (E0052) and duplicate effects (E0053) are errors. Nothing is inferred.
 
@@ -131,7 +132,7 @@ takes no arguments and returns a function that takes one `bool`.
 An earlier helper's bare name denotes the function itself. Reading it
 does not execute its body. Bind, pass, return or select these values using the
 same rules as other relics. A `unit` helper can be a relic; call it with
-`invoke(target, args...);` as a statement. `main` cannot be referenced or
+`invoke(target, args...);` as a statement. `start` cannot be referenced or
 called by Cult code. There are no recursive types.
 Operators, including equality, and `whisper` require scalar operands.
 
@@ -148,7 +149,7 @@ func make_adder(base: int32) -> closure(int32) func(int32) -> int32 effects() ef
     closure(base: int32) func(n: int32) -> int32 effects() { base + n }
 }
 
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     const add10: closure(int32) func(int32) -> int32 effects() = make_adder(int32(10));
     whisper(invoke(add10, int32(32)));
 }
@@ -182,9 +183,24 @@ Top-level constants and functions share a single file scope. Each name in
 that scope must be unique and is visible only after the entire declaration.
 Self-reference, forward references, recursion and reassignment are errors.
 Only declarations may appear at file scope. To migrate a top-level `whisper`
-or call, move it into `func main() -> unit effects(console) { ... }`. The host alone can
-call `main`. It takes no parameters and returns no value. There is no
+or call, move it into `expose func start() -> unit effects(console) { ... }`. The host alone can
+call `start`. It takes no parameters and returns no value. There is no
 implicit entry point or initialization code.
+
+`start` is reserved for the entry function, which must be explicitly exposed.
+No constant, local, parameter or closure capture can use that name, even
+before the entry declaration. To migrate, change `func main` to `expose func start`
+and update the host call. `main` now follows ordinary name and usage rules.
+
+`expose func` makes a file-scope function callable by the Wasm host. Plain
+`func` declarations are private. `export` is reserved for future visibility
+between Cult source modules. Source modules are unimplemented; `export func`
+and `export start` are errors (E0059).
+
+Except for `start`, exposed functions follow the
+same declaration order, direct call, relic, effect and compile-time evaluation
+rules as private functions. Only the public signature is subject to the
+[host ABI](#webassembly-host-abi) restrictions.
 
 `const` evaluates its initializer once per declaration execution and binds
 an immutable value of the exact annotated type. The compiler evaluates
@@ -238,7 +254,7 @@ func adjust(x: int32) -> int32 effects() {
     const delta: int32 = { const x: int32 = x + int32(1); x };
     delta - x
 }
-func main() -> unit effects(console) { whisper(adjust(int32(5))); }
+expose func start() -> unit effects(console) { whisper(adjust(int32(5))); }
 ```
 
 This prints `1`. The inner initializer reads parameter `x`, the block returns
@@ -246,7 +262,8 @@ the new `x` (6), and the subtraction reads the parameter again.
 
 ### Strict usage
 
-**Unused constants, functions, parameters and captures are errors.** Start at `main`.
+**Unused constants, functions, parameters and captures are errors.** Begin at
+every exported function, including `start`, even without any Cult references.
 In each reached unit function follow every `whisper` argument and every
 unit call, including its arguments. Follow each constant read to its initializer
 and each call **or function reference** to the function body, repeating
@@ -270,7 +287,7 @@ the reference to `a` occurs only in the initializer of unused `b`:
 ```cult
 const a: bool = true;
 const b: bool = a;
-func main() -> unit effects(console) { whisper(false); }
+expose func start() -> unit effects(console) { whisper(false); }
 ```
 
 ## Expressions
@@ -301,7 +318,7 @@ func choose(condition: bool) -> func(int32, int32) -> int32 effects() effects() 
 }
 const operation: func(int32, int32) -> int32 effects() = choose(true);
 const answer: int32 = invoke(operation, int32(40), int32(2));
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     whisper(answer);
     whisper(invoke(choose(false), int32(40), int32(2)));
 }
@@ -330,7 +347,7 @@ evaluate and return only the selected branch: the first for `true`, the
 `else` branch for `false`.
 
 Invalid examples, each checked separately. The first table shows statements
-inside `func main() -> unit effects(console) { ... }`.
+inside `expose func start() -> unit effects(console) { ... }`.
 
 | Source | Reason |
 | --- | --- |
@@ -343,23 +360,28 @@ inside `func main() -> unit effects(console) { ... }`.
 | `whisper(if true { int64(1) } else { false });` | Different branch types (E0018) |
 | `const x: unit = true;` | Invalid constant type (E0039) |
 | `true` | Trailing scalar value in a unit body (E0041) |
-| `main();` | Only the host can call `main` (E0037) |
+| `start();` | Only the host can call `start` (E0037) |
 | `whisper(invoke(false));` | Target has type `bool` (E0045) |
-| `const f: func() -> unit effects(console) = main;` | Entry function used as a relic (E0025) |
-| `whisper(invoke(main));` | Entry function used as a relic (E0025) |
+| `const f: func() -> unit effects(console) = start;` | Entry function used as a relic (E0025) |
+| `whisper(invoke(start));` | Entry function used as a relic (E0025) |
 
 The second table shows file-scope declarations. Where omitted, append
-`func main() -> unit effects(console) {}`.
+`expose func start() -> unit effects(console) {}`.
 
 | Source | Reason |
 | --- | --- |
 | `func f(x: bool) -> bool effects() { const x: bool = true; x }` | Duplicate in the parameter scope (E0005) |
 | `func f(x) -> bool effects() { x }` | Missing parameter annotation (E0029) |
 | `func f(x: bool, x: bool) -> bool effects() { x }` | Duplicate parameter (E0030) |
-| `func f(x: bool) -> bool effects() { x } func main() -> unit effects(console) { whisper(f()); }` | Wrong argument count (E0031) |
-| `func f(x: bool) -> bool effects() { x } func main() -> unit effects(console) { whisper(f(int32(1))); }` | Wrong argument type (E0032) |
-| `func f(_x: bool) -> bool effects() { true } func main() -> unit effects(console) { whisper(f(false)); }` | Unused parameter (E0033) |
-| `func main() -> int32 effects() { int32(1) }` | Wrong entry signature (E0035) |
+| `func f(x: bool) -> bool effects() { x } expose func start() -> unit effects(console) { whisper(f()); }` | Wrong argument count (E0031) |
+| `func f(x: bool) -> bool effects() { x } expose func start() -> unit effects(console) { whisper(f(int32(1))); }` | Wrong argument type (E0032) |
+| `func f(_x: bool) -> bool effects() { true } expose func start() -> unit effects(console) { whisper(f(false)); }` | Unused parameter (E0033) |
+| `expose func start() -> int32 effects() { int32(1) }` | Wrong entry signature (E0035) |
+| `func start() -> unit effects() {}` | Entry must be explicitly exposed (E0055) |
+| `const start: bool = true;` | Reserved entry name (E0056) |
+| `expose const n: bool = true;` | Only functions can be exposed (E0057) |
+| `expose func apply(f: func() -> bool effects()) -> bool effects() { invoke(f) }` | Callable parameter has no stable host ABI (E0058) |
+| `export func start() -> unit effects() {}` | `export` reserved for future Cult modules (E0059) |
 | `func log() -> unit effects(console) {} const flag: bool = log();` | Unit call in a global initializer (E0043) |
 | `func b() -> bool effects() { true } const f: func() -> bool effects() = b; const x: bool = f();` | Direct call on a relic (E0024) |
 | `func b() -> bool effects() { true } const f: func() -> int32 effects() = b;` | Different result types (E0014) |
@@ -417,11 +439,23 @@ See the [CLI guide](README.md#try-it) for usage examples and exit codes.
 
 ## WebAssembly host ABI
 
-The only export is the declared `main: () -> ()`. There is no start section.
-Instantiation produces no output. Each host call to `main` executes its
-body afresh. Each output type used by `whisper` requires one import, ordered
-by first occurrence in source order across function bodies. A program with
-just an empty `main` has no imports.
+The export section lists exactly the `expose func` declarations in source order,
+each under its exact name. There is no Wasm start section. Instantiation runs
+no Cult code. Browser, server and CLI hosts share the same convention:
+the host calls `start: () -> ()` explicitly and can invoke other
+exports such as `on_click` independently. Each call executes the body afresh.
+Cult does not implement WASI or emit a WASI `_start` entry.
+
+Exported parameters and results use the scalar representations below; `unit`
+means no result. Hosts must supply `0` or `1` for `bool`. JavaScript uses
+`BigInt` for `int64` and `Number` for `int32` and `bool`. Callable parameters
+and results are rejected: table indices are private to a module instance and
+the closure environment layout is an internal compiler detail. Neither has
+a stable host ABI. Exported bodies can use both representations internally.
+
+Each output type used by `whisper` requires one import, ordered
+by first use while scanning non-entry functions and then `start`. A program with
+just an empty `start` has no imports.
 
 | Cult type | Wasm representation | Host import |
 | --- | --- | --- |
@@ -438,7 +472,7 @@ return none. Closure returns use Wasm multi-value signatures. A closure-valued
 `if` uses a signed type index for a no-parameter block with those same results.
 Each closure body becomes a private function taking its captured components
 first, then the flattened ordinary parameters.
-All helpers are private. Parameters occupy the first local indices
+Unexported helpers stay private. Parameters occupy the first local indices
 in declaration order, starting at zero. Remaining locals are grouped by Wasm
 type (`i32`, then `i64`) with distinct slots for shadowed bindings.
 Functions with identical ordered Wasm parameter and result types share a
@@ -449,7 +483,7 @@ before lowering them to `i32`.
 Direct calls use `call`. A module with emitted function references or
 `invoke` instructions declares one private table. Each distinct referenced
 function gets one dense slot in first-reference order across helper bodies
-and then `main`. An active element segment initializes those slots when
+and then `start`. An active element segment initializes those slots when
 present. References confined to folded initializers need no slot.
 `invoke` uses `call_indirect` with the lowered signature and table zero.
 For a closure or a nonempty argument list the compiler saves the target
@@ -457,6 +491,6 @@ components in distinct typed locals, loads any hidden capture arguments,
 evaluates the ordinary arguments and reloads the table index above them.
 There are no wrappers or argument arrays.
 
-General export and import declarations are future work. The
+General import declarations are future work. The
 module needs no linear memory, heap, garbage collector or linked runtime.
 The host controls output formatting; see the [Node example](examples/run.mjs).

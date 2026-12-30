@@ -42,6 +42,10 @@ pub struct Signature {
 }
 
 impl Type {
+    pub fn is_host_scalar(&self) -> bool {
+        matches!(self, Self::Int32 | Self::Int64 | Self::Bool)
+    }
+
     pub fn captures(&self) -> &[Type] {
         match self {
             Type::Func(sig) => &sig.captures,
@@ -190,6 +194,9 @@ mod tests {
             )
         };
         let ty = callable(vec![Int32, Bool, callable(vec![])]);
+        assert!([Int32, Int64, Bool].iter().all(super::Type::is_host_scalar));
+        assert!(!callable(vec![]).is_host_scalar());
+        assert!(!ty.is_host_scalar());
         assert_eq!(ty.width(), 4);
         assert_eq!(
             ty.to_string(),

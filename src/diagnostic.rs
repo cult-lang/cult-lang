@@ -81,7 +81,7 @@ pub enum Error {
     UndeclaredEffect,
     UnusedEffectfulLocal(String),
     UnusedEffectfulFunction(String),
-    MainReference,
+    StartReference,
     WhisperRelic,
     MissingTarget,
     InvalidTarget(Type),
@@ -100,10 +100,16 @@ pub enum Error {
         found: Type,
     },
     UnusedParameter(String),
-    MissingMain,
-    MainSignature,
-    DuplicateMain,
-    MainCall,
+    MissingStart,
+    PrivateStart,
+    ReservedStart,
+    ExpectedExposeFunc,
+    ReservedExport,
+    ExportParameter(Type),
+    ExportResult(Type),
+    StartSignature,
+    DuplicateStart,
+    StartCall,
     TopLevelStatement,
     UnitType,
     StatementInExpression,
@@ -165,7 +171,7 @@ impl Diagnostic {
             ),
             Error::ExpectedStatement => (
                 "E0003",
-                "expected `const` or `func`".into(),
+                "expected `const`, `func` or `expose func`".into(),
                 "end `const` with `;` and `func` declarations with `}`",
             ),
             Error::ExpectedOperand => (
@@ -393,10 +399,10 @@ impl Diagnostic {
                 format!("unused local constant `{name}`"),
                 "review manually; the initializer may have effects",
             ),
-            Error::MainReference => (
+            Error::StartReference => (
                 "E0025",
-                "entry function `main` cannot be used as a function relic".into(),
-                "only the host can call `main`; use a helper as the target",
+                "entry function `start` cannot be used as a function relic".into(),
+                "only the host can call `start`; use a helper as the target",
             ),
             Error::WhisperRelic => (
                 "E0025",
@@ -462,30 +468,60 @@ impl Diagnostic {
                 format!("unused function `{name}`"),
                 "call this unit helper from a reachable unit body or remove it manually",
             ),
-            Error::MissingMain => (
+            Error::MissingStart => (
                 "E0034",
-                "missing entry function `main`".into(),
-                "declare `func main() -> unit effects(console) { ... }` at the top level",
+                "missing entry function `start`".into(),
+                "declare `expose func start() -> unit effects(console) { ... }`; migrate `func main` to `expose func start`",
             ),
-            Error::MainSignature => (
+            Error::PrivateStart => (
+                "E0055",
+                "entry function `start` requires `expose`".into(),
+                "write `expose func start` so the host can call it",
+            ),
+            Error::ReservedStart => (
+                "E0056",
+                "`start` is reserved for the entry function".into(),
+                "choose another name for this binding",
+            ),
+            Error::ExpectedExposeFunc => (
+                "E0057",
+                "expected `func` after `expose`".into(),
+                "only top-level functions can be exposed",
+            ),
+            Error::ReservedExport => (
+                "E0059",
+                "`export` is reserved for future Cult modules".into(),
+                "use `expose func` to make a function available to the host",
+            ),
+            Error::ExportParameter(ty) => (
+                "E0058",
+                format!("export parameter type `{ty}` has no stable host ABI yet"),
+                "use `int32`, `int64` or `bool`, or keep the function private",
+            ),
+            Error::ExportResult(ty) => (
+                "E0058",
+                format!("export result type `{ty}` has no stable host ABI yet"),
+                "return `int32`, `int64`, `bool` or `unit`, or keep the function private",
+            ),
+            Error::StartSignature => (
                 "E0035",
-                "invalid signature for `main`".into(),
-                "use `func main() -> unit effects(console) { ... }` with no parameters",
+                "invalid signature for `start`".into(),
+                "use `expose func start() -> unit effects(console) { ... }` with no parameters",
             ),
-            Error::DuplicateMain => (
+            Error::DuplicateStart => (
                 "E0036",
-                "multiple entry functions named `main`".into(),
-                "keep exactly one `func main() -> unit effects(console)` and rename other helpers",
+                "multiple entry functions named `start`".into(),
+                "keep exactly one `expose func start() -> unit effects(console)` and rename other helpers",
             ),
-            Error::MainCall => (
+            Error::StartCall => (
                 "E0037",
-                "only the host can call `main`".into(),
+                "only the host can call `start`".into(),
                 "move shared statements into an earlier unit helper",
             ),
             Error::TopLevelStatement => (
                 "E0038",
                 "executable statement at top level".into(),
-                "move this statement into `func main() -> unit effects(console) { ... }`",
+                "move this statement into `expose func start() -> unit effects(console) { ... }`",
             ),
             Error::UnitType => (
                 "E0039",
@@ -515,7 +551,7 @@ impl Diagnostic {
             Error::GlobalLimit => (
                 "E0044",
                 "global evaluation limit exceeded".into(),
-                "simplify the initializer or move the computation into `main`",
+                "simplify the initializer or move the computation into `start`",
             ),
         };
         let (line, column) = self.span.line_column(source);
@@ -536,7 +572,7 @@ mod tests {
     fn higher_order_argument_diagnostic_names_the_source_signatures() {
         let source = "func b(f:func(bool)->bool effects())->bool effects(){invoke(f,true)}
                       func accept(g:func(func(int32)->int32 effects())->bool effects())->bool effects(){true}
-                      func main()->unit effects(console){whisper(invoke(accept,b));}";
+                      expose func start()->unit effects(console){whisper(invoke(accept,b));}";
         let errors = crate::check(source).unwrap_err();
         let text = errors[0].render(Path::new("test.cult"), source);
         assert!(text.starts_with("error[E0032]: argument 1 to `invoke` expects `func(func(int32) -> int32 effects()) -> bool effects()`, found `func(func(bool) -> bool effects()) -> bool effects()`"));
@@ -546,7 +582,7 @@ mod tests {
 
     #[test]
     fn unused_local_points_at_the_name_and_suggests_a_pure_result() {
-        let source = "func main()->unit effects(console){whisper({\r\n\tconst old:bool=true;\r\n\tfalse\r\n});}";
+        let source = "expose func start()->unit effects(console){whisper({\r\n\tconst old:bool=true;\r\n\tfalse\r\n});}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -655,7 +691,7 @@ mod tests {
             (UndeclaredEffect, "E0054"),
             (UnusedEffectfulLocal("x".into()), "E0001"),
             (UnusedEffectfulFunction("x".into()), "E0021"),
-            (MainReference, "E0025"),
+            (StartReference, "E0025"),
             (WhisperRelic, "E0025"),
             (MissingTarget, "E0045"),
             (InvalidTarget(Type::Int32), "E0045"),
@@ -681,10 +717,16 @@ mod tests {
             ),
             (UnusedParameter("_x".into()), "E0033"),
             (UnusedUnitFunction("x".into()), "E0021"),
-            (MissingMain, "E0034"),
-            (MainSignature, "E0035"),
-            (DuplicateMain, "E0036"),
-            (MainCall, "E0037"),
+            (MissingStart, "E0034"),
+            (PrivateStart, "E0055"),
+            (ReservedStart, "E0056"),
+            (ExpectedExposeFunc, "E0057"),
+            (ExportParameter(Type::Bool), "E0058"),
+            (ExportResult(Type::Bool), "E0058"),
+            (ReservedExport, "E0059"),
+            (StartSignature, "E0035"),
+            (DuplicateStart, "E0036"),
+            (StartCall, "E0037"),
             (TopLevelStatement, "E0038"),
             (UnitType, "E0039"),
             (StatementInExpression, "E0040"),
@@ -701,7 +743,7 @@ mod tests {
 
     #[test]
     fn mismatch_highlights_the_whole_argument_and_names_its_position() {
-        let source = "func f(a:bool,b:int64)->int64 effects(){if a{b}else{-b}} func main()->unit effects(console){\nwhisper(f(true, (int32(3) + int32(4))));\n}";
+        let source = "func f(a:bool,b:int64)->int64 effects(){if a{b}else{-b}} expose func start()->unit effects(console){\nwhisper(f(true, (int32(3) + int32(4))));\n}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -718,7 +760,8 @@ mod tests {
 
     #[test]
     fn unused_function_highlights_only_the_name_and_suggests_fix() {
-        let source = "func old() -> bool effects() { false }\nfunc main()->unit effects(console){}";
+        let source =
+            "func old() -> bool effects() { false }\nexpose func start()->unit effects(console){}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -735,11 +778,11 @@ mod tests {
 
     #[test]
     fn render_aligns_tabs_and_two_digit_line_numbers_on_crlf_input() {
-        let source = "func main()->unit effects(console){".to_string()
+        let source = "expose func start()->unit effects(console){".to_string()
             + &"\r\n".repeat(9)
             + "\twhisper(missing);\r\n}";
         let diagnostic = Diagnostic {
-            span: Span { start: 62, end: 69 },
+            span: Span { start: 70, end: 77 },
             error: Error::Undefined("missing".into()),
         };
         assert_eq!(

@@ -42,6 +42,7 @@ pub struct Closure<'a> {
 pub enum Item<'a> {
     Const(Constant<'a>),
     Function {
+        exposed: bool,
         name: Name<'a>,
         params: Vec<Parameter<'a>>,
         effects: Effects,
@@ -274,8 +275,15 @@ impl<'a> Parser<'_, 'a> {
         })
     }
 
+    fn binding_name(&mut self) -> Result<Name<'a>, Diagnostic> {
+        if self.peek().kind == Kind::Name("start") {
+            return Err(self.error(Error::ReservedStart));
+        }
+        self.name()
+    }
+
     fn typed_name(&mut self) -> Result<Name<'a>, Diagnostic> {
-        let name = self.name()?;
+        let name = self.binding_name()?;
         if self.peek().kind != Kind::Symbol(':') {
             return Err(self.error(Error::MissingParameterType));
         }
@@ -340,21 +348,36 @@ impl<'a> Parser<'_, 'a> {
                 diagnostic
             }),
             // `func` remains a valid name in existing constant declarations.
-            Kind::Name("func") => {
-                let start = self.advance().span.start;
+            Kind::Expose | Kind::Name("func") => {
+                let first = self.advance();
+                let start = first.span.start;
+                let exposed = first.kind == Kind::Expose;
+                if exposed {
+                    if self.peek().kind != Kind::Name("func") {
+                        return Err(self.error(Error::ExpectedExposeFunc));
+                    }
+                    self.advance();
+                }
                 let name = self.name()?;
+                if name.text == "start" && !exposed {
+                    return Err(Diagnostic {
+                        span: name.span,
+                        error: Error::PrivateStart,
+                    });
+                }
                 self.expect('(')?;
                 let (params, _) = self.list(Self::parameter)?;
                 self.arrow()?;
                 let unit = self.peek().kind == Kind::Unit;
-                if name.text == "main" && (!params.is_empty() || !unit) {
+                if name.text == "start" && (!params.is_empty() || !unit) {
                     return Err(Diagnostic {
                         span: name.span,
-                        error: Error::MainSignature,
+                        error: Error::StartSignature,
                     });
                 }
                 let (effects, body, end) = self.function_body(0)?;
                 Ok(Item::Function {
+                    exposed,
                     name,
                     params,
                     effects,
@@ -419,7 +442,7 @@ impl<'a> Parser<'_, 'a> {
 
     fn constant(&mut self, depth: usize) -> Result<Constant<'a>, Diagnostic> {
         let start = self.advance().span.start;
-        let name = self.name()?;
+        let name = self.binding_name()?;
         if self.peek().kind != Kind::Symbol(':') {
             return Err(self.error(Error::MissingAnnotation));
         }
@@ -624,7 +647,7 @@ mod tests {
     use crate::lexer::lex;
 
     fn unit(statements: &str) -> String {
-        format!("func main()->unit effects(console){{{statements}}}")
+        format!("expose func start()->unit effects(console){{{statements}}}")
     }
 
     fn single_output<'a>(item: &'a Item<'a>) -> &'a Expr<'a> {
@@ -812,7 +835,7 @@ mod tests {
     #[test]
     fn effect_annotation_errors_point_at_the_first_offending_token() {
         for (source, error, token) in [
-            ("func main()->unit {}", Error::MissingEffects, "{"),
+            ("expose func start()->unit {}", Error::MissingEffects, "{"),
             ("func f()->bool", Error::MissingEffects, ""),
             (
                 "func f(g:func()->bool)->bool effects(){true}",
@@ -830,12 +853,12 @@ mod tests {
                 "{",
             ),
             (
-                "func main()->unit effects(io){}",
+                "expose func start()->unit effects(io){}",
                 Error::UnknownEffect("io".into()),
                 "io",
             ),
             (
-                "func main()->unit effects(whisper){}",
+                "expose func start()->unit effects(whisper){}",
                 Error::ExpectedEffect,
                 "whisper",
             ),
@@ -845,7 +868,7 @@ mod tests {
                 "console",
             ),
             (
-                "func main()->unit effects(console,){}",
+                "expose func start()->unit effects(console,){}",
                 Error::TrailingComma,
                 ",",
             ),
@@ -873,13 +896,29 @@ mod tests {
             }
         }
         let source = format!(
-            "func id(b:bool)->bool effects(){{b}} func main()->unit effects(console){{whisper({}true{});}}",
+            "func id(b:bool)->bool effects(){{b}} expose func start()->unit effects(console){{whisper({}true{});}}",
             "invoke(id,".repeat(64),
             ")".repeat(64)
         );
         crate::check(&source).unwrap();
         let source = source.replace("true", "invoke(id,true)");
         assert_eq!(crate::check(&source).unwrap_err()[0].error, Error::TooDeep);
+    }
+
+    #[test]
+    fn start_is_reserved_in_every_binding_position() {
+        for src in [
+            "const start:bool=true;",
+            "func f(start:bool)->bool effects(){start}",
+            "expose func start()->unit effects(){const start:bool=true;}",
+            "func f()->bool effects(){{const start:bool=true; start}}",
+            "const f:bool=closure(start:bool)func()->bool effects(){true};",
+            "const f:bool=closure(x:bool)func(start:bool)->bool effects(){true};",
+        ] {
+            let d = parse(&lex(src).unwrap()).unwrap_err();
+            assert_eq!(d.error, Error::ReservedStart);
+            assert_eq!(&src[d.span.start..d.span.end], "start");
+        }
     }
 
     #[test]
@@ -891,13 +930,14 @@ mod tests {
                 name,
                 body: FunctionBody::Unit(statements),
                 span,
+                exposed: true,
                 ..
             },
         ] = ast.as_slice()
         else {
             panic!()
         };
-        assert_eq!(name.text, "main");
+        assert_eq!(name.text, "start");
         assert_eq!(&source[span.start..span.end], source);
         let [
             Statement::Call(print, args),
@@ -922,59 +962,59 @@ mod tests {
             ("const x:unit=true;", Error::UnitType),
             ("func f(x:unit)->unit effects(console){}", Error::UnitType),
             (
-                "func main()->unit effects(console){const x:unit=true;}",
+                "expose func start()->unit effects(console){const x:unit=true;}",
                 Error::UnitType,
             ),
             (
-                "func main()->unit effects(console){whisper(unit);}",
+                "expose func start()->unit effects(console){whisper(unit);}",
                 Error::UnitType,
             ),
             (
-                "func main()->unit effects(console){true}",
+                "expose func start()->unit effects(console){true}",
                 Error::ExpectedUnitStatement,
             ),
             (
-                "func main()->unit effects(console){int32(1);}",
+                "expose func start()->unit effects(console){int32(1);}",
                 Error::ExpectedUnitStatement,
             ),
             (
-                "func main()->unit effects(console){(f());}",
+                "expose func start()->unit effects(console){(f());}",
                 Error::ExpectedUnitStatement,
             ),
             (
-                "func main()->unit effects(console){f()}",
+                "expose func start()->unit effects(console){f()}",
                 Error::ExpectedSymbol(';'),
             ),
             (
-                "func main()->unit effects(console){f(true,);}",
+                "expose func start()->unit effects(console){f(true,);}",
                 Error::TrailingComma,
             ),
             (
-                "func main()->unit effects(console){whisper(false)}",
+                "expose func start()->unit effects(console){whisper(false)}",
                 Error::ExpectedSymbol(';'),
             ),
             (
-                "func main()->unit effects(console){func nested()->unit effects(console){}}",
+                "expose func start()->unit effects(console){func nested()->unit effects(console){}}",
                 Error::ExpectedUnitStatement,
             ),
             (
-                "func main()->unit effects(console){if true{true}else{false}}",
+                "expose func start()->unit effects(console){if true{true}else{false}}",
                 Error::ExpectedUnitStatement,
             ),
             (
-                "func main()->unit effects(console){whisper({print(); true});}",
+                "expose func start()->unit effects(console){whisper({print(); true});}",
                 Error::StatementInExpression,
             ),
             (
-                "func main()->unit effects(console){const a:bool=whisper(true);}",
+                "expose func start()->unit effects(console){const a:bool=whisper(true);}",
                 Error::StatementInExpression,
             ),
             (
-                "func main()->unit effects(console){whisper(false);",
+                "expose func start()->unit effects(console){whisper(false);",
                 Error::ExpectedSymbol('}'),
             ),
             (
-                "func main()->unit effects(console){};",
+                "expose func start()->unit effects(console){};",
                 Error::ExpectedStatement,
             ),
         ] {
@@ -1073,7 +1113,7 @@ mod tests {
 
     #[test]
     fn function_and_call_spans_include_delimiters_but_names_do_not() {
-        let source = "func ready() -> bool effects() { true }\nfunc main()->unit effects(console){whisper(ready ( ));}";
+        let source = "func ready() -> bool effects() { true }\nexpose func start()->unit effects(console){whisper(ready ( ));}";
         let ast = parse(&lex(source).unwrap()).unwrap();
         let [
             Item::Function {
@@ -1082,8 +1122,9 @@ mod tests {
                 body: FunctionBody::Value(Type::Bool, body),
                 span,
                 effects: Effects::Empty,
+                exposed: false,
             },
-            main,
+            start,
         ] = ast.as_slice()
         else {
             panic!("{ast:?}");
@@ -1098,7 +1139,7 @@ mod tests {
             &source[body.result.span.start..body.result.span.end],
             "true"
         );
-        let call = single_output(main);
+        let call = single_output(start);
         let ExprKind::Call(target, args) = &call.kind else {
             panic!()
         };
@@ -1110,9 +1151,9 @@ mod tests {
     #[test]
     fn parameter_names_and_argument_expressions_keep_their_own_spans() {
         let source = "func f(a: int64, flag: bool) -> int64 effects() { a }
-                      func main()->unit effects(console){whisper(f( -n + g(n, true), (x != y) ));}";
+                      expose func start()->unit effects(console){whisper(f( -n + g(n, true), (x != y) ));}";
         let ast = parse(&lex(source).unwrap()).unwrap();
-        let [Item::Function { params, .. }, main] = ast.as_slice() else {
+        let [Item::Function { params, .. }, start] = ast.as_slice() else {
             panic!("{ast:?}");
         };
         let text = |s: Span| &source[s.start..s.end];
@@ -1125,7 +1166,7 @@ mod tests {
             (text(params[1].name.span), params[1].ty.clone()),
             ("flag", Type::Bool)
         );
-        let call = single_output(main);
+        let call = single_output(start);
         let ExprKind::Call(target, args) = &call.kind else {
             panic!()
         };
@@ -1183,27 +1224,27 @@ mod tests {
                 Error::ExpectedStatement,
             ),
             (
-                "func main()->unit effects(console){whisper(f(true false));}",
+                "expose func start()->unit effects(console){whisper(f(true false));}",
                 Error::ExpectedSeparator,
             ),
             (
-                "func main()->unit effects(console){whisper(f(true,));}",
+                "expose func start()->unit effects(console){whisper(f(true,));}",
                 Error::TrailingComma,
             ),
             (
-                "func main()->unit effects(console){whisper(f(,true));}",
+                "expose func start()->unit effects(console){whisper(f(,true));}",
                 Error::ExpectedOperand,
             ),
             (
-                "func main()->unit effects(console){whisper(f(true,,false));}",
+                "expose func start()->unit effects(console){whisper(f(true,,false));}",
                 Error::ExpectedOperand,
             ),
             (
-                "func main()->unit effects(console){whisper(f(x: true));}",
+                "expose func start()->unit effects(console){whisper(f(x: true));}",
                 Error::ExpectedSeparator,
             ),
             (
-                "func main()->unit effects(console){whisper(f(",
+                "expose func start()->unit effects(console){whisper(f(",
                 Error::ExpectedSymbol(')'),
             ),
         ] {
@@ -1278,10 +1319,10 @@ mod tests {
     #[test]
     fn missing_semicolon_points_at_eof() {
         assert_eq!(
-            parse(&lex("func main()->unit effects(console){whisper(int32(1))").unwrap())
+            parse(&lex("expose func start()->unit effects(console){whisper(int32(1))").unwrap())
                 .unwrap_err(),
             Diagnostic {
-                span: Span { start: 52, end: 52 },
+                span: Span { start: 60, end: 60 },
                 error: Error::ExpectedSymbol(';'),
             }
         );
@@ -1319,7 +1360,10 @@ mod tests {
             ("whisper(if true { false });", 25, 26, Error::MissingElse),
         ] {
             let (source, offset) = if source.starts_with("whisper") {
-                (unit(source), "func main()->unit effects(console){".len())
+                (
+                    unit(source),
+                    "expose func start()->unit effects(console){".len(),
+                )
             } else {
                 (source.into(), 0)
             };
@@ -1418,9 +1462,9 @@ mod tests {
     fn every_truncated_list_and_block_reports_a_valid_span() {
         for source in [
             "func f(x: bool, n: int32) -> bool effects() { x }",
-            "func main()->unit effects(console){whisper(f(true, g(int32(-1), false)));}",
+            "expose func start()->unit effects(console){whisper(f(true, g(int32(-1), false)));}",
             "func f(x: bool) -> bool effects() { const a: bool = {const b: bool=x; b}; a }",
-            "func main()->unit effects(console){whisper(if {const x:bool=true; x} {false} else {const y:bool=true; y});}",
+            "expose func start()->unit effects(console){whisper(if {const x:bool=true; x} {false} else {const y:bool=true; y});}",
         ] {
             parse(&lex(source).unwrap()).unwrap();
             for end in 1..source.len() {
@@ -1461,7 +1505,7 @@ mod tests {
     fn call_arguments_share_the_expression_depth_limit() {
         let nested = |n| {
             format!(
-                "func f(x:bool)->bool effects(){{x}} func main()->unit effects(console){{whisper({}true{});}}",
+                "func f(x:bool)->bool effects(){{x}} expose func start()->unit effects(console){{whisper({}true{});}}",
                 "f(".repeat(n),
                 ")".repeat(n)
             )

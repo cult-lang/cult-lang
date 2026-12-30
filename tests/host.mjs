@@ -17,13 +17,13 @@ for (let pos = 8; pos < bytes.length;) {
   pos += length;
 }
 const module = await WebAssembly.compile(bytes);
+const callbacks = process.argv[3] === "--callbacks";
 assert.deepEqual(
   WebAssembly.Module.imports(module),
-  process.argv.slice(3).map((name) => ({ module: "env", name, kind: "function" })),
+  process.argv.slice(callbacks ? 4 : 3).map((name) => ({ module: "env", name, kind: "function" })),
 );
-assert.deepEqual(WebAssembly.Module.exports(module), [
-  { name: "main", kind: "function" },
-]);
+const names = callbacks ? ["start", "next", "on_click", "Choose", "main"] : ["start"];
+assert.deepEqual(WebAssembly.Module.exports(module), names.map(name => ({ name, kind: "function" })));
 
 const output = [];
 const instance = await WebAssembly.instantiate(module, {
@@ -43,9 +43,25 @@ const instance = await WebAssembly.instantiate(module, {
   },
 });
 assert.equal(output.length, 0);
-assert.equal(instance.exports.main.length, 0);
-assert.equal(instance.exports.main(), undefined);
+if (callbacks) {
+  assert.equal(Object.hasOwn(instance.exports, "increment"), false);
+  const { next, on_click, Choose, main } = instance.exports;
+  assert.deepEqual([next.length, on_click.length, Choose.length, main.length], [1, 0, 2, 1]);
+  assert.equal(next(41), 42);
+  assert.equal(Choose(1, 9007199254740993n), 9007199254740993n);
+  assert.equal(Choose(0, 7n), -7n);
+  assert.equal(main(42), 1);
+  assert.equal(main(0), 0);
+  assert.equal(on_click(), undefined);
+  assert.deepEqual(output.splice(0), [3]);
+}
+assert.equal(instance.exports.start.length, 0);
+assert.equal(instance.exports.start(), undefined);
 const first = output.splice(0);
-assert.equal(instance.exports.main(), undefined);
+assert.equal(instance.exports.start(), undefined);
 assert.deepEqual(output, first);
+if (callbacks) {
+  instance.exports.on_click();
+  assert.deepEqual(output.splice(1), [3]);
+}
 for (const value of output) console.log(value);
