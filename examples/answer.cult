@@ -1,4 +1,4 @@
-func answer() -> int32 { int32(42) }
-func main() -> unit {
+func answer() -> int32 effects() { int32(42) }
+func main() -> unit effects(console) {
     whisper(answer());
 }

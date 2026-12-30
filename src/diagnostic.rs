@@ -74,9 +74,14 @@ pub enum Error {
     NotCallable(String),
     ParameterNotCallable(String),
     DirectRelicCall,
-    UnitReference(String),
+    MissingEffects,
+    UnknownEffect(String),
+    ExpectedEffect,
+    DuplicateEffect,
+    UndeclaredEffect,
+    UnusedEffectfulLocal(String),
+    UnusedEffectfulFunction(String),
     MainReference,
-    UnitRelic,
     WhisperRelic,
     MissingTarget,
     InvalidTarget(Type),
@@ -230,7 +235,7 @@ impl Diagnostic {
             Error::EmptyCapture => (
                 "E0047",
                 "a closure requires at least one capture".into(),
-                "use a named pure function and a plain `func` type for an empty environment",
+                "use a named helper and a plain `func` type for an empty environment",
             ),
             Error::CaptureClosure => (
                 "E0047",
@@ -276,7 +281,7 @@ impl Diagnostic {
             Error::ExpectedType => (
                 "E0010",
                 "expected a supported type".into(),
-                "use `int32`, `int64`, `bool` or an explicit function type such as `func(bool) -> bool`",
+                "use `int32`, `int64`, `bool` or an explicit function type such as `func(bool) -> bool effects()`",
             ),
             Error::BareInteger => (
                 "E0011",
@@ -358,20 +363,40 @@ impl Diagnostic {
                 "only named functions can be called directly".into(),
                 "use `invoke(target, arguments...)` for a function relic, or `invoke(target)` for zero arguments",
             ),
-            Error::UnitReference(name) => (
-                "E0025",
-                format!("unit function `{name}` cannot be used as a function relic"),
-                "call unit functions directly as statements; only pure functions can be passed as values",
+            Error::MissingEffects => (
+                "E0051",
+                "missing effect declaration".into(),
+                "write `effects()` or `effects(console)` after each function result type",
+            ),
+            Error::UnknownEffect(name) => (
+                "E0052",
+                format!("unknown effect `{name}`"),
+                "the only supported effect is `console`",
+            ),
+            Error::ExpectedEffect => (
+                "E0052",
+                "expected an effect name".into(),
+                "the only supported effect is `console`",
+            ),
+            Error::DuplicateEffect => (
+                "E0053",
+                "duplicate effect `console`".into(),
+                "list each effect only once",
+            ),
+            Error::UndeclaredEffect => (
+                "E0054",
+                "operation requires undeclared effect `console`".into(),
+                "declare `effects(console)` on the enclosing function or closure",
+            ),
+            Error::UnusedEffectfulLocal(name) => (
+                "E0001",
+                format!("unused local constant `{name}`"),
+                "review manually; the initializer may have effects",
             ),
             Error::MainReference => (
                 "E0025",
                 "entry function `main` cannot be used as a function relic".into(),
-                "only the host can call `main`; use a pure helper as the target",
-            ),
-            Error::UnitRelic => (
-                "E0025",
-                "function relics cannot return `unit`".into(),
-                "declare a pure function type with a value result",
+                "only the host can call `main`; use a helper as the target",
             ),
             Error::WhisperRelic => (
                 "E0025",
@@ -386,7 +411,7 @@ impl Diagnostic {
             Error::InvalidTarget(ty) => (
                 "E0045",
                 format!("`invoke` expects a function relic as its target, found `{ty}`"),
-                "use a pure function name or an expression with a function type",
+                "use a function name or an expression with a function type",
             ),
             Error::RelicOperand => (
                 "E0046",
@@ -427,6 +452,11 @@ impl Diagnostic {
                 format!("unused parameter `{name}`"),
                 "use the parameter in the body or update the declaration and all calls manually",
             ),
+            Error::UnusedEffectfulFunction(name) => (
+                "E0021",
+                format!("unused function `{name}`"),
+                "review functions declaring effects manually before removal",
+            ),
             Error::UnusedUnitFunction(name) => (
                 "E0021",
                 format!("unused function `{name}`"),
@@ -435,17 +465,17 @@ impl Diagnostic {
             Error::MissingMain => (
                 "E0034",
                 "missing entry function `main`".into(),
-                "declare `func main() -> unit { ... }` at the top level",
+                "declare `func main() -> unit effects(console) { ... }` at the top level",
             ),
             Error::MainSignature => (
                 "E0035",
                 "invalid signature for `main`".into(),
-                "use `func main() -> unit { ... }` with no parameters",
+                "use `func main() -> unit effects(console) { ... }` with no parameters",
             ),
             Error::DuplicateMain => (
                 "E0036",
                 "multiple entry functions named `main`".into(),
-                "keep exactly one `func main() -> unit` and rename other helpers",
+                "keep exactly one `func main() -> unit effects(console)` and rename other helpers",
             ),
             Error::MainCall => (
                 "E0037",
@@ -455,22 +485,22 @@ impl Diagnostic {
             Error::TopLevelStatement => (
                 "E0038",
                 "executable statement at top level".into(),
-                "move this statement into `func main() -> unit { ... }`",
+                "move this statement into `func main() -> unit effects(console) { ... }`",
             ),
             Error::UnitType => (
                 "E0039",
                 "`unit` is only a function return type".into(),
-                "use a scalar or pure function type for values",
+                "use a scalar or function type for values",
             ),
             Error::StatementInExpression => (
                 "E0040",
-                "statement where a pure expression is required".into(),
+                "statement where a value expression is required".into(),
                 "use `whisper` and unit calls only as statements in a `unit` body",
             ),
             Error::ExpectedUnitStatement => (
                 "E0041",
                 "expected a statement in a `unit` body".into(),
-                "use `const`, `whisper(...)` or a direct unit call, each ending in `;`",
+                "use `const`, `whisper(...)` or a unit call, each ending in `;`",
             ),
             Error::DiscardedResult => (
                 "E0042",
@@ -480,7 +510,7 @@ impl Diagnostic {
             Error::GlobalEffect => (
                 "E0043",
                 "global initializer must be a pure expression".into(),
-                "move `whisper` and unit calls into a `unit` function",
+                "only call value functions with `effects()`; move console operations into a function with `effects(console)`",
             ),
             Error::GlobalLimit => (
                 "E0044",
@@ -504,19 +534,19 @@ mod tests {
 
     #[test]
     fn higher_order_argument_diagnostic_names_the_source_signatures() {
-        let source = "func b(f:func(bool)->bool)->bool{invoke(f,true)}
-                      func accept(g:func(func(int32)->int32)->bool)->bool{true}
-                      func main()->unit{whisper(invoke(accept,b));}";
+        let source = "func b(f:func(bool)->bool effects())->bool effects(){invoke(f,true)}
+                      func accept(g:func(func(int32)->int32 effects())->bool effects())->bool effects(){true}
+                      func main()->unit effects(console){whisper(invoke(accept,b));}";
         let errors = crate::check(source).unwrap_err();
         let text = errors[0].render(Path::new("test.cult"), source);
-        assert!(text.starts_with("error[E0032]: argument 1 to `invoke` expects `func(func(int32) -> int32) -> bool`, found `func(func(bool) -> bool) -> bool`"));
+        assert!(text.starts_with("error[E0032]: argument 1 to `invoke` expects `func(func(int32) -> int32 effects()) -> bool effects()`, found `func(func(bool) -> bool effects()) -> bool effects()`"));
         assert_eq!(errors[0].span.start, source.rfind("b)").unwrap());
         assert_eq!(errors[0].span.end, errors[0].span.start + 1);
     }
 
     #[test]
     fn unused_local_points_at_the_name_and_suggests_a_pure_result() {
-        let source = "func main()->unit{whisper({\r\n\tconst old:bool=true;\r\n\tfalse\r\n});}";
+        let source = "func main()->unit effects(console){whisper({\r\n\tconst old:bool=true;\r\n\tfalse\r\n});}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -534,7 +564,7 @@ mod tests {
     #[test]
     fn missing_result_highlights_the_closing_brace_or_eof() {
         for tail in ["}", ""] {
-            let source = format!("func f()->bool{{const x:bool=true;\n  {tail}");
+            let source = format!("func f()->bool effects(){{const x:bool=true;\n  {tail}");
             let errors = crate::check(&source).unwrap_err();
             let text = errors[0].render(Path::new("test.cult"), &source);
             assert!(text.starts_with("error[E0003]: expected an expression\n --> test.cult:2:3\n"));
@@ -618,9 +648,14 @@ mod tests {
             (ParameterNotCallable("x".into()), "E0024"),
             (TypeTooDeep, "E0008"),
             (DirectRelicCall, "E0024"),
-            (UnitReference("x".into()), "E0025"),
+            (MissingEffects, "E0051"),
+            (UnknownEffect("x".into()), "E0052"),
+            (ExpectedEffect, "E0052"),
+            (DuplicateEffect, "E0053"),
+            (UndeclaredEffect, "E0054"),
+            (UnusedEffectfulLocal("x".into()), "E0001"),
+            (UnusedEffectfulFunction("x".into()), "E0021"),
             (MainReference, "E0025"),
-            (UnitRelic, "E0025"),
             (WhisperRelic, "E0025"),
             (MissingTarget, "E0045"),
             (InvalidTarget(Type::Int32), "E0045"),
@@ -666,7 +701,7 @@ mod tests {
 
     #[test]
     fn mismatch_highlights_the_whole_argument_and_names_its_position() {
-        let source = "func f(a:bool,b:int64)->int64{if a{b}else{-b}} func main()->unit{\nwhisper(f(true, (int32(3) + int32(4))));\n}";
+        let source = "func f(a:bool,b:int64)->int64 effects(){if a{b}else{-b}} func main()->unit effects(console){\nwhisper(f(true, (int32(3) + int32(4))));\n}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -683,7 +718,7 @@ mod tests {
 
     #[test]
     fn unused_function_highlights_only_the_name_and_suggests_fix() {
-        let source = "func old() -> bool { false }\nfunc main()->unit{}";
+        let source = "func old() -> bool effects() { false }\nfunc main()->unit effects(console){}";
         let errors = crate::check(source).unwrap_err();
         assert_eq!(
             errors[0].render(Path::new("test.cult"), source),
@@ -691,7 +726,7 @@ mod tests {
                 "error[E0021]: unused function `old`\n",
                 " --> test.cult:1:6\n",
                 "  |\n",
-                "1 | func old() -> bool { false }\n",
+                "1 | func old() -> bool effects() { false }\n",
                 "  |      ^^^\n",
                 "  = help: use the result in `whisper` or remove the declaration with `cult fix`"
             )
@@ -700,10 +735,11 @@ mod tests {
 
     #[test]
     fn render_aligns_tabs_and_two_digit_line_numbers_on_crlf_input() {
-        let source =
-            "func main()->unit{".to_string() + &"\r\n".repeat(9) + "\twhisper(missing);\r\n}";
+        let source = "func main()->unit effects(console){".to_string()
+            + &"\r\n".repeat(9)
+            + "\twhisper(missing);\r\n}";
         let diagnostic = Diagnostic {
-            span: Span { start: 45, end: 52 },
+            span: Span { start: 62, end: 69 },
             error: Error::Undefined("missing".into()),
         };
         assert_eq!(

@@ -1,4 +1,4 @@
-func add(a: int32, b: int32) -> int32 { a + b }
-func main() -> unit {
+func add(a: int32, b: int32) -> int32 effects() { a + b }
+func main() -> unit effects(console) {
     whisper(add(int32(10), int32(20)));
 }

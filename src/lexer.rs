@@ -112,6 +112,14 @@ mod tests {
     use Kind::*;
 
     #[test]
+    fn effect_names_are_contextual() {
+        let tokens = lex("effects(console)").unwrap();
+        assert_eq!(tokens[0].kind, Name("effects"));
+        assert_eq!(tokens[2].kind, Name("console"));
+        assert_eq!(tokens[2].span, Span { start: 8, end: 15 });
+    }
+
+    #[test]
     fn closure_is_reserved_but_func_stays_contextual() {
         let tokens = lex("closure closure2 func").unwrap();
         assert_eq!(tokens[0].kind, Closure);
@@ -158,7 +166,7 @@ mod tests {
     #[test]
     fn words_punctuation_and_offsets() {
         let tokens =
-            lex("const _a2:int32=int32(10);\nfunc main()->unit{whisper(_a2-int32(1)+int32(2));}")
+            lex("const _a2:int32=int32(10);\nfunc main()->unit effects(console){whisper(_a2-int32(1)+int32(2));}")
                 .unwrap();
         assert_eq!(
             tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
@@ -179,6 +187,10 @@ mod tests {
                 Symbol(')'),
                 Arrow,
                 Unit,
+                Name("effects"),
+                Symbol('('),
+                Name("console"),
+                Symbol(')'),
                 Symbol('{'),
                 Whisper,
                 Symbol('('),
@@ -199,7 +211,7 @@ mod tests {
                 Eof
             ]
         );
-        assert_eq!(tokens[17].span, Span { start: 45, end: 52 });
+        assert_eq!(tokens[21].span, Span { start: 62, end: 69 });
     }
 
     #[test]

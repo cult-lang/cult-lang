@@ -1,0 +1,12 @@
+func show(n: int32) -> unit effects(console) { whisper(n); }
+
+func bind(output: func(int32) -> unit effects(console), n: int32)
+    -> closure(func(int32) -> unit effects(console), int32) func() -> unit effects(console) effects() {
+    closure(output: func(int32) -> unit effects(console), n: int32) func() -> unit effects(console) {
+        invoke(output, n);
+    }
+}
+
+func main() -> unit effects(console) {
+    invoke(bind(show, int32(42)));
+}
