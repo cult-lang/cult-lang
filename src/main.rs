@@ -163,7 +163,7 @@ mod tests {
             ("whisper(y);", Error::UndefinedParameter("y".into())),
         ] {
             let errors = check(&format!(
-                "const x: int32 = int32(1); func main()->unit effects(console){{{tail}}}"
+                "const x: int32 = int32(1); expose func start()->unit effects(console){{{tail}}}"
             ))
             .unwrap_err();
             assert_eq!(errors.len(), 1);
@@ -173,9 +173,9 @@ mod tests {
 
     #[test]
     fn every_nonempty_truncation_reports_a_renderable_error_without_panicking() {
-        // The program is incomplete until the closing brace of main.
+        // The program is incomplete until the closing brace of start.
         let program = "const value: int64 = int64(-9223372036854775808);\r\n\
-                       func main()->unit effects(console){whisper(if value < int64(0) { -(value+int64(1)) } else { value });}";
+                       expose func start()->unit effects(console){whisper(if value < int64(0) { -(value+int64(1)) } else { value });}";
         assert!(check(program).is_ok());
         for end in 1..program.len() {
             let prefix = &program[..end];

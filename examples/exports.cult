@@ -1,0 +1,16 @@
+expose func start() -> unit effects(console) {
+    whisper(int32(42));
+}
+
+func increment(n: int32) -> int32 effects() {
+    n + int32(1)
+}
+
+expose func next(n: int32) -> int32 effects() {
+    increment(n)
+}
+
+expose func on_click() -> unit effects(console) {
+    const step: func(int32) -> int32 effects() = next;
+    whisper(invoke(step, next(int32(1))));
+}

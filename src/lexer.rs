@@ -5,6 +5,7 @@ use crate::types::Operator;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind<'a> {
     Const,
+    Expose,
     Whisper,
     Invoke,
     Closure,
@@ -66,6 +67,13 @@ pub fn lex(source: &str) -> Result<Vec<Token<'_>>, Diagnostic> {
                 let word = &source[start..span.end];
                 match word {
                     "const" => Kind::Const,
+                    "expose" => Kind::Expose,
+                    "export" => {
+                        return Err(Diagnostic {
+                            span,
+                            error: Error::ReservedExport,
+                        });
+                    }
                     "whisper" => Kind::Whisper,
                     "invoke" => Kind::Invoke,
                     "closure" => Kind::Closure,
@@ -166,7 +174,7 @@ mod tests {
     #[test]
     fn words_punctuation_and_offsets() {
         let tokens =
-            lex("const _a2:int32=int32(10);\nfunc main()->unit effects(console){whisper(_a2-int32(1)+int32(2));}")
+            lex("const _a2:int32=int32(10);\nexpose func start()->unit effects(console){whisper(_a2-int32(1)+int32(2));}")
                 .unwrap();
         assert_eq!(
             tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
@@ -181,8 +189,9 @@ mod tests {
                 Integer("10"),
                 Symbol(')'),
                 Symbol(';'),
+                Expose,
                 Name("func"),
-                Name("main"),
+                Name("start"),
                 Symbol('('),
                 Symbol(')'),
                 Arrow,
@@ -211,7 +220,7 @@ mod tests {
                 Eof
             ]
         );
-        assert_eq!(tokens[21].span, Span { start: 62, end: 69 });
+        assert_eq!(tokens[22].span, Span { start: 70, end: 77 });
     }
 
     #[test]
@@ -269,7 +278,8 @@ mod tests {
 
     #[test]
     fn keywords_require_an_exact_match_and_eof_follows_trailing_space() {
-        let source = "const2 whisper_ Const unit unit2 main invoke invoke2\r\n";
+        let source =
+            "const2 whisper_ Const unit unit2 start invoke invoke2 expose expose2 export2 main\r\n";
         let tokens = lex(source).unwrap();
         assert_eq!(
             tokens.iter().map(|t| t.kind).collect::<Vec<_>>(),
@@ -279,14 +289,18 @@ mod tests {
                 Name("Const"),
                 Unit,
                 Name("unit2"),
-                Name("main"),
+                Name("start"),
                 Invoke,
                 Name("invoke2"),
+                Expose,
+                Name("expose2"),
+                Name("export2"),
+                Name("main"),
                 Eof
             ]
         );
         let end = source.len();
-        assert_eq!(tokens[8].span, Span { start: end, end });
+        assert_eq!(tokens.last().unwrap().span, Span { start: end, end });
     }
 
     #[test]

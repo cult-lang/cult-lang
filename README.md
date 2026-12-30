@@ -1,7 +1,7 @@
 # Cult
 
 Cult compiles one source file directly to WebAssembly. Each program declares
-exactly one parameterless `main` returning `unit`. The host calls that export to run the
+exactly one explicitly exposed, parameterless `start` returning `unit`. The host calls that export to run the
 program. Instantiation runs no code. Here [offset.cult](examples/offset.cult)
 prints `40`:
 
@@ -12,17 +12,33 @@ func add(a: int32, b: int32) -> int32 effects() {
     a + b + offset
 }
 
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     const result: int32 = add(int32(10), int32(20));
     whisper(result);
 }
 ```
 
-**Migrating from the prototype:** Move top-level `whisper` calls and other
-executable code into `main`. Only `const` and `func` declarations belong at
-file scope. Cult code cannot call `main`. A `unit` function returns no value
+**Migrating:** Replace `func main` with `expose func start` and update the host
+to call `instance.exports.start()`. `main` is now an ordinary name. Move any
+top-level statements into `start`. Cult code cannot call, reference or shadow
+`start`. A `unit` function returns no value
 and can interleave typed local constants, `whisper` and direct or indirect
 `unit` calls. End each statement with `;`. An empty body is valid.
+
+### Host exports
+
+```cult
+expose func start() -> unit effects(console) { whisper(int32(42)); }
+expose func on_click() -> unit effects(console) { whisper(int32(3)); }
+```
+
+Use `expose func` to create a Wasm export under the function's exact name.
+Plain functions stay private. `export` is reserved for future Cult source modules.
+The host calls `instance.exports.on_click()` separately for each click.
+Other than `start`, exported functions can also be called or used as typed
+relics in Cult, with the same effect checks as private helpers. Parameters
+and results can be `int32`, `int64` or `bool`; `unit` is also a valid result.
+See [exports.cult](examples/exports.cult) and the [host ABI](SPEC.md#webassembly-host-abi).
 
 ### Effects
 
@@ -39,7 +55,7 @@ func show(n: int64) -> unit effects(console) {
     const ready: bool = n >= int64(10);
     whisper(ready);
 }
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     const output: func(int64) -> unit effects(console) = show;
     invoke(output, int64(12));
 }
@@ -69,7 +85,7 @@ func apply(operation: func(int32, int32) -> int32 effects(), a: int32, b: int32)
     invoke(operation, a, b)
 }
 
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     const operation: func(int32, int32) -> int32 effects() = choose(true);
     whisper(apply(operation, int32(2), int32(3)));
 }
@@ -85,7 +101,7 @@ once before the arguments. Use `invoke(target)` for zero arguments.
 parameter and result types such as `func(func(bool) -> bool effects()) -> bool effects()`.
 Effect sets must match exactly, even for a pure helper passed to a function
 expecting a console helper. In `choose` above, the first `effects()` belongs
-to the returned function and the second to `choose`. `main` cannot be used
+to the returned function and the second to `choose`. `start` cannot be used
 as a value. `whisper` takes only scalars.
 
 ### Closures
@@ -98,7 +114,7 @@ func make_adder(base: int32) -> closure(int32) func(int32) -> int32 effects() ef
     closure(base: int32) func(n: int32) -> int32 effects() { base + n }
 }
 
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     const add10: closure(int32) func(int32) -> int32 effects() = make_adder(int32(10));
     whisper(invoke(add10, int32(32)));
 }
@@ -136,7 +152,7 @@ prints `6` and then `5`:
 
 ```cult
 const x: int32 = int32(5);
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     whisper({ const x: int32 = x + int32(1); x });
     whisper(x);
 }
@@ -176,17 +192,21 @@ target/debug/cult build examples/closures.cult
 node examples/run.mjs examples/closures.wasm
 target/debug/cult build examples/effects.cult
 node examples/run.mjs examples/effects.wasm
+target/debug/cult build examples/exports.cult
+node examples/run.mjs examples/exports.wasm
 ```
 
-[hello.cult](examples/hello.cult) prints `12` (**75 bytes** of Wasm).
-`answer.cult` prints `42` (**69 bytes**).
-`add.cult` prints `30` (**78 bytes**).
-`calculate.cult` and `offset.cult` each print `40` (**87 bytes** each).
-`relics.cult` prints `5` (**158 bytes**). Change `choose(true)` to
+[hello.cult](examples/hello.cult) prints `12` (**76 bytes** of Wasm).
+`answer.cult` prints `42` (**70 bytes**).
+`add.cult` prints `30` (**79 bytes**).
+`calculate.cult` and `offset.cult` each print `40` (**88 bytes** each).
+`relics.cult` prints `5` (**159 bytes**). Change `choose(true)` to
 `choose(false)` to print `-1`.
-`closures.cult` prints `42` (**128 bytes**).
-`effects.cult` prints `42` (**142 bytes**).
-`typed.cult` prints the following (**135 bytes**). Adding one to the largest
+`closures.cult` prints `42` (**129 bytes**).
+`effects.cult` prints `42` (**143 bytes**).
+`exports.cult` prints `42` (**140 bytes**). The runner calls only `start`;
+each separate host call to `on_click` prints `3`.
+`typed.cult` prints the following (**136 bytes**). Adding one to the largest
 `int64` wraps to the smallest `int64`.
 
 ```text
@@ -194,7 +214,8 @@ node examples/run.mjs examples/effects.wasm
 true
 ```
 
-All eight earlier examples retain their exact Wasm bytes after adding annotations.
+The nine migrated examples differ from their previous Wasm only in the entry
+export name and its length fields. Each module grew by one byte.
 
 | Command | Effect |
 | --- | --- |
@@ -208,7 +229,7 @@ to a temporary file beside the destination and renames it on success.
 
 ## Diagnostics and fixes
 
-For `func main() -> unit effects(console) { whisper(int32(1)); }` followed by an unused declaration, the compiler reports:
+For `expose func start() -> unit effects(console) { whisper(int32(1)); }` followed by an unused declaration, the compiler reports:
 
 ```text
 error[E0001]: unused constant `limit`
@@ -248,7 +269,7 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0022 | Missing `->` return annotation |
 | E0023 | Body differs from declared return type |
 | E0024 | Direct call on a constant, parameter or computed value |
-| E0025 | `main` used as a function relic, or a function relic sent to `whisper` |
+| E0025 | `start` used as a function relic, or a function relic sent to `whisper` |
 | E0026 | Retired: functions can read earlier global constants |
 | E0027, E0028 | Retired: parameters and arguments were previously unsupported |
 | E0029 | Missing `: type` annotation on a parameter |
@@ -256,10 +277,10 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0031 | Wrong number of arguments |
 | E0032 | Argument differs from its parameter type |
 | E0033 | Unused parameter, including `_` or `_`-prefixed names |
-| E0034 | Missing `main` |
-| E0035 | Wrong `main` signature |
-| E0036 | Multiple `main` functions |
-| E0037 | Direct call to `main` |
+| E0034 | Missing `start` |
+| E0035 | Wrong `start` signature |
+| E0036 | Multiple `start` functions |
+| E0037 | Direct call to `start` |
 | E0038 | Top-level executable statement |
 | E0039 | `unit` used outside a return annotation |
 | E0040 | Statement or unit call in a value expression |
@@ -277,10 +298,15 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0052 | Unknown effect |
 | E0053 | Duplicate effect |
 | E0054 | Operation requires an undeclared effect |
+| E0055 | `start` lacks `expose` |
+| E0056 | Binding uses the reserved name `start` |
+| E0057 | `expose` without `func` |
+| E0058 | Callable parameter or result on a host export |
+| E0059 | `export` is reserved for future Cult modules |
 
 `cult fix` removes unused pure value functions and constants with pure initializers (E0021 and E0001),
-including chains of unused locals. It preserves statements reachable from
-`main` and their dependencies, including referenced functions, arguments and both branches of an `if`.
+including chains of unused locals. It preserves every export and its dependencies,
+including referenced functions, arguments and both branches of an `if`.
 An unused unit or console helper blocks edits. So does an unused initializer
 that might call a console function, even in an unselected branch. Locals and parameters
 must contribute to the function result or a statement even in unused functions. A parameter
@@ -314,7 +340,7 @@ is needed. The encoder preserves parameter
 order and groups each function's remaining locals by Wasm type. It uses
 native arithmetic and signed ordering, and emits `if` blocks with a result type. The
 [Node adapter](examples/run.mjs)
-implements the [host ABI](SPEC.md#webassembly-host-abi) and calls `main`.
+implements the [host ABI](SPEC.md#webassembly-host-abi) and calls `start`.
 It prints `int32` as a signed `Number`, `int64` as a full decimal `BigInt`
 via `toString()`, and `bool` as `false` or `true`.
 
@@ -335,14 +361,14 @@ CLI routing and truncated inputs.
 Run `cargo test --test cli` for [end-to-end tests](tests/cli.rs) of diagnostics,
 file preservation, fixes, deterministic output and module size. The
 [test adapter](tests/host.mjs) uses Node's standard WebAssembly engine to validate
-modules, inspect imports and exports, verify silent instantiation and compare two calls to `main`.
+modules, inspect imports and exports, verify silent instantiation and compare two calls to `start`.
 `cargo test` runs both suites. Only the integration tests require Node.
 
 ## Later
 
 [BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and the roadmap.
 Function relics, explicit by-value closures and typed console effects are implemented.
-General exports and imports
+Explicit host exports are implemented. Source modules, general imports
 and mutation remain future work. Typed errors today are
 compiler diagnostics. For future Cult
 programs, a `Result`-like sum type
