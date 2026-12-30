@@ -4,7 +4,7 @@ func add(a: int32, b: int32) -> int32 effects() {
     a + b + offset
 }
 
-func main() -> unit effects(console) {
+expose func start() -> unit effects(console) {
     const result: int32 = add(int32(10), int32(20));
     whisper(result);
 }

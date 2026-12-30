@@ -8,4 +8,4 @@ const { instance } = await WebAssembly.instantiate(bytes, {
     whisper_bool: (value) => console.log(value === 1),
   },
 });
-instance.exports.main();
+instance.exports.start();
