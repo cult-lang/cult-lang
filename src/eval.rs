@@ -1,6 +1,6 @@
 //! Interpret checked pure operations. Function IDs are independent of Wasm slots.
 use crate::analysis::{Function, Op};
-use crate::types::{Literal, Operator};
+use crate::types::{Effects, Literal, Operator};
 
 pub const BUDGET: usize = 1_000_000;
 const MAX_CALLS: usize = 64;
@@ -38,6 +38,9 @@ fn frame(
     let mut stack = Vec::new();
     let mut call = |i: u32, stack: &mut Vec<Value>| {
         let f = &functions[i as usize];
+        if f.signature.effects != Effects::Empty {
+            return None;
+        }
         let ty = f.signature.result.as_ref()?;
         // The call operation pays for one result. Charge the additional
         // components copied back to the caller, even through relay calls.
@@ -147,12 +150,12 @@ mod tests {
         let mut body = "x".to_string();
         for depth in 1..=64 {
             body = format!(
-                "const c:closure(bool)func()->bool=closure(x:bool)func()->bool{{{body}}};invoke(c)"
+                "const c:closure(bool)func()->bool effects()=closure(x:bool)func()->bool effects(){{{body}}};invoke(c)"
             );
             if depth >= 63 {
                 let src = format!(
-                    "func run(x:bool)->bool{{{body}}}
-                    const ok:bool=run(true);func main()->unit{{whisper(ok);}}"
+                    "func run(x:bool)->bool effects(){{{body}}}
+                    const ok:bool=run(true);func main()->unit effects(console){{whisper(ok);}}"
                 );
                 if depth == 63 {
                     check(&src).unwrap();
@@ -166,12 +169,12 @@ mod tests {
     #[test]
     fn closure_results_charge_for_each_component_and_preserve_function_ids() {
         let p = check(
-            "func make(x:int64,b:bool)->closure(int64,bool)func()->int64{
-                            closure(x:int64,b:bool)func()->int64{if b{x}else{-x}}
+            "func make(x:int64,b:bool)->closure(int64,bool)func()->int64 effects() effects(){
+                            closure(x:int64,b:bool)func()->int64 effects(){if b{x}else{-x}}
                        }
-                       const chosen:closure(int64,bool)func()->int64=make(int64(42),false);
+                       const chosen:closure(int64,bool)func()->int64 effects()=make(int64(42),false);
                        const folded:int64=invoke(chosen);
-                       func main()->unit{whisper(folded);whisper(invoke(make(int64(42),false)));}",
+                       func main()->unit effects(console){whisper(folded);whisper(invoke(make(int64(42),false)));}",
         )
         .unwrap();
         assert_eq!(p.main.ops[0], Op::Literal(Int64(-42)));
@@ -193,12 +196,12 @@ mod tests {
     #[test]
     fn callable_globals_fold_to_function_ids_and_pure_results() {
         let p = check(
-            "func inc(x:int64)->int64{x+int64(1)}
-             func dec(x:int64)->int64{x-int64(1)}
-             func pick(b:bool)->func(int64)->int64{if b{inc}else{dec}}
-             const chosen:func(int64)->int64=invoke(pick,false);
-             const answer:int64={const f:func(int64)->int64=chosen;invoke(f,invoke(inc,int64(42)))};
-             func main()->unit{whisper(answer);whisper(invoke(chosen,int64(1)));}",
+            "func inc(x:int64)->int64 effects(){x+int64(1)}
+             func dec(x:int64)->int64 effects(){x-int64(1)}
+             func pick(b:bool)->func(int64)->int64 effects() effects(){if b{inc}else{dec}}
+             const chosen:func(int64)->int64 effects()=invoke(pick,false);
+             const answer:int64={const f:func(int64)->int64 effects()=chosen;invoke(f,invoke(inc,int64(42)))};
+             func main()->unit effects(console){whisper(answer);whisper(invoke(chosen,int64(1)));}",
         )
         .unwrap();
         assert_eq!(
@@ -214,7 +217,7 @@ mod tests {
     #[test]
     fn indirect_calls_share_fuel_and_depth_even_for_a_cyclic_instruction_stream() {
         let mut p =
-            check("func one()->bool{true} func main()->unit{whisper(invoke(one));}").unwrap();
+            check("func one()->bool effects(){true} func main()->unit effects(console){whisper(invoke(one));}").unwrap();
         let init = &p.main.ops[..2];
         let mut fuel = 3;
         assert_eq!(
@@ -265,8 +268,8 @@ mod tests {
     fn globals_run_checked_calls_and_only_the_selected_arm() {
         let program = check(
             "const base:int32=int32(2147483647)+int32(1);
-             func sub(a:int32,b:int32)->int32{a-b}
-             func choose(flag:bool,n:int32)->int32{
+             func sub(a:int32,b:int32)->int32 effects(){a-b}
+             func choose(flag:bool,n:int32)->int32 effects(){
                  const x:int32=sub(n,base);
                  if flag {const x:int32=sub(x,int32(1)); x} else {base}
              }
@@ -275,7 +278,7 @@ mod tests {
                            else {choose(flag,base+int32(9))};
              const m:int64=if n==int32(8) {-int64(-9223372036854775808)}
                            else {if false {int64(0)} else {int64(1)}};
-             func main()->unit{whisper(base);whisper(n);whisper(m);}",
+             func main()->unit effects(console){whisper(base);whisper(n);whisper(m);}",
         )
         .unwrap();
         assert!(program.main.locals.is_empty());
@@ -295,7 +298,7 @@ mod tests {
     #[test]
     fn depth_and_shared_work_limits_stop_long_and_exponential_calls() {
         for (count, double) in [(10_000, false), (40, true)] {
-            let mut source = String::from("func f0()->int32{int32(1)}");
+            let mut source = String::from("func f0()->int32 effects(){int32(1)}");
             for i in 1..=count {
                 let call = format!("f{}()", i - 1);
                 let extra = if double {
@@ -303,12 +306,12 @@ mod tests {
                 } else {
                     String::new()
                 };
-                source.push_str(&format!("func f{i}()->int32{{{call}{extra}}}"));
+                source.push_str(&format!("func f{i}()->int32 effects(){{{call}{extra}}}"));
             }
             let call = format!("f{count}()");
             let program = |value: &str| {
                 format!(
-                    "{source} const result:int32={value}; func main()->unit{{whisper(result);}}"
+                    "{source} const result:int32={value}; func main()->unit effects(console){{whisper(result);}}"
                 )
             };
             let bad = program(&call);
@@ -330,6 +333,23 @@ mod tests {
             );
         }
         assert_eq!(evaluate(&one, 0, &[], &mut fuel), None);
+    }
+
+    #[test]
+    fn evaluator_cannot_dispatch_an_overdeclared_function() {
+        let p = check(
+            "func f()->bool effects(console){true}
+                       func main()->unit effects(console){whisper(f());}",
+        )
+        .unwrap();
+        let indirect = [
+            Op::FunctionRef(0),
+            Op::Invoke(p.functions[0].signature.clone()),
+        ];
+        let mut fuel = BUDGET;
+        for ops in [&[Op::Call(0)][..], &indirect] {
+            assert_eq!(evaluate(ops, 0, &p.functions, &mut fuel), None);
+        }
     }
 
     #[test]

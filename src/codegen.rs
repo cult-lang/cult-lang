@@ -306,12 +306,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_effects_are_erased_including_indirect_calls() {
+        let source = "func f()->bool effects(){true}
+                      func main()->unit effects(console){whisper(invoke(f));}";
+        let annotated = source.replace("effects()", "effects(console)");
+        assert_eq!(
+            emit(&crate::check(source).unwrap()),
+            emit(&crate::check(&annotated).unwrap())
+        );
+        let empty = "func main()->unit effects(){}";
+        assert_eq!(
+            emit(&crate::check(empty).unwrap()),
+            emit(&crate::check(&empty.replace("effects()", "effects(console)")).unwrap())
+        );
+    }
+
+    #[test]
     fn multi_value_blocks_use_signed_type_indices_and_ordered_results() {
         let p = crate::check(
-            "func main()->unit{
+            "func main()->unit effects(console){
             const x:int64=int64(1); const b:bool=true;
-            whisper(invoke(if b{closure(x:int64,b:bool)func()->int64{if b{x}else{-x}}}
-                           else{closure(x:int64,b:bool)func()->int64{if b{-x}else{x}}}));
+            whisper(invoke(if b{closure(x:int64,b:bool)func()->int64 effects(){if b{x}else{-x}}}
+                           else{closure(x:int64,b:bool)func()->int64 effects(){if b{-x}else{x}}}));
         }",
         )
         .unwrap();
@@ -330,6 +346,27 @@ mod tests {
             instructions(&mut bytes, &[Op::If(ty.clone())], &indices, &[]);
             assert_eq!(bytes, expected);
         }
+    }
+
+    #[test]
+    fn closures_example_preserves_pre_effect_bytes() {
+        let expected: &[&[u8]] = &[
+            b"\0asm\x01\0\0\0",
+            &[
+                1, 20, 4, 96, 1, 127, 0, 96, 0, 0, 96, 1, 127, 2, 127, 127, 96, 2, 127, 127, 1, 127,
+            ],
+            b"\x02\x0f\x01\x03env\x07whisper\0\0",
+            &[3, 4, 3, 1, 2, 3, 4, 4, 1, 112, 0, 1],
+            b"\x07\x08\x01\x04main\0\x01",
+            &[9, 7, 1, 0, 65, 0, 11, 1, 3, 10, 48, 3],
+            &[
+                31, 1, 4, 127, 65, 10, 16, 2, 33, 1, 33, 0, 32, 0, 32, 1, 33, 3, 33, 2, 32, 3, 65,
+                32, 32, 2, 17, 3, 0, 16, 0, 11,
+            ],
+            &[6, 0, 65, 0, 32, 0, 11, 7, 0, 32, 0, 32, 1, 106, 11],
+        ];
+        let program = crate::check(include_str!("../examples/closures.cult")).unwrap();
+        assert_eq!(emit(&program), expected.concat());
     }
 
     #[test]
@@ -365,10 +402,10 @@ mod tests {
     #[test]
     fn table_is_dense_private_and_uses_lowered_signature_indices() {
         let program = crate::check(
-            "func direct()->int32{int32(7)}
-             func b(x:bool)->bool{x}
-             func n(x:int32)->int32{x}
-             func main()->unit{
+            "func direct()->int32 effects(){int32(7)}
+             func b(x:bool)->bool effects(){x}
+             func n(x:int32)->int32 effects(){x}
+             func main()->unit effects(console){
                 whisper(invoke(n,direct()));whisper(invoke(b,true));whisper(invoke(n,int32(1)));
              }",
         )
@@ -400,7 +437,7 @@ mod tests {
     fn compile_time_only_references_need_no_table_or_runtime_initializer() {
         let build = |value| {
             emit(&crate::check(&format!(
-            "func answer()->bool{{true}} const ok:bool={value};func main()->unit{{whisper(ok);}}"
+            "func answer()->bool effects(){{true}} const ok:bool={value};func main()->unit effects(console){{whisper(ok);}}"
         )).unwrap())
         };
         assert_eq!(build("invoke(answer)"), build("answer()"));
@@ -409,8 +446,8 @@ mod tests {
     #[test]
     fn global_blocks_emit_only_literals_and_unit_calls_have_no_result() {
         let source = "const n:int32={const a:int32=int32(40);a+int32(2)};
-                      func show()->unit{whisper(n);}
-                      func main()->unit{show();}";
+                      func show()->unit effects(console){whisper(n);}
+                      func main()->unit effects(console){show();}";
         let expected: &[&[u8]] = &[
             b"\0asm\x01\0\0\0",
             &[1, 8, 2, 0x60, 1, 0x7f, 0, 0x60, 0, 0],
@@ -427,13 +464,13 @@ mod tests {
     #[test]
     fn function_locals_follow_parameters_and_only_locals_are_grouped() {
         let program = crate::check(
-            "func f(a:int64,b:bool,c:int32)->int64{
+            "func f(a:int64,b:bool,c:int32)->int64 effects(){
                 const x:int64=a;
                 const y:int32=c;
                 const z:bool=b;
                 if z {const w:int64=x; w} else {if y==int32(0){x}else{-x}}
              }
-             func main()->unit{whisper(f(int64(1),true,int32(2)));}",
+             func main()->unit effects(console){whisper(f(int64(1),true,int32(2)));}",
         )
         .unwrap();
         let expected: &[&[u8]] = &[
@@ -530,8 +567,8 @@ mod tests {
     #[test]
     fn mixed_parameters_use_source_indices_without_local_declarations() {
         let program = crate::check(
-            "func choose(a:int64,b:bool,c:int64)->int64{if b{a}else{c}}
-             func main()->unit{whisper(choose(int64(4),false,int64(6)));}",
+            "func choose(a:int64,b:bool,c:int64)->int64 effects(){if b{a}else{c}}
+             func main()->unit effects(console){whisper(choose(int64(4),false,int64(6)));}",
         )
         .unwrap();
         let expected: &[&[u8]] = &[
@@ -553,11 +590,11 @@ mod tests {
     #[test]
     fn sharing_depends_on_ordered_lowered_parameters_and_result() {
         let program = crate::check(
-            "func a(x:bool,y:int64)->bool{if x{true}else{y==int64(1)}}
-             func b(x:int32,y:int64)->int32{if y==int64(1){x}else{-x}}
-             func c(y:int64,x:int32)->int32{b(x,y)}
-             func d(x:int32,y:int64)->int64{if x==int32(0){y}else{-y}}
-             func main()->unit{whisper(a(b(int32(1),int64(2))==c(int64(3),int32(4)),d(int32(5),int64(6))));}",
+            "func a(x:bool,y:int64)->bool effects(){if x{true}else{y==int64(1)}}
+             func b(x:int32,y:int64)->int32 effects(){if y==int64(1){x}else{-x}}
+             func c(y:int64,x:int32)->int32 effects(){b(x,y)}
+             func d(x:int32,y:int64)->int64 effects(){if x==int32(0){y}else{-y}}
+             func main()->unit effects(console){whisper(a(b(int32(1),int64(2))==c(int64(3),int32(4)),d(int32(5),int64(6))));}",
         )
         .unwrap();
         let mut bytes = Vec::new();
@@ -578,10 +615,11 @@ mod tests {
     fn signature_counts_indices_and_parameter_counts_cross_127() {
         use crate::analysis::Function;
         use crate::types::Signature;
-        let mut program = crate::check("func main()->unit{}").unwrap();
+        let mut program = crate::check("func main()->unit effects(console){}").unwrap();
         for n in (1..=128).chain([128]) {
             program.functions.push(Function {
                 signature: Signature {
+                    effects: crate::types::Effects::Empty,
                     captures: vec![],
                     params: vec![Type::Int32; n],
                     result: Some(Type::Int32),
@@ -637,10 +675,10 @@ mod tests {
     #[test]
     fn private_results_share_signatures_and_calls_follow_imports_and_main() {
         let program = crate::check(
-            "func n()->int64{int64(1)}
-             func ok()->bool{n()==int64(1)}
-             func answer()->int32{if ok() {int32(42)} else {int32(0)}}
-             func main()->unit{whisper(answer());}",
+            "func n()->int64 effects(){int64(1)}
+             func ok()->bool effects(){n()==int64(1)}
+             func answer()->int32 effects(){if ok() {int32(42)} else {int32(0)}}
+             func main()->unit effects(console){whisper(answer());}",
         )
         .unwrap();
         let mut interface_bytes = Vec::new();
@@ -663,7 +701,7 @@ mod tests {
     fn module_encodes_the_abi_locals_and_instruction_stream() {
         use crate::types::{Literal::Int32, Type};
         use Op::*;
-        let mut program = crate::check("func main()->unit{}").unwrap();
+        let mut program = crate::check("func main()->unit effects(console){}").unwrap();
         program.main.locals = vec![Type::Int32];
         program.main.ops = vec![
             Literal(Int32(-65)),
@@ -700,7 +738,7 @@ mod tests {
     #[test]
     fn signed_i64_condition_and_result_use_native_block_instructions() {
         let program = crate::check(
-            "func main()->unit{whisper(if int64(-1) < int64(0) { int64(3)+int64(4) } else { int64(5)-int64(6) });}",
+            "func main()->unit effects(console){whisper(if int64(-1) < int64(0) { int64(3)+int64(4) } else { int64(5)-int64(6) });}",
         )
         .unwrap();
         let mut body = Vec::new();

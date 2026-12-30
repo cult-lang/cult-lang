@@ -13,7 +13,7 @@ program sends the `int32` value −2147483648 followed by the `bool` value `true
 const limit: int32 = int32(2147483647);
 const next: int32 = limit + int32(1);
 const wrapped: bool = next < limit;
-func main() -> unit {
+func main() -> unit effects(console) {
     whisper(if wrapped { next } else { limit });
     whisper(wrapped);
 }
@@ -21,7 +21,8 @@ func main() -> unit {
 
 ## Source and grammar
 
-A program is one UTF-8 file with exactly one `func main() -> unit`. Space, horizontal tab,
+A program is one UTF-8 file with exactly one parameterless `main` returning `unit`
+and declaring its effects. Space, horizontal tab,
 line feed, carriage return and form feed are ignored between tokens. Newlines
 have no special meaning. Constants and call statements end in `;`. There are
 no comments.
@@ -32,7 +33,8 @@ Names are case-sensitive. The exact words `const`, `whisper`, `invoke`, `closure
 `int32`, `int64`, `bool`, `unit`, `true` and `false` are reserved. `relic` and `fn`
 are ordinary names. `func` introduces a function at the start of a file-scope declaration
 or a function type in an annotation, and follows the capture list in a closure.
-Elsewhere it is an ordinary name. The punctuation and operators below are
+Elsewhere it is an ordinary name. `effects` and `console` are contextual names.
+The punctuation and operators below are
 exhaustive. The arrow `->` and two-character comparisons are single tokens
 with no intervening whitespace. A lone `!` is invalid.
 
@@ -43,11 +45,14 @@ ASCII character classes. `name` excludes the reserved words.
 ```text
 file        = declaration+
 declaration = constant
-            | "func" name "(" parameters? ")" "->" (type block | "unit" body)
+            | "func" name "(" parameters? ")" "->" definition
+definition  = type effects block | "unit" effects body
+effects     = "effects" "(" "console"? ")"
 body        = "{" statement* "}"
 statement   = constant
             | "whisper" "(" expression ")" ";"
             | name "(" arguments? ")" ";"
+            | "invoke" "(" expression ("," expression)* ")" ";"
 constant    = "const" name ":" type "=" expression ";"
 block       = "{" constant* expression "}"
 parameters  = parameter ("," parameter)*
@@ -55,7 +60,7 @@ parameter   = name ":" type
 arguments   = expression ("," expression)*
 type        = component | "closure" "(" component ("," component)* ")" function
 component   = "int32" | "int64" | "bool" | function
-function    = "func" "(" types? ")" "->" type
+function    = "func" "(" types? ")" "->" (type | "unit") effects
 capture     = name ":" component
 types       = type ("," type)*
 expression  = sum (comparison sum)?
@@ -63,7 +68,7 @@ comparison  = "==" | "!=" | "<" | "<=" | ">" | ">="
 sum         = operand (("+" | "-") operand)*
 operand     = integer | "true" | "false" | name | name "(" arguments? ")"
             | "invoke" "(" expression ("," expression)* ")"
-            | "closure" "(" capture ("," capture)* ")" "func" "(" parameters? ")" "->" type block
+            | "closure" "(" capture ("," capture)* ")" "func" "(" parameters? ")" "->" definition
             | "(" expression ")" | "-" operand
             | block | "if" expression block "else" block
 integer     = ("int32" | "int64") "(" "-"? digits ")"
@@ -82,29 +87,52 @@ There are no type aliases, casts or implicit conversions.
 | `int32` | `int32(0)`, `int32(-7)` | −2147483648 through 2147483647 |
 | `int64` | `int64(123)`, `int64(-9223372036854775808)` | −9223372036854775808 through 9223372036854775807 |
 | `bool` | `true`, `false` | Exactly these two values |
-| `func(T1, ..., Tn) -> R` | A pure function name, e.g. `add` | Noncapturing functions of that signature |
-| `closure(C1, ..., Cm) func(T1, ..., Tn) -> R` | See [Closures](#closures) | Pure callable with an ordered inline environment |
+| `func(T1, ..., Tn) -> R effects()` | A pure function name, e.g. `add` | Noncapturing functions of that signature |
+| `closure(C1, ..., Cm) func(T1, ..., Tn) -> R effects()` | See [Closures](#closures) | Pure callable with an ordered inline environment |
 
 `true` and `false` are the only boolean literals. `bool` is a type name
 and cannot be used as a constructor.
 
-`unit` explicitly declares that a named function has no result. It has no literal
-and cannot be a constant type, parameter type, function relic result or expression value.
+`unit` declares that a function or closure has no result. It has no literal
+and cannot be a constant type, parameter type or expression value.
+
+### Effects
+
+Every declaration of a function, closure literal and callable type ends its
+signature with `effects()` (pure) or `effects(console)`. This includes `main`
+and every nested signature. Missing annotations (E0051), unknown effects
+(E0052) and duplicate effects (E0053) are errors. Nothing is inferred.
+
+The declared set is an upper bound. `whisper` requires `console`. At each
+direct call the enclosing body must declare every effect of the callee;
+`invoke` applies the same check to the target's static signature (E0054).
+This propagates requirements through any chain of calls. Declaring an unused
+effect is valid and still constrains callers. Check all bodies, initializers,
+arguments and both branches, regardless of reachability. Each closure body
+uses its own declaration, independent of where the closure is created.
+
+All effects must match exactly in structural type comparisons, including
+nested parameters, results and captures. There is no widening or narrowing.
+For example, `func() -> func() -> unit effects(console) effects()` is a pure
+factory returning a console helper. Constructing, copying or passing that
+helper is pure. A global initializer may store it, but all calls evaluated
+in a global initializer must return values and declare `effects()` (E0043).
+This restriction also applies in unselected branches.
 
 ### Function relics
 
-The type `func(int32, int32) -> int32` describes a pure function accepting
+The type `func(int32, int32) -> int32 effects()` describes a pure function accepting
 two `int32` values and returning one `int32`. Write only types inside the
 parentheses of a function type. The ordered parameter types and the result
 must match **exactly**, recursively. Parameter names play no role. Parameters
-and results can themselves be function types. For example, `func() -> func(bool) -> int64`
+and results can themselves be function types. For example, `func() -> func(bool) -> int64 effects() effects()`
 takes no arguments and returns a function that takes one `bool`.
 
-An earlier pure function's bare name denotes the function itself. Reading it
+An earlier helper's bare name denotes the function itself. Reading it
 does not execute its body. Bind, pass, return or select these values using the
-same rules as other relics. A `unit` helper may accept function relics. Until
-effects are part of function types, `unit` functions (including `main`) cannot
-be used as relics. There are no recursive types.
+same rules as other relics. A `unit` helper can be a relic; call it with
+`invoke(target, args...);` as a statement. `main` cannot be referenced or
+called by Cult code. There are no recursive types.
 Operators, including equality, and `whisper` require scalar operands.
 
 The parentheses of an integer literal contain only an optional minus sign
@@ -116,22 +144,22 @@ is already out of range before unary negation.
 ### Closures
 
 ```cult
-func make_adder(base: int32) -> closure(int32) func(int32) -> int32 {
-    closure(base: int32) func(n: int32) -> int32 { base + n }
+func make_adder(base: int32) -> closure(int32) func(int32) -> int32 effects() effects() {
+    closure(base: int32) func(n: int32) -> int32 effects() { base + n }
 }
 
-func main() -> unit {
-    const add10: closure(int32) func(int32) -> int32 = make_adder(int32(10));
+func main() -> unit effects(console) {
+    const add10: closure(int32) func(int32) -> int32 effects() = make_adder(int32(10));
     whisper(invoke(add10, int32(32)));
 }
 ```
 
 This prints `42`. Creating a closure copies each listed binding by value in
-written order. The pure body runs when invoked. Each evaluation produces an
+written order. The body runs when invoked. Each evaluation produces an
 independent value that can outlive the creating call. Use `invoke` with only
 the ordinary arguments. Closures can be constants, parameters, results and
 `if` values. Their types must agree on every capture type in order, every
-parameter type in order and the result type. Names, captured values and body
+parameter type in order, the result type and effects. Names, captured values and body
 identity play no part in type equality. A plain `func` has no environment.
 
 - List at least one capture. Each name must resolve to the nearest visible
@@ -144,7 +172,7 @@ identity play no part in type equality. A plain `func` has no environment.
   or parameter cannot be read across a closure boundary without an explicit
   capture, even if it shadows a global. A nested closure must capture such a
   value through each intervening closure.
-- Earlier file-scope constants and pure functions are available directly
+- Earlier file-scope constants and helper functions are available directly
   and cannot be listed as captures. A local binding of a plain function
   value can be captured and called with `invoke`.
 
@@ -154,7 +182,7 @@ Top-level constants and functions share a single file scope. Each name in
 that scope must be unique and is visible only after the entire declaration.
 Self-reference, forward references, recursion and reassignment are errors.
 Only declarations may appear at file scope. To migrate a top-level `whisper`
-or call, move it into `func main() -> unit { ... }`. The host alone can
+or call, move it into `func main() -> unit effects(console) { ... }`. The host alone can
 call `main`. It takes no parameters and returns no value. There is no
 implicit entry point or initialization code.
 
@@ -162,7 +190,7 @@ implicit entry point or initialization code.
 an immutable value of the exact annotated type. The compiler evaluates
 each **global** constant once, in source order, using the checked pure
 operations. Global initializers support the full expression grammar,
-including earlier globals, pure function references, direct calls, `invoke`,
+including earlier globals, function references, pure direct calls, pure `invoke`,
 local blocks, closures and `if`. A callable global stores the selected function's
 identity and any captured components in the compiler. A scalar produced by
 `invoke` is folded like any other scalar.
@@ -174,11 +202,11 @@ globals directly. No capture or runtime storage is needed.
 return type. No semicolon follows the closing brace. Every body is checked,
 including unused ones.
 
-- A pure function has a block with a final expression of the declared
-  type. A pure call produces a value and cannot stand alone as a statement.
+- A value-returning function or closure has a block with a final expression
+  of the declared type. A value-producing call cannot stand alone as a statement.
 - A `unit` body executes zero or more statements in order. It can interleave
-  typed local `const` declarations, `whisper(expression);` and direct calls
-  to earlier `unit` helpers. A call completes before the next statement.
+  typed local `const` declarations, `whisper(expression);` and direct or indirect
+  `unit` calls. A call completes before the next statement.
   There is no trailing result expression.
 - `whisper` evaluates one scalar expression and sends the value to the host
   once. Neither `whisper` nor a unit call can appear in an expression,
@@ -186,7 +214,7 @@ including unused ones.
 
 ### Blocks and lexical scope
 
-Pure function bodies, both arms of an `if` and explicit block operands share the
+Value-returning bodies, both arms of an `if` and explicit block operands share the
 same grammar. A block evaluates zero or more typed `const` declarations in
 order, then exactly one **final expression**. Each declaration ends in `;`.
 The final expression is mandatory and has no semicolon. Its value and type
@@ -206,11 +234,11 @@ Directly calling a constant or parameter is an error even when it hides a functi
 Use `invoke` if that binding has a function type.
 
 ```cult
-func adjust(x: int32) -> int32 {
+func adjust(x: int32) -> int32 effects() {
     const delta: int32 = { const x: int32 = x + int32(1); x };
     delta - x
 }
-func main() -> unit { whisper(adjust(int32(5))); }
+func main() -> unit effects(console) { whisper(adjust(int32(5))); }
 ```
 
 This prints `1`. The inner initializer reads parameter `x`, the block returns
@@ -221,7 +249,7 @@ the new `x` (6), and the subtraction reads the parameter again.
 **Unused constants, functions, parameters and captures are errors.** Start at `main`.
 In each reached unit function follow every `whisper` argument and every
 unit call, including its arguments. Follow each constant read to its initializer
-and each pure call **or function reference** to the function result, repeating
+and each call **or function reference** to the function body, repeating
 transitively. Follow the target and arguments of `invoke`. A reference counts
 when stored in a live binding, passed or returned. Count all
 arguments, conditions and both arms of each reached `if`, even with a
@@ -230,7 +258,7 @@ local initializer only when its binding is reached. Reads and calls in dead
 declarations alone never count. There is no exemption for `_` or `_` prefixes.
 
 A reached closure expression uses its listed outer bindings and the dependencies
-of its body result. Additionally, check each function's and closure's parameters,
+of its body result or statements. Additionally, check each function's and closure's parameters,
 captures and locals relative to its own result or call statements, even if
 unused. This independent check cannot make an enclosing binding, a global
 or another function live. A parameter or capture read only by an unused
@@ -242,13 +270,13 @@ the reference to `a` occurs only in the initializer of unused `b`:
 ```cult
 const a: bool = true;
 const b: bool = a;
-func main() -> unit { whisper(false); }
+func main() -> unit effects(console) { whisper(false); }
 ```
 
 ## Expressions
 
-Expressions are pure. A bare name reads a constant, parameter or pure function.
-A direct expression call `f(args)` must name an earlier pure function.
+A bare name reads a constant, parameter, capture or helper function.
+A direct expression call `f(args)` must name an earlier value-returning function.
 Function declarations and calls require parentheses, including `()` for zero
 parameters or arguments. Separate items with commas. Trailing commas are
 invalid.
@@ -262,18 +290,18 @@ or another `invoke`. For zero arguments use `invoke(target)`. Evaluate the
 target once, then the arguments once each, left to right, in the caller's scope.
 Direct calls use the same argument order. Arity and argument positions exclude the target.
 Bind their values to the corresponding parameters for this call, then
-evaluate the body. Pure calls return their result and can appear anywhere
-an expression is allowed, including inside other arguments.
+evaluate the body. Value-producing calls can appear in expressions, including
+inside other arguments, subject to the enclosing effect bound.
 
 ```cult
-func add(a: int32, b: int32) -> int32 { a + b }
-func subtract(a: int32, b: int32) -> int32 { a - b }
-func choose(condition: bool) -> func(int32, int32) -> int32 {
+func add(a: int32, b: int32) -> int32 effects() { a + b }
+func subtract(a: int32, b: int32) -> int32 effects() { a - b }
+func choose(condition: bool) -> func(int32, int32) -> int32 effects() effects() {
     if condition { add } else { subtract }
 }
-const operation: func(int32, int32) -> int32 = choose(true);
+const operation: func(int32, int32) -> int32 effects() = choose(true);
 const answer: int32 = invoke(operation, int32(40), int32(2));
-func main() -> unit {
+func main() -> unit effects(console) {
     whisper(answer);
     whisper(invoke(choose(false), int32(40), int32(2)));
 }
@@ -302,7 +330,7 @@ evaluate and return only the selected branch: the first for `true`, the
 `else` branch for `false`.
 
 Invalid examples, each checked separately. The first table shows statements
-inside `func main() -> unit { ... }`.
+inside `func main() -> unit effects(console) { ... }`.
 
 | Source | Reason |
 | --- | --- |
@@ -317,24 +345,24 @@ inside `func main() -> unit { ... }`.
 | `true` | Trailing scalar value in a unit body (E0041) |
 | `main();` | Only the host can call `main` (E0037) |
 | `whisper(invoke(false));` | Target has type `bool` (E0045) |
-| `const f: func() -> unit = main;` | Function relics must have a value result (E0025) |
+| `const f: func() -> unit effects(console) = main;` | Entry function used as a relic (E0025) |
 | `whisper(invoke(main));` | Entry function used as a relic (E0025) |
 
 The second table shows file-scope declarations. Where omitted, append
-`func main() -> unit {}`.
+`func main() -> unit effects(console) {}`.
 
 | Source | Reason |
 | --- | --- |
-| `func f(x: bool) -> bool { const x: bool = true; x }` | Duplicate in the parameter scope (E0005) |
-| `func f(x) -> bool { x }` | Missing parameter annotation (E0029) |
-| `func f(x: bool, x: bool) -> bool { x }` | Duplicate parameter (E0030) |
-| `func f(x: bool) -> bool { x } func main() -> unit { whisper(f()); }` | Wrong argument count (E0031) |
-| `func f(x: bool) -> bool { x } func main() -> unit { whisper(f(int32(1))); }` | Wrong argument type (E0032) |
-| `func f(_x: bool) -> bool { true } func main() -> unit { whisper(f(false)); }` | Unused parameter (E0033) |
-| `func main() -> int32 { int32(1) }` | Wrong entry signature (E0035) |
-| `func log() -> unit {} const flag: bool = log();` | Unit call in a global initializer (E0043) |
-| `func b() -> bool { true } const f: func() -> bool = b; const x: bool = f();` | Direct call on a relic (E0024) |
-| `func b() -> bool { true } const f: func() -> int32 = b;` | Different result types (E0014) |
+| `func f(x: bool) -> bool effects() { const x: bool = true; x }` | Duplicate in the parameter scope (E0005) |
+| `func f(x) -> bool effects() { x }` | Missing parameter annotation (E0029) |
+| `func f(x: bool, x: bool) -> bool effects() { x }` | Duplicate parameter (E0030) |
+| `func f(x: bool) -> bool effects() { x } func main() -> unit effects(console) { whisper(f()); }` | Wrong argument count (E0031) |
+| `func f(x: bool) -> bool effects() { x } func main() -> unit effects(console) { whisper(f(int32(1))); }` | Wrong argument type (E0032) |
+| `func f(_x: bool) -> bool effects() { true } func main() -> unit effects(console) { whisper(f(false)); }` | Unused parameter (E0033) |
+| `func main() -> int32 effects() { int32(1) }` | Wrong entry signature (E0035) |
+| `func log() -> unit effects(console) {} const flag: bool = log();` | Unit call in a global initializer (E0043) |
+| `func b() -> bool effects() { true } const f: func() -> bool effects() = b; const x: bool = f();` | Direct call on a relic (E0024) |
+| `func b() -> bool effects() { true } const f: func() -> int32 effects() = b;` | Different result types (E0014) |
 
 ## Compiler limits and diagnostics
 
@@ -346,7 +374,7 @@ depth zero. All initializers and the final expression in a block share its
 depth. Sibling arguments have the same depth. A flat chain of additions or
 subtractions adds none. Each type annotation independently permits up to 64
 nested callable types along any path through captures, parameters or results
-(E0008). A `closure(...) func(...) -> R` type counts as one level.
+(E0008). A `closure(...) func(...) -> R effects()` type counts as one level.
 Closures allow 1–256 captures. Signatures allow up to 1,000 parameter
 components including captures. Each Wasm function allows 50,000 total local
 slots including parameters and temporaries after flattening (E0008).
@@ -372,12 +400,15 @@ one-based line and character column, highlighted source and help.
 - `cult build <file> [-o path]` checks before emitting Wasm. By default it
   replaces the input extension with `.wasm`. It refuses to overwrite the
   source. Failure preserves prior output.
-- `cult fix <file>` handles only unused constants (E0001) and unused **pure**
-  functions (E0021). It removes unused chains in one pass, including local
+- `cult fix <file>` handles only unused constants with pure initializers (E0001)
+  and unused pure value functions (E0021). An unused initializer containing
+  a direct or indirect call declaring `console` blocks all edits, even in an
+  unselected arm. Creating a closure does not execute its body.
+  The command removes unused chains in one pass, including local
   constants. Deleting an enclosing declaration
   also removes all declarations inside it. The compiler preserves shared
-  dependencies and all `whisper` and unit call statements and rechecks before
-   saving in place. Unused unit helpers (also E0021), unused parameters, unused captures and
+  dependencies and reachable statements and rechecks before
+  saving in place. Unused unit or console helpers (also E0021), unused parameters, unused captures and
   all other errors block edits.
    It never rewrites signatures, capture lists or arguments. Running it
   again leaves the file unchanged.
@@ -397,12 +428,12 @@ just an empty `main` has no imports.
 | `int32` | `i32` | `env.whisper: (i32) -> ()` |
 | `int64` | `i64` | `env.whisper_int64: (i64) -> ()` |
 | `bool` | `i32`: `0` for `false`, `1` for `true` | `env.whisper_bool: (i32) -> ()` |
-| `func(...) -> R` | `i32` index in a private `funcref` table | None |
-| `closure(...) func(...) -> R` | `i32` table index followed by the ordered `i32`/`i64` capture components | None |
+| Function relic | `i32` index in a private `funcref` table | None |
+| Closure | `i32` table index followed by the ordered `i32`/`i64` capture components | None |
 
 Relics use these representations directly. Global reads become literal
 instructions. Local constants use Wasm locals in the enclosing function.
-Pure functions return all components of one source value; `unit` functions
+Value functions return all components of one source value; `unit` functions
 return none. Closure returns use Wasm multi-value signatures. A closure-valued
 `if` uses a signed type index for a no-parameter block with those same results.
 Each closure body becomes a private function taking its captured components
@@ -411,7 +442,8 @@ All helpers are private. Parameters occupy the first local indices
 in declaration order, starting at zero. Remaining locals are grouped by Wasm
 type (`i32`, then `i64`) with distinct slots for shadowed bindings.
 Functions with identical ordered Wasm parameter and result types share a
-type entry. Cult checks `bool`, `int32` and each structural function type
+type entry. Effects are erased after static checking. An annotation alone
+adds no import, runtime check or storage. Cult checks `bool`, `int32` and each structural function type
 before lowering them to `i32`.
 
 Direct calls use `call`. A module with emitted function references or

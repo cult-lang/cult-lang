@@ -59,6 +59,48 @@ impl Drop for Case {
 }
 
 #[test]
+fn console_relics_and_captured_unit_closures_only_run_when_invoked() {
+    let case = Case::new("func show(n:int32)->unit effects(console){whisper(n);}
+        func other(n:int32)->unit effects(console){whisper(-n);}
+        func pass(f:func(int32)->unit effects(console))->func(int32)->unit effects(console) effects(){f}
+        const output:func(int32)->unit effects(console)=pass(if true{show}else{other});
+        const send:closure(int32)func()->unit effects(console)={
+            const x:int32=int32(12);
+            closure(x:int32)func()->unit effects(console){invoke(output,x);}
+        };
+        func add(a:int32,b:int32)->int32 effects(){a+b}
+        func main()->unit effects(console){
+            invoke(send);
+            invoke(output,add(int32(10),int32(20)));
+        }");
+    case.cult(&["build", "main.cult"], 0);
+    let bytes = fs::read(case.0.join("main.wasm")).unwrap();
+    assert_eq!(case.execute(&["whisper"]), "12\n30\n");
+    case.cult(&["build", "main.cult"], 0);
+    assert_eq!(bytes, fs::read(case.0.join("main.wasm")).unwrap());
+}
+
+#[test]
+fn effect_diagnostics_prevent_cli_edits() {
+    for (src, code) in [
+        ("func main()->unit{}", "E0051"),
+        ("func main()->unit effects(net){}", "E0052"),
+        ("func main()->unit effects(console,console){}", "E0053"),
+        ("func main()->unit effects(){whisper(true);}", "E0054"),
+        (
+            "func f()->bool effects(console){true}
+          func main()->unit effects(console){const x:bool=invoke(f);whisper(f());}",
+            "E0001",
+        ),
+    ] {
+        let case = Case::new(src);
+        let text = case.cult(&["fix", "main.cult"], 1);
+        assert!(text.starts_with(&format!("error[{code}]")), "{text}");
+        assert_eq!(case.source(), src);
+    }
+}
+
+#[test]
 fn examples_are_compact_deterministic_and_executable() {
     for (source, size, imports, expected) in [
         (
@@ -66,6 +108,12 @@ fn examples_are_compact_deterministic_and_executable() {
             75,
             &["whisper"][..],
             "12\n",
+        ),
+        (
+            include_str!("../examples/effects.cult"),
+            142,
+            &["whisper"],
+            "42\n",
         ),
         (
             include_str!("../examples/typed.cult"),
@@ -110,13 +158,13 @@ fn examples_are_compact_deterministic_and_executable() {
             "42\n",
         ),
         (
-            "func small() -> int32 { int32(21) }
-             func ready() -> bool { small() > int32(0) }
-             func wide() -> int64 { int64(9007199254740993) }
-             func compute() -> int64 {
+            "func small() -> int32 effects() { int32(21) }
+             func ready() -> bool effects() { small() > int32(0) }
+             func wide() -> int64 effects() { int64(9007199254740993) }
+             func compute() -> int64 effects() {
                  if ready() { if false { -wide() } else { wide() + int64(2) } } else { int64(0) }
              }
-             func main() -> unit {
+             func main() -> unit effects(console) {
                  const n: int32 = small() + small();
                  whisper(n);
                  const result: int64 = compute();
@@ -144,17 +192,17 @@ fn examples_are_compact_deterministic_and_executable() {
 #[test]
 fn closure_instances_escape_pass_through_if_and_compose_in_node() {
     let case = Case::new(
-        "func add(x:int32)->closure(int32)func(int32)->int32{
-             closure(x:int32)func(n:int32)->int32{x+n}
+        "func add(x:int32)->closure(int32)func(int32)->int32 effects() effects(){
+             closure(x:int32)func(n:int32)->int32 effects(){x+n}
          }
-         func pick(a:closure(int32)func(int32)->int32,b:closure(int32)func(int32)->int32,flag:bool)
-             ->closure(int32)func(int32)->int32{if flag{a}else{b}}
-         func show(f:closure(int32)func(int32)->int32,n:int32)->unit{whisper(invoke(f,n));}
-         func main()->unit{
-             const a:closure(int32)func(int32)->int32=add(int32(10));
-             const b:closure(int32)func(int32)->int32=invoke(add,int32(20));
+         func pick(a:closure(int32)func(int32)->int32 effects(),b:closure(int32)func(int32)->int32 effects(),flag:bool)
+             ->closure(int32)func(int32)->int32 effects() effects(){if flag{a}else{b}}
+         func show(f:closure(int32)func(int32)->int32 effects(),n:int32)->unit effects(console){whisper(invoke(f,n));}
+         func main()->unit effects(console){
+             const a:closure(int32)func(int32)->int32 effects()=add(int32(10));
+             const b:closure(int32)func(int32)->int32 effects()=invoke(add,int32(20));
              const y:int32=int32(5);
-             const sub:closure(int32)func(int32)->int32=closure(y:int32)func(n:int32)->int32{n-y};
+             const sub:closure(int32)func(int32)->int32 effects()=closure(y:int32)func(n:int32)->int32 effects(){n-y};
              show(invoke(pick,a,b,false),invoke(a,int32(2)));
              show(pick(a,b,true),invoke(b,int32(3)));
              whisper(invoke(if false{a}else{sub},invoke(b,invoke(a,int32(12)))));
@@ -169,25 +217,25 @@ fn closure_instances_escape_pass_through_if_and_compose_in_node() {
 fn mixed_closure_globals_and_function_captures_fold_and_execute_identically() {
     let case = Case::new(
         "const offset:int64=int64(9);
-         func inc(x:int64)->int64{x+int64(1)}
-         func twice(f:func(int64)->int64,x:int64)->int64{invoke(f,invoke(f,x))}
-         func mix(f:func(int64)->int64, flag:bool, n:int32, big:int64)
-             ->closure(int64,int32,bool,func(int64)->int64)func(int32)->int64{
-             closure(big:int64,n:int32,flag:bool,f:func(int64)->int64)func(k:int32)->int64{
+         func inc(x:int64)->int64 effects(){x+int64(1)}
+         func twice(f:func(int64)->int64 effects(),x:int64)->int64 effects(){invoke(f,invoke(f,x))}
+         func mix(f:func(int64)->int64 effects(), flag:bool, n:int32, big:int64)
+             ->closure(int64,int32,bool,func(int64)->int64 effects())func(int32)->int64 effects() effects(){
+             closure(big:int64,n:int32,flag:bool,f:func(int64)->int64 effects())func(k:int32)->int64 effects(){
                  const v:int64=twice(f,big)+offset;
                  if (k==n)==flag{v}else{-v}
              }
          }
-         const g:closure(int64,int32,bool,func(int64)->int64)func(int32)->int64=
+         const g:closure(int64,int32,bool,func(int64)->int64 effects())func(int32)->int64 effects()=
              mix(inc,false,int32(5),int64(9007199254740993));
-         func use_it(c:closure(int64,int32,bool,func(int64)->int64)func(int32)->int64,
-                     k:int32,bias:int64)->int64{
-             const copy:closure(int64,int32,bool,func(int64)->int64)func(int32)->int64=
+         func use_it(c:closure(int64,int32,bool,func(int64)->int64 effects())func(int32)->int64 effects(),
+                     k:int32,bias:int64)->int64 effects(){
+             const copy:closure(int64,int32,bool,func(int64)->int64 effects())func(int32)->int64 effects()=
                  if k==int32(5){c}else{g};
              invoke(copy,k)+bias
          }
          const folded:int64=invoke(use_it,g,int32(5),int64(2));
-         func main()->unit{
+         func main()->unit effects(console){
              whisper(folded);
              whisper(invoke(use_it,g,int32(5),int64(2)));
              whisper(use_it(g,int32(9),int64(0)));
@@ -204,26 +252,26 @@ fn mixed_closure_globals_and_function_captures_fold_and_execute_identically() {
 #[test]
 fn lifted_nested_bodies_and_global_blocks_keep_function_indices_and_scopes() {
     let case = Case::new(
-        "func plus(n:int32)->int32{n+int32(1)}
-         const get:closure(int32)func()->int32={
+        "func plus(n:int32)->int32 effects(){n+int32(1)}
+         const get:closure(int32)func()->int32 effects()={
              const v:int32=int32(30);
-             closure(v:int32)func()->int32{v}
+             closure(v:int32)func()->int32 effects(){v}
          };
-         func factory(x:int32,f:func(int32)->int32)
-             ->closure(func(int32)->int32,int32)func(int32)->closure(int32,func(int32)->int32,int32)func()->int32{
-             closure(f:func(int32)->int32,x:int32)func(y:int32)->closure(int32,func(int32)->int32,int32)func()->int32{
+         func factory(x:int32,f:func(int32)->int32 effects())
+             ->closure(func(int32)->int32 effects(),int32)func(int32)->closure(int32,func(int32)->int32 effects(),int32)func()->int32 effects() effects() effects(){
+             closure(f:func(int32)->int32 effects(),x:int32)func(y:int32)->closure(int32,func(int32)->int32 effects(),int32)func()->int32 effects() effects(){
                  {const x:int32=x+invoke(get);
-                  closure(y:int32,f:func(int32)->int32,x:int32)func()->int32{invoke(f,x+y)}}
+                  closure(y:int32,f:func(int32)->int32 effects(),x:int32)func()->int32 effects(){invoke(f,x+y)}}
              }
          }
-         const inner:closure(int32,func(int32)->int32,int32)func()->int32=
+         const inner:closure(int32,func(int32)->int32 effects(),int32)func()->int32 effects()=
              invoke(factory(int32(7),plus),int32(4));
          const answer:int32=invoke(inner);
-         func later()->int32{invoke(invoke(invoke(factory,int32(2),plus),int32(3)))}
-         func main()->unit{
+         func later()->int32 effects(){invoke(invoke(invoke(factory,int32(2),plus),int32(3)))}
+         func main()->unit effects(console){
              whisper(answer);whisper(invoke(inner));whisper(later());
              const func:int32=int32(6);
-             whisper(invoke(closure(func:int32)func(c:closure(int32)func()->int32,n:int32)->int32{
+             whisper(invoke(closure(func:int32)func(c:closure(int32)func()->int32 effects(),n:int32)->int32 effects(){
                  invoke(c)+func+n
              },get,int32(1)));
          }",
@@ -234,7 +282,7 @@ fn lifted_nested_bodies_and_global_blocks_keep_function_indices_and_scopes() {
 
 #[test]
 fn closure_blocks_results_hidden_parameters_and_slots_cross_127() {
-    let mut src = String::from("func main()->unit{\n");
+    let mut src = String::from("func main()->unit effects(console){\n");
     let mut expected = String::new();
     let mut names = vec![];
     let mut captures = vec![];
@@ -247,9 +295,9 @@ fn closure_blocks_results_hidden_parameters_and_slots_cross_127() {
         src.push_str(&format!(
             "const x{i}:int32=int32({i});
             whisper(invoke(if {flag}{{
-                closure({list})func()->int32{{{sum}}}
+                closure({list})func()->int32 effects(){{{sum}}}
             }}else{{
-                closure({list})func()->int32{{-({sum})}}
+                closure({list})func()->int32 effects(){{-({sum})}}
             }}));\n"
         ));
         let n = i * (i + 1) / 2;
@@ -267,11 +315,11 @@ fn closure_blocks_results_hidden_parameters_and_slots_cross_127() {
 #[test]
 fn invalid_closures_preserve_source_and_existing_output() {
     let prefix = "const unused:bool=true;
-        func take(c:closure(bool)func()->bool)->bool{invoke(c)}
-        const global:closure(bool)func()->bool={const b:bool=false;closure(b:bool)func()->bool{b}};
-        func main()->unit{
+        func take(c:closure(bool)func()->bool effects())->bool effects(){invoke(c)}
+        const global:closure(bool)func()->bool effects()={const b:bool=false;closure(b:bool)func()->bool effects(){b}};
+        func main()->unit effects(console){
             const x:int32=int32(1); const b:bool=true;
-            const f:closure(int32)func()->bool=closure(x:int32)func()->bool{x==int32(1)};";
+            const f:closure(int32)func()->bool effects()=closure(x:int32)func()->bool effects(){x==int32(1)};";
     for (tail, code, part) in [
         ("whisper(global());", "E0024", "invoke(target"),
         ("whisper(f());", "E0024", "invoke(target"),
@@ -282,48 +330,52 @@ fn invalid_closures_preserve_source_and_existing_output() {
         (
             "whisper(take(f));",
             "E0032",
-            "closure(int32) func() -> bool",
+            "closure(int32) func() -> bool effects()",
         ),
         (
             "whisper(invoke(if b{f}else{global}));",
             "E0018",
-            "closure(bool) func() -> bool",
+            "closure(bool) func() -> bool effects()",
         ),
-        ("const a:func()->bool=global;", "E0014", "closure(bool)"),
         (
-            "const a:closure(int32)func()->bool=closure(x:int32)func()->bool{b};",
+            "const a:func()->bool effects()=global;",
+            "E0014",
+            "closure(bool)",
+        ),
+        (
+            "const a:closure(int32)func()->bool effects()=closure(x:int32)func()->bool effects(){b};",
             "E0048",
             "explicit capture",
         ),
         (
-            "const a:closure(int32)func()->bool=closure(x:int32)func()->bool{true};",
+            "const a:closure(int32)func()->bool effects()=closure(x:int32)func()->bool effects(){true};",
             "E0050",
             "unused capture",
         ),
         (
-            "whisper(invoke(closure(x:bool)func()->bool{x}));",
+            "whisper(invoke(closure(x:bool)func()->bool effects(){x}));",
             "E0049",
             "outer binding",
         ),
         (
-            "whisper(invoke(closure(f:closure(int32)func()->bool)func()->bool{invoke(f)}));",
+            "whisper(invoke(closure(f:closure(int32)func()->bool effects())func()->bool effects(){invoke(f)}));",
             "E0047",
             "cannot capture a closure",
         ),
         (
-            "whisper(invoke(closure(f:func()->bool)func()->bool{invoke(f)}));",
+            "whisper(invoke(closure(f:func()->bool effects())func()->bool effects(){invoke(f)}));",
             "E0047",
             "cannot capture a closure",
         ),
         (
-            "whisper(invoke(closure(&b:bool)func()->bool{b}));",
+            "whisper(invoke(closure(&b:bool)func()->bool effects(){b}));",
             "E0002",
             "&",
         ),
         (
-            "whisper(invoke(closure(x:int32)func()->bool{whisper(x);}));",
+            "whisper(invoke(closure(x:int32)func()->bool effects(){whisper(x);}));",
             "E0040",
-            "pure expression",
+            "value expression",
         ),
     ] {
         let src = format!("{prefix}{tail}}}");
@@ -345,21 +397,21 @@ fn invalid_closures_preserve_source_and_existing_output() {
 #[test]
 fn callable_parameters_results_globals_and_nested_targets_execute_in_node() {
     let case = Case::new(
-        "func add(a:int64,b:int64)->int64{a+b}
-         func sub(a:int64,b:int64)->int64{a-b}
-         func choose(flag:bool)->func(int64,int64)->int64{if flag{add}else{sub}}
-         func relay(f:func(bool)->func(int64,int64)->int64)->func(bool)->func(int64,int64)->int64{f}
-         func yes()->bool{true}
-         const selected:func(int64,int64)->int64=invoke(invoke(relay,choose),false);
+        "func add(a:int64,b:int64)->int64 effects(){a+b}
+         func sub(a:int64,b:int64)->int64 effects(){a-b}
+         func choose(flag:bool)->func(int64,int64)->int64 effects() effects(){if flag{add}else{sub}}
+         func relay(f:func(bool)->func(int64,int64)->int64 effects() effects())->func(bool)->func(int64,int64)->int64 effects() effects() effects(){f}
+         func yes()->bool effects(){true}
+         const selected:func(int64,int64)->int64 effects()=invoke(invoke(relay,choose),false);
          const folded:int64=invoke(selected,int64(50),int64(8));
-         func show(f:func(int64,int64)->int64,flag:bool)->unit{
+         func show(f:func(int64,int64)->int64 effects(),flag:bool)->unit effects(console){
              const wide:int64=folded;
-             const local:func(int64,int64)->int64=invoke(invoke(relay,choose),flag);
-             whisper(invoke({const f:func(int64,int64)->int64=f;f},
+             const local:func(int64,int64)->int64 effects()=invoke(invoke(relay,choose),flag);
+             whisper(invoke({const f:func(int64,int64)->int64 effects()=f;f},
                             invoke(local,wide,int64(2)),invoke(add,int64(3),int64(4))));
              whisper(invoke(if flag{selected}else{add},int64(2),int64(3)));
          }
-         func main()->unit{
+         func main()->unit effects(console){
              show(selected,invoke(yes));
              show(choose(true),false);
              whisper(invoke(yes));
@@ -376,10 +428,10 @@ fn callable_parameters_results_globals_and_nested_targets_execute_in_node() {
 #[test]
 fn compile_time_invocation_can_be_the_only_use_of_a_helper() {
     let case = Case::new(
-        "func yes()->bool{true}
-         func run(f:func()->bool)->bool{invoke(f)}
+        "func yes()->bool effects(){true}
+         func run(f:func()->bool effects())->bool effects(){invoke(f)}
          const ok:bool=run(yes);
-         func main()->unit{whisper(ok);}",
+         func main()->unit effects(console){whisper(ok);}",
     );
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_bool"]), "true\n");
@@ -388,7 +440,7 @@ fn compile_time_invocation_can_be_the_only_use_of_a_helper() {
 #[test]
 fn global_indirect_calls_count_toward_both_evaluation_limits() {
     for (depth, twice) in [(65, false), (25, true)] {
-        let mut source = String::from("func f1()->int32{int32(1)}\n");
+        let mut source = String::from("func f1()->int32 effects(){int32(1)}\n");
         for i in 2..=depth {
             let prev = i - 1;
             let extra = if twice {
@@ -396,10 +448,12 @@ fn global_indirect_calls_count_toward_both_evaluation_limits() {
             } else {
                 String::new()
             };
-            source.push_str(&format!("func f{i}()->int32{{invoke(f{prev}){extra}}}\n"));
+            source.push_str(&format!(
+                "func f{i}()->int32 effects(){{invoke(f{prev}){extra}}}\n"
+            ));
         }
         source.push_str(&format!(
-            "const result:int32=invoke(f{depth});\nfunc main()->unit{{whisper(result);}}"
+            "const result:int32=invoke(f{depth});\nfunc main()->unit effects(console){{whisper(result);}}"
         ));
         let case = Case::new(&source);
         for cmd in ["check", "build", "fix"] {
@@ -414,7 +468,7 @@ fn global_indirect_calls_count_toward_both_evaluation_limits() {
 #[test]
 fn multibyte_table_slots_function_type_and_scratch_indices_are_deterministic() {
     let mut functions = String::new();
-    let mut main = String::from("func main()->unit{\n");
+    let mut main = String::from("func main()->unit effects(console){\n");
     let mut expected = String::new();
     let mut params = Vec::new();
     let mut args = Vec::new();
@@ -424,7 +478,7 @@ fn multibyte_table_slots_function_type_and_scratch_indices_are_deterministic() {
         args.push(format!("int32({i})"));
         terms.push(format!("p{i}"));
         functions.push_str(&format!(
-            "func f{i}({})->int32{{{}}}\n",
+            "func f{i}({})->int32 effects(){{{}}}\n",
             params.join(","),
             terms.join("+")
         ));
@@ -442,15 +496,15 @@ fn multibyte_table_slots_function_type_and_scratch_indices_are_deterministic() {
 #[test]
 fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
     let prefix = "const unused:bool=true;
-                  func b(x:bool)->bool{x}
-                  func n(x:int32)->int32{x}
-                  func get()->func(bool)->bool{b}
-                  func show()->unit{whisper(true);}
-                  const f:func(bool)->bool=b;\n";
+                  func b(x:bool)->bool effects(){x}
+                  func n(x:int32)->int32 effects(){x}
+                  func get()->func(bool)->bool effects() effects(){b}
+                  func show()->unit effects(console){whisper(true);}
+                  const f:func(bool)->bool effects()=b;\n";
     for (body, code, message) in [
         ("whisper(f(true));", "E0024", "invoke(target"),
         (
-            "const g:func(bool)->bool=b;g(true);",
+            "const g:func(bool)->bool effects()=b;g(true);",
             "E0024",
             "invoke(target",
         ),
@@ -472,32 +526,32 @@ fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
         (
             "whisper(invoke(b,n));",
             "E0032",
-            "found `func(int32) -> int32`",
+            "found `func(int32) -> int32 effects()`",
         ),
         (
             "whisper(invoke(if false{n}else{b},true));",
             "E0018",
-            "func(bool) -> bool",
+            "func(bool) -> bool effects()",
         ),
         (
-            "const x:func(bool)->int32=b;",
+            "const x:func(bool)->int32 effects()=b;",
             "E0014",
-            "func(bool) -> bool",
+            "func(bool) -> bool effects()",
         ),
         (
-            "const x:func(bool)->bool=int32(1);",
+            "const x:func(bool)->bool effects()=int32(1);",
             "E0014",
             "initializer has type `int32`",
         ),
         (
-            "const x:func()->unit=show;",
-            "E0025",
-            "cannot return `unit`",
+            "const x:func()->unit effects()=show;",
+            "E0014",
+            "func() -> unit effects(console)",
         ),
         (
-            "const x:func()->bool=show;",
-            "E0025",
-            "unit function `show`",
+            "const x:func()->bool effects()=show;",
+            "E0014",
+            "func() -> unit effects(console)",
         ),
         ("whisper(invoke(main));", "E0025", "entry function `main`"),
         ("whisper(f);", "E0025", "cannot output"),
@@ -505,7 +559,7 @@ fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
         ("invoke(f,true);", "E0042", "discard"),
         ("const x=get();", "E0009", "annotation"),
     ] {
-        let source = format!("{prefix}func main()->unit{{{body}}}");
+        let source = format!("{prefix}func main()->unit effects(console){{{body}}}");
         let case = Case::new(&source);
         let path = case.0.join("main.wasm");
         fs::write(&path, b"old").unwrap();
@@ -523,18 +577,18 @@ fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
 
 #[test]
 fn fix_follows_live_callable_results_arguments_and_branches() {
-    let live = "func yes()->bool{true}\nfunc no()->bool{false}\n\
-                func choose(b:bool)->func()->bool{if b{yes}else{no}}\n\
-                func show(f:func()->bool)->unit{whisper(invoke(f));}\n";
-    let dead = "func old()->bool{false}\nconst gone:func()->bool=old;\n";
+    let live = "func yes()->bool effects(){true}\nfunc no()->bool effects(){false}\n\
+                func choose(b:bool)->func()->bool effects() effects(){if b{yes}else{no}}\n\
+                func show(f:func()->bool effects())->unit effects(console){whisper(invoke(f));}\n";
+    let dead = "func old()->bool effects(){false}\nconst gone:func()->bool effects()=old;\n";
     let case = Case::new(&format!(
-        "{live}{dead}func main()->unit{{const x:func()->bool=gone;show(choose(true));}}"
+        "{live}{dead}func main()->unit effects(console){{const x:func()->bool effects()=gone;show(choose(true));}}"
     ));
     for _ in 0..2 {
         case.cult(&["fix", "main.cult"], 0);
         assert_eq!(
             case.source(),
-            format!("{live}func main()->unit{{show(choose(true));}}")
+            format!("{live}func main()->unit effects(console){{show(choose(true));}}")
         );
     }
     case.cult(&["build", "main.cult"], 0);
@@ -545,24 +599,24 @@ fn fix_follows_live_callable_results_arguments_and_branches() {
 fn global_evaluation_and_interleaved_unit_calls_are_deterministic() {
     let case = Case::new(
         "const offset:int32=int32(10);
-         func add(a:int32,b:int32)->int32{a+b+offset}
+         func add(a:int32,b:int32)->int32 effects(){a+b+offset}
          const result:int32=add(int32(10),int32(20));
          const min:int32=int32(2147483647)+int32(1);
          const max:int64=int64(-9223372036854775808)-int64(1);
          const wrapped:int64=max+int64(1);
          const flag:bool=if min<int32(0) {wrapped<max} else {false};
-         func show(x:int32)->unit{
+         func show(x:int32)->unit effects(console){
              whisper(x);
              const offset:int32=offset+int32(1);
              whisper(add(offset,x));
          }
-         func output(v:int64)->unit{
+         func output(v:int64)->unit effects(console){
              whisper(v);
              const n:int32={const result:int32=result+int32(1);result};
              show(n);
              whisper(flag);
          }
-         func main()->unit{
+         func main()->unit effects(console){
              whisper(flag!=true);
              output(if flag{wrapped}else{max});
              const x:int32=add(int32(10),int32(20));
@@ -591,7 +645,7 @@ fn legacy_output_has_an_exact_migration_diagnostic() {
         "  |\n",
         "2 | \twhisper(x);\n",
         "  | \t^^^^^^^\n",
-        "  = help: move this statement into `func main() -> unit { ... }`\n"
+        "  = help: move this statement into `func main() -> unit effects(console) { ... }`\n"
     );
     for cmd in ["check", "build", "fix"] {
         assert_eq!(case.cult(&[cmd, "main.cult"], 1), expected);
@@ -605,46 +659,70 @@ fn entry_and_purity_errors_preserve_source_and_output() {
     for (source, code, token) in [
         ("", "E0034", ""),
         ("const x:bool=true;", "E0034", ""),
-        ("func main(n:int32)->unit{whisper(n);}", "E0035", "main"),
-        ("func main()->bool{true}", "E0035", "main"),
-        ("func main()->unit{} func main()->unit{}", "E0036", "main"),
-        ("func main()->unit{main();}", "E0037", "main"),
         (
-            "func main()->unit{} func f()->unit{main();}",
+            "func main(n:int32)->unit effects(console){whisper(n);}",
+            "E0035",
+            "main",
+        ),
+        ("func main()->bool effects(){true}", "E0035", "main"),
+        (
+            "func main()->unit effects(console){} func main()->unit effects(console){}",
+            "E0036",
+            "main",
+        ),
+        (
+            "func main()->unit effects(console){main();}",
             "E0037",
             "main",
         ),
-        ("func f()->unit{} f(); func main()->unit{}", "E0038", "f();"),
-        ("func main()->unit{} whisper(false);", "E0038", "whisper"),
         (
-            "func f(x:unit)->unit{} func main()->unit{}",
+            "func main()->unit effects(console){} func f()->unit effects(console){main();}",
+            "E0037",
+            "main",
+        ),
+        (
+            "func f()->unit effects(console){} f(); func main()->unit effects(console){}",
+            "E0038",
+            "f();",
+        ),
+        (
+            "func main()->unit effects(console){} whisper(false);",
+            "E0038",
+            "whisper",
+        ),
+        (
+            "func f(x:unit)->unit effects(console){} func main()->unit effects(console){}",
             "E0039",
             "unit)",
         ),
-        ("func main()->unit{const x:unit=true;}", "E0039", "unit="),
         (
-            "func f()->unit{} func main()->unit{whisper(f());}",
+            "func main()->unit effects(console){const x:unit=true;}",
+            "E0039",
+            "unit=",
+        ),
+        (
+            "func f()->unit effects(console){} func main()->unit effects(console){whisper(f());}",
             "E0040",
             "f(",
         ),
-        ("func main()->unit{true}", "E0041", "true"),
+        ("func main()->unit effects(console){true}", "E0041", "true"),
         (
-            "func f()->bool{true} func main()->unit{f();}",
+            "func f()->bool effects(){true} func main()->unit effects(console){f();}",
             "E0042",
             "f(",
         ),
         (
-            "func f()->unit{whisper(true);} const x:bool=if false{f()}else{true}; func main()->unit{whisper(x);}",
+            "func f()->unit effects(console){whisper(true);} const x:bool=if false{f()}else{true}; func main()->unit effects(console){whisper(x);}",
             "E0043",
             "f(",
         ),
         (
-            "const x:bool={whisper(false);true}; func main()->unit{}",
+            "const x:bool={whisper(false);true}; func main()->unit effects(console){}",
             "E0043",
             "whisper",
         ),
         (
-            "func unused()->unit{whisper(true);} func main()->unit{}",
+            "func unused()->unit effects(console){whisper(true);} func main()->unit effects(console){}",
             "E0021",
             "unused",
         ),
@@ -672,11 +750,13 @@ fn entry_and_purity_errors_preserve_source_and_output() {
 
 #[test]
 fn global_call_depth_is_checked_before_build_or_fix() {
-    let mut declarations = String::from("func f1()->bool{true}\n");
+    let mut declarations = String::from("func f1()->bool effects(){true}\n");
     for i in 2..=65 {
-        declarations.push_str(&format!("func f{i}()->bool{{f{}()}}\n", i - 1));
+        declarations.push_str(&format!("func f{i}()->bool effects(){{f{}()}}\n", i - 1));
     }
-    let source = format!("{declarations}const ok:bool=f65();\nfunc main()->unit{{whisper(ok);}}");
+    let source = format!(
+        "{declarations}const ok:bool=f65();\nfunc main()->unit effects(console){{whisper(ok);}}"
+    );
     let case = Case::new(&source);
     for cmd in ["check", "build", "fix"] {
         assert_eq!(
@@ -694,8 +774,9 @@ fn global_call_depth_is_checked_before_build_or_fix() {
         assert!(!case.0.join("main.wasm").exists());
     }
     // A 64-deep initializer is valid; the runtime can still call f65.
-    let valid =
-        format!("{declarations}const ok:bool=f64();\nfunc main()->unit{{whisper(ok==f65());}}");
+    let valid = format!(
+        "{declarations}const ok:bool=f64();\nfunc main()->unit effects(console){{whisper(ok==f65());}}"
+    );
     fs::write(case.0.join("main.cult"), valid).unwrap();
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_bool"]), "true\n");
@@ -705,10 +786,10 @@ fn global_call_depth_is_checked_before_build_or_fix() {
 fn fix_keeps_unit_statements_and_live_arguments_byte_for_byte() {
     let source = concat!(
         "const step:int32=int32(1);\r\n",
-        "func show(x:int32)->unit{\r\n",
+        "func show(x:int32)->unit effects(console){\r\n",
         "\twhisper(x); const old:int32={const inner:int32=step;inner};\twhisper(x+step);\r\n",
         "}\r\n",
-        "func main()->unit{show(step);const gone:bool=true;show(step+step);}\r\n",
+        "func main()->unit effects(console){show(step);const gone:bool=true;show(step+step);}\r\n",
     );
     let case = Case::new(source);
     for _ in 0..2 {
@@ -717,10 +798,10 @@ fn fix_keeps_unit_statements_and_live_arguments_byte_for_byte() {
             case.source(),
             concat!(
                 "const step:int32=int32(1);\r\n",
-                "func show(x:int32)->unit{\r\n",
+                "func show(x:int32)->unit effects(console){\r\n",
                 "\twhisper(x); \twhisper(x+step);\r\n",
                 "}\r\n",
-                "func main()->unit{show(step);show(step+step);}\r\n",
+                "func main()->unit effects(console){show(step);show(step+step);}\r\n",
             )
         );
     }
@@ -732,8 +813,8 @@ fn fix_keeps_unit_statements_and_live_arguments_byte_for_byte() {
 fn mixed_function_locals_and_nested_shadows_execute_in_lexical_scope() {
     let case = Case::new(
         "const value:int32=int32(7);
-         func bump(x:int32)->int32{x+int32(1)}
-         func choose(x:int64,flag:bool,n:int32,y:int64)->int64{
+         func bump(x:int32)->int32 effects(){x+int32(1)}
+         func choose(x:int64,flag:bool,n:int32,y:int64)->int64 effects(){
              const value:int64=x-y;
              const count:int32=bump({const n:int32=n+int32(1); n});
              const ok:bool=if flag {count>n} else {false};
@@ -745,7 +826,7 @@ fn mixed_function_locals_and_nested_shadows_execute_in_lexical_scope() {
                  x-value
              }
          }
-         func main()->unit{
+         func main()->unit effects(console){
          const result:int32={const value:int32=bump(value); value+int32(10)};
          whisper(result+value);
          whisper(choose(int64(9007199254740993),true,value,int64(2)));
@@ -763,12 +844,13 @@ fn mixed_function_locals_and_nested_shadows_execute_in_lexical_scope() {
 
 #[test]
 fn function_local_indices_cross_127_after_parameters() {
-    let mut source =
-        String::from("func many(w:int64,n:int32)->int64{const wide:int64=w; const n0:int32=n;");
+    let mut source = String::from(
+        "func many(w:int64,n:int32)->int64 effects(){const wide:int64=w; const n0:int32=n;",
+    );
     for i in 1..=130 {
         source.push_str(&format!("const n{i}:int32=n{}+int32(1);", i - 1));
     }
-    source.push_str("if n130==int32(135){wide}else{-wide}} func main()->unit{whisper(many(int64(9),int32(5)));}");
+    source.push_str("if n130==int32(135){wide}else{-wide}} func main()->unit effects(console){whisper(many(int64(9),int32(5)));}");
     let case = Case::new(&source);
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_int64"]), "9\n");
@@ -776,13 +858,14 @@ fn function_local_indices_cross_127_after_parameters() {
 
 #[test]
 fn old_fn_declarations_are_rejected_with_func_help() {
-    let case =
-        Case::new("fn answer() -> int32 { int32(42) }\nfunc main()->unit{whisper(answer());}");
+    let case = Case::new(
+        "fn answer() -> int32 effects() { int32(42) }\nfunc main()->unit effects(console){whisper(answer());}",
+    );
     let expected = concat!(
         "error[E0003]: expected `const` or `func`\n",
         " --> main.cult:1:1\n",
         "  |\n",
-        "1 | fn answer() -> int32 { int32(42) }\n",
+        "1 | fn answer() -> int32 effects() { int32(42) }\n",
         "  | ^^\n",
         "  = help: end `const` with `;` and `func` declarations with `}`\n"
     );
@@ -793,13 +876,15 @@ fn old_fn_declarations_are_rejected_with_func_help() {
 
 #[test]
 fn contextual_fn_preserves_previous_constant_programs() {
-    let case = Case::new("const x: bool = true; func main()->unit{whisper(x);}");
+    let case = Case::new("const x: bool = true; func main()->unit effects(console){whisper(x);}");
     case.cult(&["build", "main.cult"], 0);
     let original = fs::read(case.0.join("main.wasm")).unwrap();
     for name in ["fn", "func"] {
         fs::write(
             case.0.join("main.cult"),
-            format!("const {name}: bool = true; func main()->unit{{whisper({name});}}"),
+            format!(
+                "const {name}: bool = true; func main()->unit effects(console){{whisper({name});}}"
+            ),
         )
         .unwrap();
         case.cult(&["build", "main.cult"], 0);
@@ -811,16 +896,16 @@ fn contextual_fn_preserves_previous_constant_programs() {
 #[test]
 fn mixed_arguments_preserve_order_types_and_caller_bindings() {
     let case = Case::new(
-        "func sub(a:int32,b:int32)->int32 { a-b }
-         func same(a:bool,b:bool)->bool { a==b }
-         func pick(x:int64,flag:bool,y:int64,n:int32)->int64 {
+        "func sub(a:int32,b:int32)->int32 effects() { a-b }
+         func same(a:bool,b:bool)->bool effects() { a==b }
+         func pick(x:int64,flag:bool,y:int64,n:int32)->int64 effects() {
              if same(flag,n<int32(0)) { x-y } else { y-x }
          }
-         func zero()->int32 { int32(0) }
-         func wrap(x:int64,n:int32)->int64 {
+         func zero()->int32 effects() { int32(0) }
+         func wrap(x:int64,n:int32)->int64 effects() {
              pick(x, sub(n,zero())>=int32(0), -int64(2), n)
          }
-         func main()->unit{
+         func main()->unit effects(console){
          const x:int64=int64(9007199254740993);
          const flag:bool=same(true,sub(int32(8),int32(5))==int32(3));
          const n:int32=sub(if flag {int32(10)} else {zero()}, -int32(3)+int32(1));
@@ -839,7 +924,7 @@ fn mixed_arguments_preserve_order_types_and_caller_bindings() {
 #[test]
 fn large_argument_lists_and_distinct_signatures_execute_deterministically() {
     let mut source = String::new();
-    let mut main = String::from("func main()->unit{\n");
+    let mut main = String::from("func main()->unit effects(console){\n");
     let mut expected = String::new();
     let mut params = Vec::new();
     let mut args = Vec::new();
@@ -849,7 +934,7 @@ fn large_argument_lists_and_distinct_signatures_execute_deterministically() {
         args.push(format!("int32({n})"));
         names.push(format!("p{n}"));
         source.push_str(&format!(
-            "func f{n}({})->int32{{{}}}\n",
+            "func f{n}({})->int32 effects(){{{}}}\n",
             params.join(","),
             names.join("+"),
         ));
@@ -868,14 +953,14 @@ fn large_argument_lists_and_distinct_signatures_execute_deterministically() {
 
 #[test]
 fn multibyte_function_counts_and_call_indices() {
-    let mut source = String::from("func f0() -> int64 { int64(0) }\n");
+    let mut source = String::from("func f0() -> int64 effects() { int64(0) }\n");
     for i in 1..=130 {
         source.push_str(&format!(
-            "func f{i}() -> int64 {{ f{}() + int64(1) }}\n",
+            "func f{i}() -> int64 effects() {{ f{}() + int64(1) }}\n",
             i - 1
         ));
     }
-    source.push_str("func main()->unit{whisper(f130() == int64(130));}");
+    source.push_str("func main()->unit effects(console){whisper(f130() == int64(130));}");
     let case = Case::new(&source);
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_bool"]), "true\n");
@@ -884,7 +969,7 @@ fn multibyte_function_counts_and_call_indices() {
 #[test]
 fn arithmetic_groups_wraps_and_preserves_output_order() {
     let case = Case::new(
-        "func main()->unit{
+        "func main()->unit effects(console){
          whisper(int32(10)-int32(3)-int32(2));
          whisper(int32(10)-(int32(3)-int32(2)));
          whisper(int32(2147483647)+int32(1));
@@ -905,7 +990,7 @@ fn int64_limits_wrap_and_print_exactly_as_decimal() {
     let case = Case::new(
         "const min: int64 = int64(-9223372036854775808);
          const max: int64 = int64(9223372036854775807);
-         func main()->unit{whisper(min);
+         func main()->unit effects(console){whisper(min);
          whisper(max);
          whisper(max + int64(1));
          whisper(min - int64(1));
@@ -926,7 +1011,7 @@ fn int64_limits_wrap_and_print_exactly_as_decimal() {
 
 #[test]
 fn signed_comparisons_and_boolean_equality_produce_canonical_bools() {
-    let mut source = String::from("func main()->unit{");
+    let mut source = String::from("func main()->unit effects(console){");
     let mut expected = String::new();
     for ty in ["int32", "int64"] {
         for (op, outcomes) in [
@@ -960,7 +1045,7 @@ fn signed_comparisons_and_boolean_equality_produce_canonical_bools() {
 #[test]
 fn nested_if_expressions_select_both_arms_and_all_result_types() {
     let case = Case::new(
-        "func main()->unit{const n: int64 = int64(-3);
+        "func main()->unit effects(console){const n: int64 = int64(-3);
          const flag: bool = if n >= int64(0) { false } else { true };
          const small: int32 = if flag { int32(10) } else { int32(20) };
          const wide: int64 = if false { int64(0) } else { if flag { n } else { -n } };
@@ -1002,7 +1087,7 @@ fn only_output_types_require_imports_and_signatures_are_shared() {
             "1\ntrue\n0\n",
         ),
     ] {
-        let case = Case::new(&format!("func main()->unit{{{source}}}"));
+        let case = Case::new(&format!("func main()->unit effects(console){{{source}}}"));
         case.cult(&["build", "main.cult"], 0);
         assert_eq!(
             fs::metadata(case.0.join("main.wasm")).unwrap().len(),
@@ -1015,8 +1100,9 @@ fn only_output_types_require_imports_and_signatures_are_shared() {
 
 #[test]
 fn multibyte_section_lengths_and_local_indices() {
-    let mut source =
-        String::from("func main()->unit{const wide:int64=int64(130);\nconst x0:int32=int32(0);\n");
+    let mut source = String::from(
+        "func main()->unit effects(console){const wide:int64=int64(130);\nconst x0:int32=int32(0);\n",
+    );
     for i in 1..=130 {
         source.push_str(&format!("const x{i}:int32 = x{} + int32(1);\n", i - 1));
     }
@@ -1029,7 +1115,7 @@ fn multibyte_section_lengths_and_local_indices() {
 #[test]
 fn unused_prevents_build_and_preserves_existing_output() {
     let case = Case::new(
-        "func main()->unit{whisper(int32(1));}\r\n    const limit: int32 = int32(10);\r\n",
+        "func main()->unit effects(console){whisper(int32(1));}\r\n    const limit: int32 = int32(10);\r\n",
     );
     let expected = concat!(
         "error[E0001]: unused constant `limit`\n",
@@ -1053,7 +1139,7 @@ fn unused_prevents_build_and_preserves_existing_output() {
 
 #[test]
 fn diagnostic_highlights_the_signed_literal() {
-    let case = Case::new("func main()->unit{\nwhisper(int32(-2147483649));\n}");
+    let case = Case::new("func main()->unit effects(console){\nwhisper(int32(-2147483649));\n}");
     assert_eq!(
         case.cult(&["check", "main.cult"], 1),
         concat!(
@@ -1069,7 +1155,7 @@ fn diagnostic_highlights_the_signed_literal() {
 
 #[test]
 fn a_type_error_in_an_unselected_arm_blocks_fix_and_highlights_that_arm() {
-    let source = "const unused: int64 = if true { int64(0) } else {\r\n    int32(2) + int32(3)\r\n};\r\nfunc main()->unit{}";
+    let source = "const unused: int64 = if true { int64(0) } else {\r\n    int32(2) + int32(3)\r\n};\r\nfunc main()->unit effects(console){}";
     let case = Case::new(source);
     assert_eq!(
         case.cult(&["fix", "main.cult"], 1),
@@ -1120,16 +1206,20 @@ fn invalid_programs_are_never_fixed_or_built() {
         ("whisper(if true { x } else { false });", "E0018", 30),
         ("whisper(if true { x });", "E0019", 22),
         ("whisper(bool(1));", "E0020", 9),
-        ("func f()->bool{true};", "E0003", 21),
-        ("func f()->bool{true;}", "E0003", 20),
-        ("func f()->bool{const y:bool=true;}", "E0003", 34),
-        ("func f()->bool{const y:bool=true; y=false}", "E0003", 36),
-        ("whisper({const y:bool=true; y;});", "E0003", 30),
-        ("func f()->bool{const y:bool=y; y}", "E0004", 29),
+        ("func f()->bool effects(){true};", "E0003", 31),
+        ("func f()->bool effects(){true;}", "E0003", 30),
+        ("func f()->bool effects(){const y:bool=true;}", "E0003", 44),
         (
-            "func f()->bool{const y:bool=z; const z:bool=true; y}",
+            "func f()->bool effects(){const y:bool=true; y=false}",
+            "E0003",
+            46,
+        ),
+        ("whisper({const y:bool=true; y;});", "E0003", 30),
+        ("func f()->bool effects(){const y:bool=y; y}", "E0004", 39),
+        (
+            "func f()->bool effects(){const y:bool=z; const z:bool=true; y}",
             "E0004",
-            29,
+            39,
         ),
         (
             "whisper(if true{const y:bool=true; y}else{y});",
@@ -1137,133 +1227,161 @@ fn invalid_programs_are_never_fixed_or_built() {
             43,
         ),
         ("whisper({const y:bool=true; y}==y);", "E0004", 33),
-        ("func f(p:bool)->bool{const p:bool=true; p}", "E0005", 28),
         (
-            "func f()->bool{const y:bool=true; const y:bool=false; y}",
+            "func f(p:bool)->bool effects(){const p:bool=true; p}",
             "E0005",
-            41,
+            38,
         ),
-        ("func f()->bool{const y=true; y}", "E0009", 23),
-        ("func f()->bool{const y:bool=int32(1); y}", "E0014", 29),
-        ("func f()->bool{const y:bool=x; y}", "E0014", 29),
-        ("func f()->bool{whisper(true);}", "E0040", 16),
-        ("func f()->bool{func g()->bool{true}}", "E0003", 21),
-        ("export func f()->bool{true}", "E0003", 1),
-        ("func f()->bool{f()}", "E0004", 16),
-        ("func f()->bool{g()} func g()->bool{true}", "E0004", 16),
         (
-            "func main()->unit{whisper(f());} func f()->bool{true}",
+            "func f()->bool effects(){const y:bool=true; const y:bool=false; y}",
+            "E0005",
+            51,
+        ),
+        ("func f()->bool effects(){const y=true; y}", "E0009", 33),
+        (
+            "func f()->bool effects(){const y:bool=int32(1); y}",
+            "E0014",
+            39,
+        ),
+        ("func f()->bool effects(){const y:bool=x; y}", "E0014", 39),
+        ("func f()->bool effects(){whisper(true);}", "E0040", 26),
+        (
+            "func f()->bool effects(){func g()->bool effects(){true}}",
+            "E0003",
+            31,
+        ),
+        ("export func f()->bool effects(){true}", "E0003", 1),
+        ("func f()->bool effects(){f()}", "E0004", 26),
+        (
+            "func f()->bool effects(){g()} func g()->bool effects(){true}",
             "E0004",
-            27,
+            26,
         ),
-        ("func x()->bool{true}", "E0005", 6),
-        ("func f()->int16{int32(1)}", "E0010", 11),
-        ("func f()->int32{1}", "E0011", 17),
         (
-            "func f()->bool{if true {true} else {int32(0)}}",
+            "func main()->unit effects(console){whisper(f());} func f()->bool effects(){true}",
+            "E0004",
+            44,
+        ),
+        ("func x()->bool effects(){true}", "E0005", 6),
+        ("func f()->int16{int32(1)}", "E0010", 11),
+        ("func f()->int32 effects(){1}", "E0011", 27),
+        (
+            "func f()->bool effects(){if true {true} else {int32(0)}}",
             "E0018",
-            37,
+            47,
         ),
         ("func f(){true}", "E0022", 9),
-        ("func f()->bool{int32(1)}", "E0023", 16),
+        ("func f()->bool effects(){int32(1)}", "E0023", 26),
         ("whisper(x());", "E0024", 9),
         (
-            "func f()->bool{true} func main()->unit{whisper(f);}",
+            "func f()->bool effects(){true} func main()->unit effects(console){whisper(f);}",
             "E0025",
-            48,
+            75,
         ),
-        ("func f()->int32{y} const y:int32=x;", "E0004", 17),
-        ("func f(n:bool,)->bool{n}", "E0003", 14),
+        ("func f()->int32 effects(){y} const y:int32=x;", "E0004", 27),
+        ("func f(n:bool,)->bool effects(){n}", "E0003", 14),
         (
-            "func f(n:bool)->bool{n} func main()->unit{whisper(f(true,));}",
+            "func f(n:bool)->bool effects(){n} func main()->unit effects(console){whisper(f(true,));}",
             "E0003",
-            57,
+            84,
         ),
-        ("func f(n:bool)->bool{n=false}", "E0003", 23),
+        ("func f(n:bool)->bool effects(){n=false}", "E0003", 33),
         (
-            "func f(n:bool)->bool{n} func main()->unit{whisper(n);}",
+            "func f(n:bool)->bool effects(){n} func main()->unit effects(console){whisper(n);}",
             "E0004",
-            51,
+            78,
         ),
-        ("func f(n:bool)->bool{n} func g()->bool{n}", "E0004", 40),
-        ("func f(n:bool)->bool{if true{true}else{f(n)}}", "E0004", 40),
         (
-            "func f(n:bool)->bool{g(n)} func g(n:bool)->bool{n}",
+            "func f(n:bool)->bool effects(){n} func g()->bool effects(){n}",
             "E0004",
-            22,
+            60,
         ),
-        ("func f(n:i64)->int32{n}", "E0010", 10),
+        (
+            "func f(n:bool)->bool effects(){if true{true}else{f(n)}}",
+            "E0004",
+            50,
+        ),
+        (
+            "func f(n:bool)->bool effects(){g(n)} func g(n:bool)->bool effects(){n}",
+            "E0004",
+            32,
+        ),
+        ("func f(n:i64)->int32 effects(){n}", "E0010", 10),
         ("whisper(i64(1));", "E0010", 9),
         (
-            "func f(n:int32)->int32{n} func main()->unit{whisper(f(1));}",
+            "func f(n:int32)->int32 effects(){n} func main()->unit effects(console){whisper(f(1));}",
             "E0011",
-            55,
+            82,
         ),
         (
-            "func f(n:int32)->int32{n} func main()->unit{whisper(f(-2));}",
+            "func f(n:int32)->int32 effects(){n} func main()->unit effects(console){whisper(f(-2));}",
             "E0011",
-            55,
+            82,
         ),
         (
-            "func f(n:int32)->int32{n} func main()->unit{whisper(f(int32(x)));}",
+            "func f(n:int32)->int32 effects(){n} func main()->unit effects(console){whisper(f(int32(x)));}",
             "E0012",
-            61,
+            88,
         ),
         (
-            "func f()->bool{true} func g(f:bool)->bool{f()}",
+            "func f()->bool effects(){true} func g(f:bool)->bool effects(){f()}",
             "E0024",
-            43,
-        ),
-        ("func f(n:bool)->bool{n} func g()->bool{f(x)}", "E0032", 42),
-        ("func f(n)->int32{n}", "E0029", 9),
-        ("func f(n:int32,n:bool)->bool{n}", "E0030", 16),
-        (
-            "func f()->int32{int32(1)} func main()->unit{whisper(f(x));}",
-            "E0031",
-            53,
+            63,
         ),
         (
-            "func f(n:int32)->int32{n} func main()->unit{whisper(f());}",
-            "E0031",
-            53,
-        ),
-        (
-            "func f(n:bool)->bool{n} func main()->unit{whisper(f(true,false));}",
-            "E0031",
-            51,
-        ),
-        (
-            "func f(a:bool)->bool{a} func g()->bool{if false{f()}else{true}}",
-            "E0031",
-            49,
-        ),
-        (
-            "func f(n:bool)->bool{n} func main()->unit{whisper(f(x));}",
+            "func f(n:bool)->bool effects(){n} func g()->bool effects(){f(x)}",
             "E0032",
-            53,
+            62,
+        ),
+        ("func f(n)->int32 effects(){n}", "E0029", 9),
+        ("func f(n:int32,n:bool)->bool effects(){n}", "E0030", 16),
+        (
+            "func f()->int32 effects(){int32(1)} func main()->unit effects(console){whisper(f(x));}",
+            "E0031",
+            80,
         ),
         (
-            "func f(n:int32)->int32{n} func main()->unit{whisper(f(true));}",
-            "E0032",
-            55,
+            "func f(n:int32)->int32 effects(){n} func main()->unit effects(console){whisper(f());}",
+            "E0031",
+            80,
         ),
         (
-            "func f(n:int32)->int32{n} func main()->unit{whisper(f(int64(1)));}",
-            "E0032",
-            55,
+            "func f(n:bool)->bool effects(){n} func main()->unit effects(console){whisper(f(true,false));}",
+            "E0031",
+            78,
         ),
         (
-            "func f(x:bool)->bool{x} func g()->bool{if true{true}else{f(int32(1))}}",
+            "func f(a:bool)->bool effects(){a} func g()->bool effects(){if false{f()}else{true}}",
+            "E0031",
+            69,
+        ),
+        (
+            "func f(n:bool)->bool effects(){n} func main()->unit effects(console){whisper(f(x));}",
             "E0032",
-            60,
+            80,
+        ),
+        (
+            "func f(n:int32)->int32 effects(){n} func main()->unit effects(console){whisper(f(true));}",
+            "E0032",
+            82,
+        ),
+        (
+            "func f(n:int32)->int32 effects(){n} func main()->unit effects(console){whisper(f(int64(1)));}",
+            "E0032",
+            82,
+        ),
+        (
+            "func f(x:bool)->bool effects(){x} func g()->bool effects(){if true{true}else{f(int32(1))}}",
+            "E0032",
+            80,
         ),
     ] {
         let source = if bad.starts_with("whisper") {
-            format!("const x:int32=int32(1); func main()->unit{{\n{bad}}}")
+            format!("const x:int32=int32(1); func main()->unit effects(console){{\n{bad}}}")
         } else if bad.contains("func main") {
             format!("const x:int32=int32(1);\n{bad}")
         } else {
-            format!("const x:int32=int32(1);\n{bad}\nfunc main()->unit{{}}")
+            format!("const x:int32=int32(1);\n{bad}\nfunc main()->unit effects(console){{}}")
         };
         let case = Case::new(&source);
         let previous = case.0.join("kept.wasm");
@@ -1291,7 +1409,7 @@ fn invalid_programs_are_never_fixed_or_built() {
 fn parameters_used_only_by_dead_locals_prevent_even_overlapping_edits() {
     for call in ["", "whisper(f(true));"] {
         let source = format!(
-            "const old:bool=true;\nfunc f(p:bool)->bool{{const x:bool={{const y:bool=p; y}}; false}}\nfunc main()->unit{{{call}}}"
+            "const old:bool=true;\nfunc f(p:bool)->bool effects(){{const x:bool={{const y:bool=p; y}}; false}}\nfunc main()->unit effects(console){{{call}}}"
         );
         let case = Case::new(&source);
         let errors = case.cult(&["check", "main.cult"], 1);
@@ -1305,16 +1423,16 @@ fn parameters_used_only_by_dead_locals_prevent_even_overlapping_edits() {
 #[test]
 fn fix_handles_dead_nested_calls_and_keeps_shared_local_and_global_dependencies() {
     let source = concat!(
-        "func id(x:int32)->int32{x}\n",
-        "func dead(x:int32)->int32{const unused:int32=x; id(x)}\n",
-        "func pick(n:int32)->int32{\n",
+        "func id(x:int32)->int32 effects(){x}\n",
+        "func dead(x:int32)->int32 effects(){const unused:int32=x; id(x)}\n",
+        "func pick(n:int32)->int32 effects(){\n",
         "  const shared:int32=id(n);\n",
         "  const old:int32=dead({const inner:int32=shared; inner});\n",
         "  if false {const n:int32=shared; n} else {const gone:int32=old;shared}\n",
         "}\n",
         "const value:int32=int32(7);\n",
         "const extra:int32=int32(8);\n",
-        "func main()->unit{whisper(pick(value)+{const a:int32=dead(extra);const b:int32=a;id(value)});}",
+        "func main()->unit effects(console){whisper(pick(value)+{const a:int32=dead(extra);const b:int32=a;id(value)});}",
     );
     let case = Case::new(source);
     let errors = case.cult(&["check", "main.cult"], 1);
@@ -1341,13 +1459,13 @@ fn fix_handles_dead_nested_calls_and_keeps_shared_local_and_global_dependencies(
         assert_eq!(
             case.source(),
             concat!(
-                "func id(x:int32)->int32{x}\n",
-                "func pick(n:int32)->int32{\n",
+                "func id(x:int32)->int32 effects(){x}\n",
+                "func pick(n:int32)->int32 effects(){\n",
                 "  const shared:int32=id(n);\n",
                 "  if false {const n:int32=shared; n} else {shared}\n",
                 "}\n",
                 "const value:int32=int32(7);\n",
-                "func main()->unit{whisper(pick(value)+{id(value)});}",
+                "func main()->unit effects(console){whisper(pick(value)+{id(value)});}",
             )
         );
     }
@@ -1360,7 +1478,7 @@ fn fix_handles_dead_nested_calls_and_keeps_shared_local_and_global_dependencies(
 fn unused_parameters_block_all_edits_even_in_dead_functions() {
     for call in ["", "whisper(f(true, false));"] {
         let source = format!(
-            "const dead:bool=true;\nfunc f(x:bool,_y:bool)->bool{{x}}\nfunc main()->unit{{{call}}}"
+            "const dead:bool=true;\nfunc f(x:bool,_y:bool)->bool effects(){{x}}\nfunc main()->unit effects(console){{{call}}}"
         );
         let case = Case::new(&source);
         let output = case.0.join("main.wasm");
@@ -1372,7 +1490,7 @@ fn unused_parameters_block_all_edits_even_in_dead_functions() {
             "error[E0033]: unused parameter `_y`\n",
             " --> main.cult:2:15\n",
             "  |\n",
-            "2 | func f(x:bool,_y:bool)->bool{x}\n",
+            "2 | func f(x:bool,_y:bool)->bool effects(){x}\n",
             "  |               ^^\n",
             "  = help: use the parameter in the body or update the declaration and all calls manually\n",
         )), "{errors}");
@@ -1385,12 +1503,13 @@ fn unused_parameters_block_all_edits_even_in_dead_functions() {
 
 #[test]
 fn fix_preserves_live_argument_reads_and_nested_calls_in_both_branches() {
-    let live = "func id(n:int32)->int32{n}\nfunc a()->int32{int32(3)}\n\
-                func b()->int32{int32(5)}\nfunc choose(flag:bool)->int32{id(if flag{a()}else{b()})}\n\
+    let live = "func id(n:int32)->int32 effects(){n}\nfunc a()->int32 effects(){int32(3)}\n\
+                func b()->int32 effects(){int32(5)}\nfunc choose(flag:bool)->int32 effects(){id(if flag{a()}else{b()})}\n\
                 const flag:bool=false;\nconst fallback:int32=int32(9);\n";
-    let dead = "func old()->int32{int32(1)}\nfunc g(x:int32)->int32{id(old()+x)}\n\
+    let dead = "func old()->int32 effects(){int32(1)}\nfunc g(x:int32)->int32 effects(){id(old()+x)}\n\
                 const extra:int32=id(a());\nconst unused:int32=g(id(extra));\n";
-    let output = "func main()->unit{whisper(id(if true{choose(flag)}else{fallback}));}";
+    let output =
+        "func main()->unit effects(console){whisper(id(if true{choose(flag)}else{fallback}));}";
     let case = Case::new(&format!("{live}{dead}{output}"));
     for _ in 0..2 {
         case.cult(&["fix", "main.cult"], 0);
@@ -1406,13 +1525,13 @@ fn fix_removes_only_dead_chains_and_is_idempotent() {
         "const a:int32 = int32(3);\r\n",
         "  const b:int32 = a +\r\n  int32(2147483647);\r\n",
         "const c:int32 = b - int32(1);\r\n",
-        "func main()->unit{whisper(a);const d:int32 = int32(0);whisper(a + int32(1));}\r\n",
+        "func main()->unit effects(console){whisper(a);const d:int32 = int32(0);whisper(a + int32(1));}\r\n",
     ));
     for _ in 0..2 {
         case.cult(&["fix", "main.cult"], 0);
         assert_eq!(
             case.source(),
-            "const a:int32 = int32(3);\r\nfunc main()->unit{whisper(a);whisper(a + int32(1));}\r\n"
+            "const a:int32 = int32(3);\r\nfunc main()->unit effects(console){whisper(a);whisper(a + int32(1));}\r\n"
         );
     }
     case.cult(&["build", "main.cult"], 0);
@@ -1427,13 +1546,13 @@ fn fix_keeps_transitive_condition_and_branch_dependencies() {
     let dead = "const other:int64=int64(5);\n\
                 const unused:int64=if choice {\nother\n} else { right };\n";
     let case = Case::new(&format!(
-        "{live}{dead}func main()->unit{{whisper(result);}}"
+        "{live}{dead}func main()->unit effects(console){{whisper(result);}}"
     ));
     for _ in 0..2 {
         case.cult(&["fix", "main.cult"], 0);
         assert_eq!(
             case.source(),
-            format!("{live}func main()->unit{{whisper(result);}}")
+            format!("{live}func main()->unit effects(console){{whisper(result);}}")
         );
     }
     case.cult(&["build", "main.cult"], 0);
@@ -1442,11 +1561,13 @@ fn fix_keeps_transitive_condition_and_branch_dependencies() {
 
 #[test]
 fn fix_removes_dead_calls_and_constants_together_and_keeps_shared_dependencies() {
-    let live = "func flag()->bool{false}\r\nfunc a()->int32{int32(1)}\r\nfunc b()->int32{int32(2)}\r\n\
-                func choose()->int32{if flag() {a()} else {b()}}\r\nconst n:int32=choose();\r\n";
-    let dead = "func leaf()->int32{int32(3)}\r\n  func unused()->int32{\r\n    leaf()+a()\r\n  }\r\n\
+    let live = "func flag()->bool effects(){false}\r\nfunc a()->int32 effects(){int32(1)}\r\nfunc b()->int32 effects(){int32(2)}\r\n\
+                func choose()->int32 effects(){if flag() {a()} else {b()}}\r\nconst n:int32=choose();\r\n";
+    let dead = "func leaf()->int32 effects(){int32(3)}\r\n  func unused()->int32 effects(){\r\n    leaf()+a()\r\n  }\r\n\
                 const x:int32=unused();\r\nconst y:int32=n+x;\r\n";
-    let case = Case::new(&format!("{live}{dead}func main()->unit{{whisper(n);}}"));
+    let case = Case::new(&format!(
+        "{live}{dead}func main()->unit effects(console){{whisper(n);}}"
+    ));
     let errors = case.cult(&["build", "main.cult"], 1);
     assert!(!case.0.join("main.wasm").exists());
     assert_eq!(
@@ -1465,7 +1586,7 @@ fn fix_removes_dead_calls_and_constants_together_and_keeps_shared_dependencies()
         case.cult(&["fix", "main.cult"], 0);
         assert_eq!(
             case.source(),
-            format!("{live}func main()->unit{{whisper(n);}}")
+            format!("{live}func main()->unit effects(console){{whisper(n);}}")
         );
     }
     case.cult(&["build", "main.cult"], 0);
@@ -1474,9 +1595,10 @@ fn fix_removes_dead_calls_and_constants_together_and_keeps_shared_dependencies()
 
 #[test]
 fn fix_can_leave_an_empty_main() {
-    let case = Case::new("const a:bool=true;\nconst b:bool=a;\nfunc main()->unit{}");
+    let case =
+        Case::new("const a:bool=true;\nconst b:bool=a;\nfunc main()->unit effects(console){}");
     case.cult(&["fix", "main.cult"], 0);
-    assert_eq!(case.source(), "func main()->unit{}");
+    assert_eq!(case.source(), "func main()->unit effects(console){}");
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(fs::metadata(case.0.join("main.wasm")).unwrap().len(), 34);
     assert_eq!(case.execute(&[]), "");
@@ -1484,13 +1606,16 @@ fn fix_can_leave_an_empty_main() {
 
 #[test]
 fn cli_refuses_bad_arguments_and_source_overwrite() {
-    let case = Case::new("func main()->unit{whisper(int32(42));}");
+    let case = Case::new("func main()->unit effects(console){whisper(int32(42));}");
     assert!(
         case.cult(&["build", "main.cult", "-o"], 2)
             .contains("usage:")
     );
     case.cult(&["build", "main.cult", "-o", "./main.cult"], 1);
-    assert_eq!(case.source(), "func main()->unit{whisper(int32(42));}");
+    assert_eq!(
+        case.source(),
+        "func main()->unit effects(console){whisper(int32(42));}"
+    );
     fs::create_dir(case.0.join("main.wasm")).unwrap();
     case.cult(&["build", "main.cult"], 1);
     assert_eq!(fs::read_dir(&case.0).unwrap().count(), 2);
