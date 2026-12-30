@@ -1,8 +1,11 @@
+require func whisper64(n: int64) -> unit effects(console) from cult_console_v1.whisper_int64;
+require func whisper_bool(n: bool) -> unit effects(console) from cult_console_v1.whisper_bool;
+
 expose func start() -> unit effects(console) {
     const n: int32 = int32(12);
     const large: int64 = int64(9223372036854775807);
     const ready: bool = n >= int32(10);
     const answer: int64 = if ready { large + int64(1) } else { int64(0) };
-    whisper(answer);
-    whisper(ready);
+    whisper64(answer);
+    whisper_bool(ready);
 }

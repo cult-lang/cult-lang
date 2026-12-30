@@ -6,6 +6,8 @@ program. Instantiation runs no code. Here [offset.cult](examples/offset.cult)
 prints `40`:
 
 ```cult
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
 const offset: int32 = int32(10);
 
 func add(a: int32, b: int32) -> int32 effects() {
@@ -18,22 +20,34 @@ expose func start() -> unit effects(console) {
 }
 ```
 
-**Migrating:** Replace `func main` with `expose func start` and update the host
+### Migrating to the Cult Host Interface v1
+
+`whisper` is now an ordinary identifier. Add a `require func` before the
+first use of each host function. Pick a local name for each type, as in
+[typed.cult](examples/typed.cult). The compiler checks the exact input, result
+and effects against the [shared contract](SPEC.md#webassembly-host-abi).
+An unused requirement is an error. Existing hosts must replace `env.whisper`,
+`env.whisper_int64` and `env.whisper_bool` with the versioned fields below
+and in the first example. Rebuild old Wasm files.
+
+For older programs, replace `func main` with `expose func start` and update the host
 to call `instance.exports.start()`. `main` is now an ordinary name. Move any
 top-level statements into `start`. Cult code cannot call, reference or shadow
 `start`. A `unit` function returns no value
-and can interleave typed local constants, `whisper` and direct or indirect
+and can interleave typed local constants and direct or indirect
 `unit` calls. End each statement with `;`. An empty body is valid.
 
 ### Host exports
 
 ```cult
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
 expose func start() -> unit effects(console) { whisper(int32(42)); }
 expose func on_click() -> unit effects(console) { whisper(int32(3)); }
 ```
 
 Use `expose func` to create a Wasm export under the function's exact name.
-Plain functions stay private. `export` is reserved for future Cult source modules.
+Plain functions stay private. `import` and `export` are reserved for future Cult source modules.
 The host calls `instance.exports.on_click()` separately for each click.
 Other than `start`, exported functions can also be called or used as typed
 relics in Cult, with the same effect checks as private helpers. Parameters
@@ -45,15 +59,18 @@ See [exports.cult](examples/exports.cult) and the [host ABI](SPEC.md#webassembly
 Write `effects()` for a pure function or `effects(console)` to allow output.
 Every function, closure literal and callable type needs its own annotation
 after the result, including nested signatures. Older unannotated source is rejected.
-`console` is the only effect. `whisper` requires it, as does calling any
+`console` is the only effect. Each console import requires it, as does calling any
 function that declares it, directly or with `invoke`. The compiler checks
 unused bodies and both branches of `if`. Declaring an unused effect is valid.
 
 ```cult
+require func show_number(n: int64) -> unit effects(console) from cult_console_v1.whisper_int64;
+require func show_flag(b: bool) -> unit effects(console) from cult_console_v1.whisper_bool;
+
 func show(n: int64) -> unit effects(console) {
-    whisper(n);
+    show_number(n);
     const ready: bool = n >= int64(10);
-    whisper(ready);
+    show_flag(ready);
 }
 expose func start() -> unit effects(console) {
     const output: func(int64) -> unit effects(console) = show;
@@ -74,6 +91,8 @@ Use a helper's name as a value. The [relics example](examples/relics.cult)
 selects a function at runtime, returns it, and passes it to `apply`:
 
 ```cult
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
 func add(a: int32, b: int32) -> int32 effects() { a + b }
 func subtract(a: int32, b: int32) -> int32 effects() { a - b }
 
@@ -102,7 +121,7 @@ parameter and result types such as `func(func(bool) -> bool effects()) -> bool e
 Effect sets must match exactly, even for a pure helper passed to a function
 expecting a console helper. In `choose` above, the first `effects()` belongs
 to the returned function and the second to `choose`. `start` cannot be used
-as a value. `whisper` takes only scalars.
+as a value. A required function can be used as a relic just like a helper.
 
 ### Closures
 
@@ -110,6 +129,8 @@ The [closures example](examples/closures.cult) returns a callable that keeps
 its own copy of `base` after `make_adder` returns:
 
 ```cult
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
 func make_adder(base: int32) -> closure(int32) func(int32) -> int32 effects() effects() {
     closure(base: int32) func(n: int32) -> int32 effects() { base + n }
 }
@@ -151,6 +172,8 @@ is visible after its declaration until that block ends. For example, this
 prints `6` and then `5`:
 
 ```cult
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
 const x: int32 = int32(5);
 expose func start() -> unit effects(console) {
     whisper({ const x: int32 = x + int32(1); x });
@@ -168,45 +191,64 @@ evaluation order and WebAssembly host interface.
 
 ## Try it
 
-Use stable Rust (edition 2024, Rust 1.88 or newer) and Node.js for the host
-example and integration tests. The compiler has no crate dependencies.
+Use stable Rust (edition 2024, Rust 1.88 or newer). The default Cargo build
+produces `cult` and `cult-host-wasmi` together. Node.js is required for
+the default host and integration tests. The native adapter embeds the
+[Wasmi](https://crates.io/crates/wasmi) interpreter and runs without Node.
 
 ```sh
-cargo build --offline
-target/debug/cult check examples/hello.cult
-target/debug/cult build examples/hello.cult
+cargo build --release --locked
+target/release/cult check examples/hello.cult
+target/release/cult run examples/hello.cult
+target/release/cult run examples/hello.cult --host wasmi
+target/release/cult build examples/hello.cult
 node examples/run.mjs examples/hello.wasm
-target/debug/cult build examples/typed.cult
-node examples/run.mjs examples/typed.wasm
-target/debug/cult build examples/answer.cult
-node examples/run.mjs examples/answer.wasm
-target/debug/cult build examples/add.cult
-node examples/run.mjs examples/add.wasm
-target/debug/cult build examples/calculate.cult
-node examples/run.mjs examples/calculate.wasm
-target/debug/cult build examples/offset.cult
-node examples/run.mjs examples/offset.wasm
-target/debug/cult build examples/relics.cult
-node examples/run.mjs examples/relics.wasm
-target/debug/cult build examples/closures.cult
-node examples/run.mjs examples/closures.wasm
-target/debug/cult build examples/effects.cult
-node examples/run.mjs examples/effects.wasm
-target/debug/cult build examples/exports.cult
-node examples/run.mjs examples/exports.wasm
+target/release/cult-host-wasmi examples/hello.wasm
 ```
 
-[hello.cult](examples/hello.cult) prints `12` (**76 bytes** of Wasm).
-`answer.cult` prints `42` (**70 bytes**).
-`add.cult` prints `30` (**79 bytes**).
-`calculate.cult` and `offset.cult` each print `40` (**88 bytes** each).
-`relics.cult` prints `5` (**159 bytes**). Change `choose(true)` to
+To install both executables on your Cargo path, run `cargo install --path . --locked`.
+For just the compiler and embedded Node launcher, use
+`cargo build --release --locked --no-default-features` or add
+`--no-default-features` to the install command. This compiles no external
+crates. Cargo may still need registry metadata to resolve optional dependencies.
+Use `cargo fetch --locked` once to prepare for offline builds.
+
+### Running and bundling
+
+`cult run` checks the source and pipes the same bytes as `cult build` directly
+to the chosen host. Node uses the installed `node` on `PATH` and an embedded
+script. Wasmi uses only the companion beside the running `cult` executable.
+Build both binaries first: `cargo run` selects `cult` alone. Neither host is
+downloaded, installed or built by `run` or `bundle`.
+
+```sh
+cult bundle examples/hello.cult --host node -o "hello node"
+node "hello node/host.mjs" "hello node/app.wasm"
+cult bundle examples/hello.cult --host wasmi -o "hello native"
+"./hello native/cult-host-wasmi" "hello native/app.wasm"
+```
+
+Both commands create a **new** directory (default `examples/hello.bundle`).
+The parent must exist. Each launcher also accepts no argument to load its
+sibling `app.wasm`, or `-` for stdin. You can move the pair together or reuse
+the launcher with another Cult module. The native executable is specific to
+its build platform (`cult-host-wasmi.exe` on Windows); `app.wasm` is portable.
+Both adapters expose only console output to the guest. Use trusted Cult
+programs: the launchers do not enforce CPU or memory limits.
+
+### Example outputs
+
+[hello.cult](examples/hello.cult) prints `12` (**94 bytes** of Wasm).
+`answer.cult` prints `42` (**88 bytes**).
+`add.cult` prints `30` (**97 bytes**).
+`calculate.cult` and `offset.cult` each print `40` (**106 bytes** each).
+`relics.cult` prints `5` (**177 bytes**). Change `choose(true)` to
 `choose(false)` to print `-1`.
-`closures.cult` prints `42` (**129 bytes**).
-`effects.cult` prints `42` (**143 bytes**).
-`exports.cult` prints `42` (**140 bytes**). The runner calls only `start`;
+`closures.cult` prints `42` (**147 bytes**).
+`effects.cult` prints `42` (**161 bytes**).
+`exports.cult` prints `42` (**158 bytes**). The runner calls only `start`;
 each separate host call to `on_click` prints `3`.
-`typed.cult` prints the following (**136 bytes**). Adding one to the largest
+`typed.cult` prints the following (**160 bytes**). Adding one to the largest
 `int64` wraps to the smallest `int64`.
 
 ```text
@@ -214,22 +256,23 @@ each separate host call to `on_click` prints `3`.
 true
 ```
 
-The nine migrated examples differ from their previous Wasm only in the entry
-export name and its length fields. Each module grew by one byte.
+### Commands
 
 | Command | Effect |
 | --- | --- |
 | `cult check <file>` | Check the source without writing any files. |
 | `cult build <file> [-o path]` | Check and emit a binary. The default path replaces the source extension with `.wasm`. |
+| `cult run <file> [--host node\|wasmi]` | Run in memory; defaults to Node. |
+| `cult bundle <file> [--host node\|wasmi] [-o dir]` | Write `app.wasm` and one launcher; defaults to Node. |
 | `cult fix <file>` | Remove eligible unused declarations in place and recheck before saving. |
 
-Success exits with `0`, compiler or file errors with `1`, and incorrect command
+Success exits with `0`, compiler, host or file errors with `1`, and incorrect command
 syntax with `2`. A failed build leaves any previous output intact. The CLI writes
 to a temporary file beside the destination and renames it on success.
 
 ## Diagnostics and fixes
 
-For `expose func start() -> unit effects(console) { whisper(int32(1)); }` followed by an unused declaration, the compiler reports:
+For `expose func start() -> unit effects() {}` followed by an unused declaration, the compiler reports:
 
 ```text
 error[E0001]: unused constant `limit`
@@ -237,7 +280,7 @@ error[E0001]: unused constant `limit`
   |
 2 |     const limit: int32 = int32(10);
   |           ^^^^^
-  = help: use the value in `whisper` or remove the declaration with `cult fix`
+  = help: use the value or remove the declaration with `cult fix`
 ```
 
 Locations are one-based, with columns counted in Unicode characters. Source
@@ -249,7 +292,7 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0002 | Invalid character |
 | E0003 | Unexpected token or end of file |
 | E0004 | Undefined name, including use before declaration or self-reference |
-| E0005 | Duplicate constant or function name in the same scope, including a local redeclaring a parameter |
+| E0005 | Duplicate binding in the same scope, including a local redeclaring a parameter |
 | E0006 | Malformed decimal literal, e.g. `12x` |
 | E0007 | Literal outside the signed range of its explicit width |
 | E0008 | Excessive expression or function type nesting, capture count or function layout |
@@ -269,7 +312,7 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0022 | Missing `->` return annotation |
 | E0023 | Body differs from declared return type |
 | E0024 | Direct call on a constant, parameter or computed value |
-| E0025 | `start` used as a function relic, or a function relic sent to `whisper` |
+| E0025 | `start` used as a function relic |
 | E0026 | Retired: functions can read earlier global constants |
 | E0027, E0028 | Retired: parameters and arguments were previously unsupported |
 | E0029 | Missing `: type` annotation on a parameter |
@@ -302,9 +345,12 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0056 | Binding uses the reserved name `start` |
 | E0057 | `expose` without `func` |
 | E0058 | Callable parameter or result on a host export |
-| E0059 | `export` is reserved for future Cult modules |
+| E0059 | `import` and `export` are reserved for future Cult modules |
+| E0060 | Unknown host module, version or field |
+| E0061 | Required signature or effects differ from the contract |
+| E0062 | Unused requirement |
 
-`cult fix` removes unused pure value functions and constants with pure initializers (E0021 and E0001),
+`cult fix` removes unused requirements, pure value functions and constants with pure initializers (E0062, E0021 and E0001),
 including chains of unused locals. It preserves every export and its dependencies,
 including referenced functions, arguments and both branches of an `if`.
 An unused unit or console helper blocks edits. So does an unused initializer
@@ -324,11 +370,13 @@ unused capture blocks edits; `cult fix` never rewrites a capture list.
 | [lexer](src/lexer.rs) | Recognize tokens and record their positions. |
 | [parser](src/parser.rs) | Build the statement and expression tree and check signed literal bounds. |
 | [types](src/types.rs) | Define types, literals, function signatures and operator rules. |
+| [host](src/host.rs) | Define the versioned Cult signatures and effects independently of either adapter. |
 | [analysis](src/analysis.rs) | Resolve names, check types, effects and usage, and produce typed stack operations. |
 | [eval](src/eval.rs) | Evaluate global initializers with bounded work and call depth. |
 | [codegen](src/codegen.rs) | Encode the Wasm binary sections and instructions directly in Rust. |
 | [fix](src/fix.rs) | Apply safe declaration deletions using their original spans. |
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
+| [launcher](src/launcher.rs) | Launch or bundle the selected adapter with compiled Wasm. |
 
 Effects are checked statically and erased from Wasm signatures.
 The encoder emits `call` for direct calls and typed `call_indirect` for
@@ -339,18 +387,35 @@ uses Wasm multi-value results. No linear memory, heap, GC or linked runtime
 is needed. The encoder preserves parameter
 order and groups each function's remaining locals by Wasm type. It uses
 native arithmetic and signed ordering, and emits `if` blocks with a result type. The
-[Node adapter](examples/run.mjs)
-implements the [host ABI](SPEC.md#webassembly-host-abi) and calls `start`.
-It prints `int32` as a signed `Number`, `int64` as a full decimal `BigInt`
+[Node adapter](examples/run.mjs) and [Wasmi adapter](src/bin/cult-host-wasmi.rs)
+implement the [host ABI](SPEC.md#webassembly-host-abi) and call `start`.
+Node prints `int32` as a signed `Number`, `int64` as a full decimal `BigInt`
 via `toString()`, and `bool` as `false` or `true`.
+
+### Local startup sample
+
+Linux x86-64, AMD EPYC 9V74, Rust 1.101.0 release build, Node 24.24.0,
+Wasmi 2.0.6. Both launchers read the same 94-byte `hello.wasm` and print
+`12` to redirected stdout (`/dev/null`). After three warmups each, a local
+driver alternated 30 fresh processes per adapter, timing from before `fork`
+through `wait4` with a monotonic clock and recording each child's peak RSS.
+
+| Launcher | File size | Median wall time (range) | Median peak RSS |
+| --- | ---: | ---: | ---: |
+| `node host.mjs hello.wasm` | 3,833 B script + installed Node (129,068,136 B executable here) | 100.10 ms (85.81–252.34) | 38,728 KiB |
+| `cult-host-wasmi hello.wasm` | 2,823,568 B executable | 2.14 ms (1.46–8.53) | 2,380 KiB |
+
+These warm-cache measurements include process startup, loading, validation,
+execution and exit. They exclude the compiler and shared library file sizes.
+This tiny program says little about sustained execution speed or other machines.
 
 ## Tests
 
 ```sh
 cargo fmt --check
-cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline
-cargo build --offline
+cargo clippy --locked --offline --all-targets -- -D warnings
+cargo test --locked --offline
+cargo build --locked --offline
 ```
 
 Run `cargo test --bin cult` for Rust-only unit tests alongside each module:
@@ -362,13 +427,14 @@ Run `cargo test --test cli` for [end-to-end tests](tests/cli.rs) of diagnostics,
 file preservation, fixes, deterministic output and module size. The
 [test adapter](tests/host.mjs) uses Node's standard WebAssembly engine to validate
 modules, inspect imports and exports, verify silent instantiation and compare two calls to `start`.
-`cargo test` runs both suites. Only the integration tests require Node.
+The [adapter tests](tests/hosts/mod.rs) cover real execution, portable bytes,
+relocation, failures and incompatible modules. Only integration tests require Node.
 
 ## Later
 
 [BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and the roadmap.
 Function relics, explicit by-value closures and typed console effects are implemented.
-Explicit host exports are implemented. Source modules, general imports
+Explicit host exports and typed v1 console requirements are implemented. Source modules, general imports
 and mutation remain future work. Typed errors today are
 compiler diagnostics. For future Cult
 programs, a `Result`-like sum type

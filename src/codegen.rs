@@ -1,4 +1,4 @@
-use crate::analysis::{Op, Program};
+use crate::analysis::{FunctionId, Op, Program};
 use crate::types::{Literal, Operator, Signature, Type};
 use std::collections::HashMap;
 
@@ -6,15 +6,6 @@ fn wasm_type(ty: &Type) -> u8 {
     match ty {
         Type::Int32 | Type::Bool | Type::Func(_) => 0x7f,
         Type::Int64 => 0x7e,
-    }
-}
-
-fn import_name(ty: &Type) -> &'static str {
-    match ty {
-        Type::Int32 => "whisper",
-        Type::Int64 => "whisper_int64",
-        Type::Bool => "whisper_bool",
-        Type::Func(_) => unreachable!("whisper requires a scalar"),
     }
 }
 
@@ -76,9 +67,18 @@ impl WasmSignature {
 
 #[derive(Default)]
 struct Indices {
-    imports: Vec<Type>,
-    slots: HashMap<u32, u32>,
+    start_index: u32,
+    slots: HashMap<FunctionId, u32>,
     types: HashMap<WasmSignature, u32>,
+}
+
+impl Indices {
+    fn function(&self, id: FunctionId) -> u32 {
+        match id {
+            FunctionId::Import(i) => i,
+            FunctionId::Defined(i) => self.start_index + 1 + i,
+        }
+    }
 }
 
 fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
@@ -96,11 +96,10 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
             next
         })
     };
-    // Keep the existing helper-first order for imports and table slots.
+    // Keep helper-first order for table slots.
     let mut targets = Vec::new();
     let mut indirect = Vec::new();
     let mut blocks = Vec::new();
-    let imports = &mut indices.imports;
     for op in program
         .functions
         .iter()
@@ -108,7 +107,6 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
         .flat_map(|f| &f.ops)
     {
         match op {
-            Op::Whisper(ty) if !imports.contains(ty) => imports.push(ty.clone()),
             Op::FunctionRef(i) => {
                 indices.slots.entry(*i).or_insert_with(|| {
                     let slot = targets.len() as u32;
@@ -121,22 +119,17 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
             _ => {}
         }
     }
-    let start_index = imports.len() as u32;
+    let start_index = program.imports.len() as u32;
+    indices.start_index = start_index;
     let mut data = Vec::new();
     unsigned(&mut data, start_index);
-    for ty in imports.iter() {
-        let name = import_name(ty);
-        data.extend(b"\x03env");
-        unsigned(&mut data, name.len() as u32);
-        data.extend(name.as_bytes());
+    for import in &program.imports {
+        for name in [import.module, import.field] {
+            unsigned(&mut data, name.len() as u32);
+            data.extend(name.as_bytes());
+        }
         data.push(0); // function import
-        unsigned(
-            &mut data,
-            intern(WasmSignature {
-                params: vec![wasm_type(ty)],
-                results: Vec::new(),
-            }),
-        );
+        unsigned(&mut data, intern(import.signature.as_ref().into()));
     }
     let mut functions = Vec::new();
     unsigned(&mut functions, 1 + program.functions.len() as u32);
@@ -156,7 +149,7 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
     unsigned(&mut types, indices.types.len() as u32);
     types.extend(entries);
     section(module, 1, &types);
-    if !imports.is_empty() {
+    if !program.imports.is_empty() {
         section(module, 2, &data);
     }
     section(module, 3, &functions);
@@ -178,7 +171,7 @@ fn interface(module: &mut Vec<u8>, program: &Program) -> Indices {
         let mut elements = vec![1, 0, 0x41, 0, 0x0b]; // active segment at offset 0
         unsigned(&mut elements, targets.len() as u32);
         for i in targets {
-            unsigned(&mut elements, start_index + 1 + i);
+            unsigned(&mut elements, indices.function(i));
         }
         section(module, 9, &elements);
     }
@@ -206,8 +199,8 @@ fn instructions(body: &mut Vec<u8>, ops: &[Op], indices: &Indices, locals: &[u32
                 unsigned(body, i);
             }
             Op::Call(i) => {
-                body.push(0x10); // call, skipping all imports and start
-                unsigned(body, indices.imports.len() as u32 + 1 + i);
+                body.push(0x10); // call
+                unsigned(body, indices.function(i));
             }
             Op::FunctionRef(i) => {
                 body.push(0x41);
@@ -237,11 +230,6 @@ fn instructions(body: &mut Vec<u8>, ops: &[Op], indices: &Indices, locals: &[u32
             }
             Op::Else => body.push(0x05),
             Op::End => body.push(0x0b),
-            Op::Whisper(ref ty) => {
-                let index = indices.imports.iter().position(|t| t == ty).unwrap();
-                body.push(0x10);
-                unsigned(body, index as u32);
-            }
         }
     }
 }
@@ -311,13 +299,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn imported_relics_share_slots_and_keep_declaration_order_without_wrappers() {
+        let p = crate::check(
+            "require func say(b:bool)->unit effects(console) from cult_console_v1.whisper_bool;
+             expose func helper(n:int32)->int32 effects(){n}
+             require func show(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+             require func alias(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
+             expose func start()->unit effects(console){
+                 invoke(show,invoke(helper,int32(1)));
+                 invoke(say,true);
+                 invoke(alias,false);
+             }",
+        )
+        .unwrap();
+        let mut sections = Vec::new();
+        interface(&mut sections, &p);
+        let expected: &[&[u8]] = &[
+            &[
+                1, 13, 3, 0x60, 1, 0x7f, 0, 0x60, 0, 0, 0x60, 1, 0x7f, 1, 0x7f,
+            ],
+            b"\x02\x40\x02\x0fcult_console_v1\x0cwhisper_bool\0\0",
+            b"\x0fcult_console_v1\x0dwhisper_int32\0\0",
+            &[3, 3, 2, 1, 2], // just start and helper
+            &[4, 4, 1, 0x70, 0, 3],
+            b"\x07\x12\x02\x06helper\0\x03\x05start\0\x02",
+            &[9, 9, 1, 0, 0x41, 0, 0x0b, 3, 1, 3, 0], // show, helper, say/alias
+        ];
+        assert_eq!(sections, expected.concat());
+    }
+
+    #[test]
     fn exports_use_exact_names_and_indices_after_imports() {
         let p = crate::check(
             "func id(n:int64)->int64 effects(){n}
             expose func Pick(x:bool,y:int64,z:int32)->int64 effects(){
                 if x {id(y)} else {if z==int32(0){y}else{-y}}
             }
-            expose func start()->unit effects(console){whisper(true);}",
+            require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(true);}",
         )
         .unwrap();
         let mut sections = Vec::new();
@@ -327,7 +345,7 @@ mod tests {
                 1, 20, 4, 0x60, 1, 0x7f, 0, 0x60, 0, 0, 0x60, 1, 0x7e, 1, 0x7e, 0x60, 3, 0x7f,
                 0x7e, 0x7f, 1, 0x7e,
             ],
-            b"\x02\x14\x01\x03env\x0cwhisper_bool\0\0",
+            b"\x02\x20\x01\x0fcult_console_v1\x0cwhisper_bool\0\0",
             &[3, 4, 3, 1, 2, 3],
             b"\x07\x10\x02\x04Pick\0\x03\x05start\0\x01",
         ];
@@ -337,7 +355,7 @@ mod tests {
     #[test]
     fn source_effects_are_erased_including_indirect_calls() {
         let source = "func f()->bool effects(){true}
-                      expose func start()->unit effects(console){whisper(invoke(f));}";
+                      require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(invoke(f));}";
         let annotated = source.replace("effects()", "effects(console)");
         assert_eq!(
             emit(&crate::check(source).unwrap()),
@@ -353,7 +371,7 @@ mod tests {
     #[test]
     fn multi_value_blocks_use_signed_type_indices_and_ordered_results() {
         let p = crate::check(
-            "expose func start()->unit effects(console){
+            "require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){
             const x:int64=int64(1); const b:bool=true;
             whisper(invoke(if b{closure(x:int64,b:bool)func()->int64 effects(){if b{x}else{-x}}}
                            else{closure(x:int64,b:bool)func()->int64 effects(){if b{-x}else{x}}}));
@@ -378,13 +396,13 @@ mod tests {
     }
 
     #[test]
-    fn closures_example_preserves_pre_effect_bytes() {
+    fn closures_example_has_expected_bytes() {
         let expected: &[&[u8]] = &[
             b"\0asm\x01\0\0\0",
             &[
                 1, 20, 4, 96, 1, 127, 0, 96, 0, 0, 96, 1, 127, 2, 127, 127, 96, 2, 127, 127, 1, 127,
             ],
-            b"\x02\x0f\x01\x03env\x07whisper\0\0",
+            b"\x02\x21\x01\x0fcult_console_v1\x0dwhisper_int32\0\0",
             &[3, 4, 3, 1, 2, 3, 4, 4, 1, 112, 0, 1],
             b"\x07\x09\x01\x05start\0\x01",
             &[9, 7, 1, 0, 65, 0, 11, 1, 3, 10, 48, 3],
@@ -399,14 +417,14 @@ mod tests {
     }
 
     #[test]
-    fn noncapturing_example_preserves_pre_closure_bytes() {
+    fn noncapturing_example_has_expected_bytes() {
         let expected: &[&[u8]] = &[
             b"\0asm\x01\0\0\0",
             &[
                 1, 26, 5, 96, 1, 127, 0, 96, 0, 0, 96, 2, 127, 127, 1, 127, 96, 1, 127, 1, 127, 96,
                 3, 127, 127, 127, 1, 127,
             ],
-            b"\x02\x0f\x01\x03env\x07whisper\0\0",
+            b"\x02\x21\x01\x0fcult_console_v1\x0dwhisper_int32\0\0",
             &[3, 6, 5, 1, 2, 2, 3, 4, 4, 4, 1, 0x70, 0, 2],
             b"\x07\x09\x01\x05start\0\x01",
             &[9, 8, 1, 0, 0x41, 0, 0x0b, 2, 2, 3, 10, 69, 5],
@@ -434,15 +452,20 @@ mod tests {
             "func direct()->int32 effects(){int32(7)}
              func b(x:bool)->bool effects(){x}
              func n(x:int32)->int32 effects(){x}
+             require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+             require func whisper_bool(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
              expose func start()->unit effects(console){
-                whisper(invoke(n,direct()));whisper(invoke(b,true));whisper(invoke(n,int32(1)));
+                whisper(invoke(n,direct()));whisper_bool(invoke(b,true));whisper(invoke(n,int32(1)));
              }",
         )
         .unwrap();
         let mut bytes = Vec::new();
         let indices = interface(&mut bytes, &program);
         assert_eq!(indices.types.len(), 4); // whisper(s), start, direct, b/n
-        assert_eq!(indices.slots, HashMap::from([(2, 0), (1, 1)]));
+        assert_eq!(
+            indices.slots,
+            HashMap::from([(FunctionId::Defined(2), 0), (FunctionId::Defined(1), 1)])
+        );
         let expected: &[&[u8]] = &[
             &[3, 5, 4, 1, 2, 3, 3],
             &[4, 4, 1, 0x70, 0, 2],
@@ -466,7 +489,7 @@ mod tests {
     fn compile_time_only_references_need_no_table_or_runtime_initializer() {
         let build = |value| {
             emit(&crate::check(&format!(
-            "func answer()->bool effects(){{true}} const ok:bool={value};expose func start()->unit effects(console){{whisper(ok);}}"
+            "func answer()->bool effects(){{true}} const ok:bool={value};require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{whisper(ok);}}"
         )).unwrap())
         };
         assert_eq!(build("invoke(answer)"), build("answer()"));
@@ -475,12 +498,12 @@ mod tests {
     #[test]
     fn global_blocks_emit_only_literals_and_unit_calls_have_no_result() {
         let source = "const n:int32={const a:int32=int32(40);a+int32(2)};
-                      func show()->unit effects(console){whisper(n);}
+                      require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; func show()->unit effects(console){whisper(n);}
                       expose func start()->unit effects(console){show();}";
         let expected: &[&[u8]] = &[
             b"\0asm\x01\0\0\0",
             &[1, 8, 2, 0x60, 1, 0x7f, 0, 0x60, 0, 0],
-            b"\x02\x0f\x01\x03env\x07whisper\0\0",
+            b"\x02\x21\x01\x0fcult_console_v1\x0dwhisper_int32\0\0",
             &[3, 3, 2, 1, 1], // start and show share () -> ()
             b"\x07\x09\x01\x05start\0\x01",
             &[10, 13, 2],
@@ -499,7 +522,7 @@ mod tests {
                 const z:bool=b;
                 if z {const w:int64=x; w} else {if y==int32(0){x}else{-x}}
              }
-             expose func start()->unit effects(console){whisper(f(int64(1),true,int32(2)));}",
+             require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){whisper(f(int64(1),true,int32(2)));}",
         )
         .unwrap();
         let expected: &[&[u8]] = &[
@@ -525,7 +548,7 @@ mod tests {
     #[test]
     fn blocks_preserve_existing_example_modules_byte_for_byte() {
         let header = b"\0asm\x01\0\0\0";
-        let whisper = b"\x02\x0f\x01\x03env\x07whisper\0\0";
+        let whisper = b"\x02\x21\x01\x0fcult_console_v1\x0dwhisper_int32\0\0";
         let start = b"\x07\x09\x01\x05start\0\x01";
         let add: &[&[u8]] = &[
             header,
@@ -552,7 +575,7 @@ mod tests {
         let typed: &[&[u8]] = &[
             header,
             &[1, 12, 3, 0x60, 1, 0x7e, 0, 0x60, 1, 0x7f, 0, 0x60, 0, 0],
-            b"\x02\x28\x02\x03env\x0dwhisper_int64\0\0\x03env\x0cwhisper_bool\0\x01",
+            b"\x02\x40\x02\x0fcult_console_v1\x0dwhisper_int64\0\0\x0fcult_console_v1\x0cwhisper_bool\0\x01",
             &[3, 2, 1, 2],
             b"\x07\x09\x01\x05start\0\x02",
             &[10, 55, 1, 53, 2, 2, 0x7f, 2, 0x7e, 0x41, 12, 0x21, 0, 0x42],
@@ -597,14 +620,14 @@ mod tests {
     fn mixed_parameters_use_source_indices_without_local_declarations() {
         let program = crate::check(
             "func choose(a:int64,b:bool,c:int64)->int64 effects(){if b{a}else{c}}
-             expose func start()->unit effects(console){whisper(choose(int64(4),false,int64(6)));}",
+             require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){whisper(choose(int64(4),false,int64(6)));}",
         )
         .unwrap();
         let expected: &[&[u8]] = &[
             b"\0asm\x01\0\0\0",
             &[1, 15, 3, 0x60, 1, 0x7e, 0, 0x60, 0, 0],
             &[0x60, 3, 0x7e, 0x7f, 0x7e, 1, 0x7e],
-            b"\x02\x15\x01\x03env\x0dwhisper_int64\0\0",
+            b"\x02\x21\x01\x0fcult_console_v1\x0dwhisper_int64\0\0",
             &[3, 3, 2, 1, 2],
             b"\x07\x09\x01\x05start\0\x01",
             &[10, 27, 2],
@@ -623,7 +646,7 @@ mod tests {
              func b(x:int32,y:int64)->int32 effects(){if y==int64(1){x}else{-x}}
              func c(y:int64,x:int32)->int32 effects(){b(x,y)}
              func d(x:int32,y:int64)->int64 effects(){if x==int32(0){y}else{-y}}
-             expose func start()->unit effects(console){whisper(a(b(int32(1),int64(2))==c(int64(3),int32(4)),d(int32(5),int64(6))));}",
+             require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(a(b(int32(1),int64(2))==c(int64(3),int32(4)),d(int32(5),int64(6))));}",
         )
         .unwrap();
         let mut bytes = Vec::new();
@@ -633,7 +656,7 @@ mod tests {
             &[0x60, 2, 0x7f, 0x7e, 1, 0x7f],
             &[0x60, 2, 0x7e, 0x7f, 1, 0x7f],
             &[0x60, 2, 0x7f, 0x7e, 1, 0x7e],
-            b"\x02\x14\x01\x03env\x0cwhisper_bool\0\0",
+            b"\x02\x20\x01\x0fcult_console_v1\x0cwhisper_bool\0\0",
             &[3, 6, 5, 1, 2, 2, 3, 4],
             b"\x07\x09\x01\x05start\0\x01",
         ];
@@ -691,7 +714,7 @@ mod tests {
         let expected: &[&[u8]] = &[
             b"\0asm\x01\0\0\0",
             &[1, 12, 3, 0x60, 1, 0x7f, 0, 0x60, 0, 0, 0x60, 0, 1, 0x7f],
-            b"\x02\x0f\x01\x03env\x07whisper\0\0",
+            b"\x02\x21\x01\x0fcult_console_v1\x0dwhisper_int32\0\0",
             &[3, 3, 2, 1, 2],
             b"\x07\x09\x01\x05start\0\x01",
             &[10, 13, 2],
@@ -707,16 +730,16 @@ mod tests {
             "func n()->int64 effects(){int64(1)}
              func ok()->bool effects(){n()==int64(1)}
              func answer()->int32 effects(){if ok() {int32(42)} else {int32(0)}}
-             expose func start()->unit effects(console){whisper(answer());}",
+             require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(answer());}",
         )
         .unwrap();
         let mut interface_bytes = Vec::new();
         let indices = interface(&mut interface_bytes, &program);
-        assert_eq!(indices.imports, [Type::Int32]);
+        assert_eq!(indices.start_index, 1);
         let expected: &[&[u8]] = &[
             &[1, 16, 4, 0x60, 1, 0x7f, 0, 0x60, 0, 0], // whisper, start
             &[0x60, 0, 1, 0x7e, 0x60, 0, 1, 0x7f],     // () -> i64, () -> i32
-            b"\x02\x0f\x01\x03env\x07whisper\0\0",
+            b"\x02\x21\x01\x0fcult_console_v1\x0dwhisper_int32\0\0",
             &[3, 5, 4, 1, 2, 3, 3], // start, n, ok, answer
             b"\x07\x09\x01\x05start\0\x01",
         ];
@@ -730,7 +753,7 @@ mod tests {
     fn module_encodes_the_abi_locals_and_instruction_stream() {
         use crate::types::{Literal::Int32, Type};
         use Op::*;
-        let mut program = crate::check("expose func start()->unit effects(console){}").unwrap();
+        let mut program = crate::check("require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(int32(1));}").unwrap();
         program.start.locals = vec![Type::Int32];
         program.start.ops = vec![
             Literal(Int32(-65)),
@@ -740,16 +763,16 @@ mod tests {
             Binary(Operator::Add, Type::Int32),
             Literal(Int32(1)),
             Binary(Operator::Sub, Type::Int32),
-            Whisper(Type::Int32),
+            Call(FunctionId::Import(0)),
         ];
         // Hand-encoded Wasm, including section and body lengths. No encoder helpers.
         let expected: &[&[u8]] = &[
             b"\0asm\x01\0\0\0",
             &[1, 8, 2, 0x60, 1, 0x7f, 0, 0x60, 0, 0], // (i32)->(), ()->()
-            &[2, 15, 1, 3],
-            b"env",
-            &[7],
-            b"whisper",
+            &[2, 33, 1, 15],
+            b"cult_console_v1",
+            &[13],
+            b"whisper_int32",
             &[0, 0],       // import function 0
             &[3, 2, 1, 1], // one defined function of type 1
             &[7, 9, 1, 5],
@@ -767,7 +790,7 @@ mod tests {
     #[test]
     fn signed_i64_condition_and_result_use_native_block_instructions() {
         let program = crate::check(
-            "expose func start()->unit effects(console){whisper(if int64(-1) < int64(0) { int64(3)+int64(4) } else { int64(5)-int64(6) });}",
+            "require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){whisper(if int64(-1) < int64(0) { int64(3)+int64(4) } else { int64(5)-int64(6) });}",
         )
         .unwrap();
         let mut body = Vec::new();

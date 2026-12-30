@@ -1,3 +1,5 @@
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
 expose func start() -> unit effects(console) {
     const a: int32 = int32(10);
     const b: int32 = a + int32(5);
