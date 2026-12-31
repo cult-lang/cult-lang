@@ -88,7 +88,7 @@ impl Body {
     }
 
     fn require(&mut self, required: Effects, span: Span) -> Result<(), Diagnostic> {
-        if required == Effects::Empty {
+        if required == Effects::EMPTY {
             return Ok(());
         }
         let Some(allowed) = self.effects else {
@@ -97,10 +97,11 @@ impl Body {
                 error: Error::GlobalEffect,
             });
         };
-        if !allowed.includes(required) {
+        let missing = required.without(allowed);
+        if missing != Effects::EMPTY {
             return Err(Diagnostic {
                 span,
-                error: Error::UndeclaredEffect,
+                error: Error::UndeclaredEffect(missing),
             });
         }
         self.effectful_calls += 1;
@@ -245,7 +246,7 @@ fn unused(
                 Error::UnusedUnitFunction(name)
             }
             Binding::Function(i, _)
-                if functions[i as usize].signature.effects != Effects::Empty =>
+                if functions[i as usize].signature.effects != Effects::EMPTY =>
             {
                 Error::UnusedEffectfulFunction(name)
             }
@@ -962,6 +963,111 @@ mod tests {
 
     const OUTPUT: &str =
         "require func log(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;";
+    const WIDTH: &str =
+        "require func width()->int32 effects(graphics) from cult_graphics_v1.get_width;";
+
+    #[test]
+    fn graphics_requirements_match_the_complete_source_signature() {
+        let rect = "require func rect(x:int32,y:int32,w:int32,h:int32,c:int32)->unit effects(graphics) from cult_graphics_v1.fill_rect;";
+        for invalid in [
+            WIDTH.replace("width()", "width(x:int32)"),
+            WIDTH.replace("int32", "bool"),
+            WIDTH.replace("int32", "int64"),
+            WIDTH.replace("int32", "unit"),
+            WIDTH.replace("(graphics)", "()"),
+            WIDTH.replace("(graphics)", "(console)"),
+            WIDTH.replace("(graphics)", "(graphics,console)"),
+            OUTPUT.replace("(console)", "(console,graphics)"),
+            rect.replace(",c:int32", ""),
+            rect.replace("h:int32", "h:bool"),
+            rect.replace("c:int32", "c:int64"),
+            rect.replace("unit", "int32"),
+            rect.replace("fill_rect", "clear"),
+        ] {
+            assert!(
+                matches!(
+                    check(&invalid).unwrap_err()[0].error,
+                    Error::HostSignature { .. }
+                ),
+                "{invalid}"
+            );
+        }
+        for target in [
+            "cult_graphics_v2.get_width",
+            "cult_graphics_v1.width",
+            "cult_console_v1.get_width",
+        ] {
+            let invalid = WIDTH.replace("cult_graphics_v1.get_width", target);
+            assert_eq!(
+                check(&invalid).unwrap_err()[0].error,
+                Error::UnknownHost(target.into())
+            );
+        }
+    }
+
+    #[test]
+    fn graphics_queries_are_effectful_even_through_relics_and_closures() {
+        for expr in [
+            "width()",
+            "invoke(width)",
+            "if false{invoke(saved)}else{int32(0)}",
+        ] {
+            let src = format!(
+                "{WIDTH}const saved:func()->int32 effects(graphics)=width;const n:int32={expr};"
+            );
+            assert_eq!(check(&src).unwrap_err()[0].error, Error::GlobalEffect);
+        }
+        for (tail, token) in [
+            ("func f()->int32 effects(){width()}", "width"),
+            ("func f()->int32 effects(console){invoke(width)}", "invoke"),
+            ("func f()->unit effects(console){log(width());}", "width"),
+            (
+                "func f(x:int32)->int32 effects(console,graphics){
+                invoke(closure(x:int32)func()->int32 effects(console){x+width()})}",
+                "width",
+            ),
+            (
+                "func f(x:int32)->int32 effects(console){
+                invoke(closure(x:int32)func()->int32 effects(graphics){x+width()})}",
+                "invoke",
+            ),
+        ] {
+            let src = format!("{OUTPUT}{WIDTH}{tail}");
+            let d = &check(&src).unwrap_err()[0];
+            assert_eq!(
+                d.error,
+                Error::UndeclaredEffect(Effects::GRAPHICS),
+                "{tail}"
+            );
+            assert_eq!(&src[d.span.start..d.span.end], token);
+        }
+    }
+
+    #[test]
+    fn mixed_calls_check_only_missing_effects_and_ignore_declaration_order() {
+        let prefix = format!(
+            "{OUTPUT}{WIDTH}
+            func report()->unit effects(graphics, console){{log(width());}}
+            const saved:func()->unit effects(console,graphics)=report;"
+        );
+        for call in ["report();", "invoke(saved);"] {
+            for (allowed, missing) in [
+                ("console", Effects::GRAPHICS),
+                ("graphics", Effects::CONSOLE),
+                ("", Effects::CONSOLE.union(Effects::GRAPHICS)),
+            ] {
+                let src = format!("{prefix}expose func start()->unit effects({allowed}){{{call}}}");
+                assert_eq!(
+                    check(&src).unwrap_err()[0].error,
+                    Error::UndeclaredEffect(missing)
+                );
+            }
+        }
+        check(&format!(
+            "{prefix}expose func start()->unit effects(graphics, console){{invoke(saved);}}"
+        ))
+        .unwrap();
+    }
 
     #[test]
     fn host_contract_checks_source_types_before_lowering() {
@@ -1067,7 +1173,10 @@ mod tests {
                 "{OUTPUT}func relay()->unit effects(console){{log(int32(2));}}
                                expose func start()->unit effects(){{{body}}}"
             );
-            assert_eq!(check(&src).unwrap_err()[0].error, Error::UndeclaredEffect);
+            assert_eq!(
+                check(&src).unwrap_err()[0].error,
+                Error::UndeclaredEffect(Effects::CONSOLE)
+            );
         }
         let bad = format!("{OUTPUT}const f:func(int32)->unit effects()=log;");
         assert!(matches!(
@@ -1099,17 +1208,16 @@ mod tests {
 
     #[test]
     fn exports_preserve_declared_effects_and_parameter_checks() {
-        for (body, error) in [
-            ("show();", Error::UndeclaredEffect),
-            ("invoke(show);", Error::UndeclaredEffect),
-            ("whisper(true);", Error::UndeclaredEffect),
-        ] {
+        for body in ["show();", "invoke(show);", "whisper(true);"] {
             let src = format!(
                 "expose func show()->unit effects(console){{}}
                 expose func start()->unit effects(){{}}
                 require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func callback()->unit effects(){{{body}}}"
             );
-            assert_eq!(check(&src).unwrap_err()[0].error, error);
+            assert_eq!(
+                check(&src).unwrap_err()[0].error,
+                Error::UndeclaredEffect(Effects::CONSOLE)
+            );
         }
         let errors = check(
             "expose func start()->unit effects(){}
@@ -1156,7 +1264,7 @@ mod tests {
         ] {
             let source = format!("{prefix}{tail}");
             let d = &check(&source).unwrap_err()[0];
-            assert_eq!(d.error, Error::UndeclaredEffect, "{tail}");
+            assert_eq!(d.error, Error::UndeclaredEffect(Effects::CONSOLE), "{tail}");
             assert_eq!(&source[d.span.start..d.span.end], token);
         }
         check("expose func start()->unit effects(){}").unwrap();
@@ -1180,7 +1288,13 @@ mod tests {
 
     #[test]
     fn no_effect_widening_or_narrowing_even_in_returned_signatures() {
-        for (a, b) in [("console", ""), ("", "console")] {
+        for (a, b) in [
+            ("console", ""),
+            ("", "console"),
+            ("graphics", "console"),
+            ("graphics", "graphics,console"),
+            ("console,graphics", "graphics"),
+        ] {
             let source = format!(
                 "func f()->bool effects({a}){{true}}
                 func make()->func()->bool effects({a}) effects(){{f}}
@@ -1468,7 +1582,7 @@ mod tests {
             ),
             (
                 "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; func g()->unit effects(console){whisper(f);}",
-                output_mismatch(vec![Type::Bool], Some(Type::Bool), Effects::Empty),
+                output_mismatch(vec![Type::Bool], Some(Type::Bool), Effects::EMPTY),
             ),
             ("func g()->bool effects(){f==id}", RelicOperand),
             ("func g()->bool effects(){-id}", RelicOperand),
@@ -1553,7 +1667,7 @@ mod tests {
             ),
             (
                 "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; func u()->unit effects(console){} expose func start()->unit effects(console){whisper(u);}",
-                output_mismatch(vec![], None, Effects::Console),
+                output_mismatch(vec![], None, Effects::CONSOLE),
             ),
             (
                 "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; func u()->unit effects(console){} expose func start()->unit effects(console){whisper(u());}",
@@ -2073,7 +2187,7 @@ mod tests {
             ),
             (
                 "func f()->bool effects(){true} require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(f);}",
-                output_mismatch(vec![], Some(Type::Bool), Effects::Empty),
+                output_mismatch(vec![], Some(Type::Bool), Effects::EMPTY),
             ),
             (
                 "func g()->bool effects(){if true {false} else {f}} const f:bool=true;",
