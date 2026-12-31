@@ -37,7 +37,7 @@ Names are case-sensitive. The exact words `const`, `expose`, `require`, `import`
 `int32`, `int64`, `bool`, `unit`, `true` and `false` are reserved. `whisper`, `relic` and `fn`
 are ordinary names. `func` introduces a function at the start of a file-scope declaration
 or a function type in an annotation, and follows the capture list in a closure.
-Elsewhere it is an ordinary name. `from`, `effects` and `console` are contextual names.
+Elsewhere it is an ordinary name. `from`, `effects`, `console` and `graphics` are contextual names.
 The punctuation and operators below are
 exhaustive. The arrow `->` and two-character comparisons are single tokens
 with no intervening whitespace. A lone `!` is invalid.
@@ -52,7 +52,8 @@ declaration = constant
             | "expose"? "func" name "(" parameters? ")" "->" definition
             | "require" "func" name "(" parameters? ")" "->" (type | "unit") effects "from" name "." name ";"
 definition  = type effects block | "unit" effects body
-effects     = "effects" "(" "console"? ")"
+effects     = "effects" "(" (effect ("," effect)*)? ")"
+effect      = "console" | "graphics"
 body        = "{" statement* "}"
 statement   = constant
             | name "(" arguments? ")" ";"
@@ -103,11 +104,13 @@ and cannot be a constant type, parameter type or expression value.
 ### Effects
 
 Every declaration of a function, closure literal and callable type ends its
-signature with `effects()` (pure) or `effects(console)`. This includes `start`
-and every nested signature. Missing annotations (E0051), unknown effects
+signature with `effects()` (pure), `effects(console)`, `effects(graphics)` or
+`effects(console, graphics)`. The order of names is immaterial:
+`effects(graphics, console)` denotes the same set. Annotations are mandatory
+on `start`, requirements and every nested signature. Missing annotations (E0051), unknown effects
 (E0052) and duplicate effects (E0053) are errors. Nothing is inferred.
 
-The declared set is an upper bound. All v1 console imports require `console`. At each
+The declared set is an upper bound. At each
 direct call the enclosing body must declare every effect of the callee;
 `invoke` applies the same check to the target's static signature (E0054).
 This propagates requirements through any chain of calls. Declaring an unused
@@ -452,13 +455,13 @@ one-based line and character column, highlighted source and help.
   with `app.wasm` and one adapter. Both commands default to Node.
 - `cult fix <file>` handles unused requirements (E0062), unused constants with pure initializers (E0001)
   and unused pure value functions (E0021). An unused initializer containing
-  a direct or indirect call declaring `console` blocks all edits, even in an
+  a direct or indirect call with a nonempty effect set blocks all edits, even in an
   unselected arm. Creating a closure does not execute its body.
   The command removes unused chains in one pass, including local
   constants. Deleting an enclosing declaration
   also removes all declarations inside it. The compiler preserves shared
   dependencies and reachable statements and rechecks before
-  saving in place. Unused unit or console helpers (also E0021), unused parameters, unused captures and
+  saving in place. Unused unit or effectful helpers (also E0021), unused parameters, unused captures and
   all other errors block edits.
    It never rewrites signatures, capture lists or arguments. Running it
   again leaves the file unchanged.
@@ -468,9 +471,13 @@ See the [CLI guide](README.md#try-it) for usage examples and exit codes.
 ## WebAssembly host ABI
 
 **Cult Host Interface v1** is shared by the [Node](examples/run.mjs) and
-[Wasmi](src/bin/cult-host-wasmi.rs) adapters. The version is part of the
-module name. These are the only permitted imports. All three have Cult
-result `unit` and exactly `effects(console)`.
+[Wasmi](src/wasmi_adapter.rs) adapters. The version is part of the
+module name. The compiler emits a single function import for each distinct
+target in first declaration order, regardless of local alias or call order.
+An effect annotation alone adds no import. Only the following imports are
+permitted. Legacy `env` imports are unsupported.
+
+All `cult_console_v1` functions have Cult result `unit` and exactly `effects(console)`.
 
 | Module | Field | Cult input | Wasm signature |
 | --- | --- | --- | --- |
@@ -481,9 +488,34 @@ result `unit` and exactly `effects(console)`.
 Each call writes one line to standard output, in call order: signed decimal
 without a suffix or loss of precision, or lowercase `false` (0) / `true` (1),
 followed by LF. No input, filesystem, network or WASI imports are provided.
-The compiler emits a single function import for each distinct target in
-first declaration order, regardless of local alias or call order. Declaring
-`effects(console)` alone adds no import. Legacy `env` imports are unsupported.
+
+All `cult_graphics_v1` functions require exactly `effects(graphics)`, including
+the two queries. Each parameter and each dimension result has type `int32`.
+
+| Field | Ordered parameters | Cult result | Wasm signature |
+| --- | --- | --- | --- |
+| `clear` | `color` | `unit` | `(i32) -> ()` |
+| `fill_rect` | `x, y, width, height, color` | `unit` | `(i32, i32, i32, i32, i32) -> ()` |
+| `get_width` | none | `int32` | `() -> i32` |
+| `get_height` | none | `int32` | `() -> i32` |
+
+The host owns one surface and supplies its current pixel dimensions on each
+query. The origin is the top-left pixel. Signed integer `x` and `y` increase
+rightward and downward. Rectangle and surface dimensions must be nonnegative;
+the bindings reject invalid dimensions at the host boundary. `clear` covers
+the entire surface. `fill_rect` fills the rectangle at `(x, y)` with the
+color passed to that call. There is no persistent fill style.
+
+Color is the raw 32-bit pattern `0xRRGGBBAA`, red in the high byte and alpha
+in the low byte. Use ordinary signed decimal `int32` literals: for example,
+opaque red (`0xFF0000FF`) is `int32(-16776961)`. There is no color primitive
+or hexadecimal literal syntax.
+
+An embedding host must explicitly supply graphics callbacks. `cult check`,
+`build` and `bundle` accept these imports. Both CLI hosts, including bundled
+launchers, supply only console output. They reject a graphics import before
+`start`, even if only a different export uses it. They supply no default
+surface or dimensions.
 
 The export section lists exactly the `expose func` declarations in source order,
 each under its exact name. There is no Wasm start section. Instantiation runs

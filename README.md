@@ -56,11 +56,13 @@ See [exports.cult](examples/exports.cult) and the [host ABI](SPEC.md#webassembly
 
 ### Effects
 
-Write `effects()` for a pure function or `effects(console)` to allow output.
+Write `effects()` for a pure function, `effects(console)` for output,
+`effects(graphics)` for surface access or `effects(console, graphics)` for both.
+Either order denotes the same set. Duplicate and unknown names are errors.
 Every function, closure literal and callable type needs its own annotation
 after the result, including nested signatures. Older unannotated source is rejected.
-`console` is the only effect. Each console import requires it, as does calling any
-function that declares it, directly or with `invoke`. The compiler checks
+Direct calls and `invoke` require the caller to declare every effect in the
+callee's signature. The compiler checks
 unused bodies and both branches of `if`. Declaring an unused effect is valid.
 
 ```cult
@@ -84,6 +86,36 @@ and the result. `unit` is a return type only. Value functions return `int32`,
 Arguments evaluate left to right and must match the parameter
 count, order and types exactly. Use `()` for [zero arguments](examples/answer.cult).
 Trailing commas are invalid.
+
+### Graphics imports
+
+The [surface ABI](SPEC.md#webassembly-host-abi) provides four functions.
+Require the ones you use explicitly with exactly `effects(graphics)`. Reading the
+host's current dimensions is effectful, so it cannot run in a global initializer.
+
+```cult
+require func clear(color: int32) -> unit effects(graphics) from cult_graphics_v1.clear;
+require func fill_rect(x: int32, y: int32, width: int32, height: int32, color: int32) -> unit effects(graphics) from cult_graphics_v1.fill_rect;
+require func get_width() -> int32 effects(graphics) from cult_graphics_v1.get_width;
+require func get_height() -> int32 effects(graphics) from cult_graphics_v1.get_height;
+require func log(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+
+expose func start() -> unit effects(console, graphics) {
+    clear(int32(255));
+    const width: int32 = get_width();
+    log(width);
+    fill_rect(int32(0), int32(0), width, get_height(), int32(-16776961));
+}
+```
+
+`clear` covers the surface in opaque black here. The rectangle starts at
+the top left and uses opaque red. Colors are packed `0xRRGGBBAA` bits
+written as signed decimal `int32` values. Positions are signed pixels;
+width and height must be nonnegative.
+
+`cult build` produces portable Wasm for a host that supplies the callbacks.
+The [adapter tests](tests/hosts/graphics.rs) exercise both engines with recording
+callbacks. The shipped launchers have no renderer.
 
 ### Function relics
 
@@ -263,7 +295,9 @@ The parent must exist. Each launcher also accepts no argument to load its
 sibling `app.wasm`, or `-` for stdin. You can move the pair together or reuse
 the launcher with another Cult module. The native executable is specific to
 its build platform (`cult-host-wasmi.exe` on Windows); `app.wasm` is portable.
-Both adapters expose only console output to the guest. Use trusted Cult
+Both CLI hosts expose only console output. `cult bundle` still packages a
+module that imports graphics. `cult run` and the bundled launchers report
+`graphics capability unavailable` before `start` or any output. Use trusted Cult
 programs: the launchers do not enforce CPU or memory limits.
 
 ### Example outputs
@@ -384,8 +418,8 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 `cult fix` removes unused requirements, pure value functions and constants with pure initializers (E0062, E0021 and E0001),
 including chains of unused locals. It preserves every export and its dependencies,
 including referenced functions, arguments and both branches of an `if`.
-An unused unit or console helper blocks edits. So does an unused initializer
-that might call a console function, even in an unselected branch. Locals and parameters
+An unused unit or effectful helper blocks edits. So does an unused initializer
+that might call an effectful function, even in an unselected branch. Locals and parameters
 must contribute to the function result or a statement even in unused functions. A parameter
 read only by a dead local is unused and blocks all edits. Update the body
 or change the signature and calls manually. Each closure's own captures,
@@ -418,8 +452,11 @@ uses Wasm multi-value results. No linear memory, heap, GC or linked runtime
 is needed. The encoder preserves parameter
 order and groups each function's remaining locals by Wasm type. It uses
 native arithmetic and signed ordering, and emits `if` blocks with a result type. The
-[Node adapter](examples/run.mjs) and [Wasmi adapter](src/bin/cult-host-wasmi.rs)
+[Node adapter](examples/run.mjs) and [Wasmi adapter](src/wasmi_adapter.rs)
 implement the [host ABI](SPEC.md#webassembly-host-abi) and call `start`.
+An embedding host can pass synchronous `cult_graphics_v1` methods as the
+third argument to Node's `runCult` or supply a `Graphics` implementation
+to the Wasmi adapter's `run`.
 Node prints `int32` as a signed `Number`, `int64` as a full decimal `BigInt`
 via `toString()`, and `bool` as `false` or `true`.
 
@@ -464,8 +501,8 @@ relocation, failures and incompatible modules. Only integration tests require No
 ## Later
 
 [BRAINSTORM.md](BRAINSTORM.md) records the explicit type rule and the roadmap.
-Function relics, explicit by-value closures and typed console effects are implemented.
-Explicit host exports and typed v1 console requirements are implemented. Source modules, general imports
+Function relics, explicit by-value closures, host exports and typed v1
+console and graphics requirements are implemented. Source modules, general imports
 and mutation remain future work. Typed errors today are
 compiler diagnostics. For future Cult
 programs, a `Result`-like sum type

@@ -1,4 +1,27 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const i32 = 0x7f, i64 = 0x7e;
+const signatures = {
+  __proto__: null,
+  cult_console_v1: {
+    __proto__: null,
+    whisper_int32: [[i32], []],
+    whisper_int64: [[i64], []],
+    whisper_bool: [[i32], []],
+  },
+  cult_graphics_v1: {
+    __proto__: null,
+    clear: [[i32], []],
+    fill_rect: [[i32, i32, i32, i32, i32], []],
+    get_width: [[], [i32]],
+    get_height: [[], [i32]],
+  },
+};
+
+function matches(actual, expected) {
+  return actual.length === expected.length && actual.every((t, i) => t === expected[i]);
+}
 
 // JavaScript accepts arbitrary signatures for imported callbacks. Inspect the
 // interface of an engine-validated Cult module before instantiation. Only
@@ -24,6 +47,7 @@ function checkInterface(bytes) {
   const name = () => decoder.decode(vector());
   const types = [];
   const functions = [];
+  let graphics;
   let start;
   while (pos < bytes.length) {
     const section = bytes[pos++];
@@ -43,14 +67,17 @@ function checkInterface(bytes) {
         } else if (section === 2) {
           const module = name();
           const field = name();
-          if (bytes[pos++] !== 0 || module !== "cult_console_v1") {
+          const expected = signatures[module]?.[field];
+          if (bytes[pos++] !== 0 || !expected) {
             throw new Error(`unsupported import ${module}.${field}`);
           }
           const type = types[uint()];
-          const expected = field === "whisper_int64" ? 0x7e : 0x7f;
-          if (!["whisper_int32", "whisper_int64", "whisper_bool"].includes(field) ||
-              type.params.length !== 1 || type.params[0] !== expected || type.results.length) {
-            throw new Error(`invalid console import ${field}`);
+          if (!matches(type.params, expected[0]) || !matches(type.results, expected[1])) {
+            throw new Error(`invalid import signature ${module}.${field}`);
+          }
+          if (module === "cult_graphics_v1") {
+            graphics ??= new Set();
+            graphics.add(field);
           }
           functions.push(type);
         } else if (section === 3) {
@@ -69,15 +96,45 @@ function checkInterface(bytes) {
   if (!start || start.params.length || start.results.length) {
     throw new Error("expected exported start: () -> ()");
   }
+  return graphics;
 }
 
 function isScalar(type) {
-  return type === 0x7f || type === 0x7e;
+  return type === i32 || type === i64;
 }
 
-async function runCult(bytes, writeLine) {
+function dimension(value) {
+  if (!Number.isInteger(value) || value < 0 || value > 0x7fffffff) {
+    throw new Error("expected nonnegative int32 graphics dimension");
+  }
+  return value;
+}
+
+// Check every requested callback before instantiation. In particular, never
+// let Wasm coerce a missing dimension result to zero.
+function bindGraphics(fields, graphics) {
+  const bindings = Object.create(null);
+  for (const field of fields) {
+    const callback = graphics?.[field];
+    if (typeof callback !== "function") {
+      throw new Error(`graphics capability unavailable: cult_graphics_v1.${field}`);
+    }
+    const call = callback.bind(graphics);
+    if (field === "fill_rect") {
+      bindings[field] = (x, y, w, h, color) => call(x, y, dimension(w), dimension(h), color);
+    } else if (field === "clear") {
+      bindings[field] = call;
+    } else {
+      bindings[field] = () => dimension(call());
+    }
+  }
+  return bindings;
+}
+
+// An embedding host can supply synchronous methods named by cult_graphics_v1.
+export async function runCult(bytes, writeLine, graphics) {
   const module = await WebAssembly.compile(bytes);
-  checkInterface(bytes);
+  const fields = checkInterface(bytes);
   const imports = {
     __proto__: null,
     cult_console_v1: {
@@ -90,18 +147,27 @@ async function runCult(bytes, writeLine) {
       },
     },
   };
+  if (fields) imports.cult_graphics_v1 = bindGraphics(fields, graphics);
   const instance = await WebAssembly.instantiate(module, imports);
   instance.exports.start();
 }
 
-try {
+async function main() {
   // `cult run` embeds this script via --eval (no script path) and pipes Wasm.
   if (process.argv.length > 3) throw new Error("usage: node host.mjs [file.wasm | -]");
   const input = process.argv.length === 1 || process.argv[2] === "-"
     ? 0
     : process.argv[2] ?? new URL("app.wasm", import.meta.url);
   await runCult(readFileSync(input), console.log);
-} catch (error) {
-  console.error(`Cult Node host: ${error.message}`);
-  process.exitCode = 1;
+}
+
+// Older Node versions lack import.meta.main.
+if (import.meta.main ?? (process.argv.length === 1 ||
+    import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href)) {
+  try {
+    await main();
+  } catch (error) {
+    console.error(`Cult Node host: ${error.message}`);
+    process.exitCode = 1;
+  }
 }

@@ -1,25 +1,36 @@
 use std::fmt;
 use std::rc::Rc;
 
-/// The two possible sets over the single supported effect.
+/// Source-level set. Declaration order never enters signature equality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Effects {
-    Empty,
-    Console,
-}
+pub struct Effects(u8);
 
 impl Effects {
-    pub fn includes(self, required: Self) -> bool {
-        required == Self::Empty || self == required
+    pub const EMPTY: Self = Self(0);
+    pub const CONSOLE: Self = Self(1);
+    pub const GRAPHICS: Self = Self(2);
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub fn names(self) -> &'static str {
+        match self {
+            Self::EMPTY => "",
+            Self::CONSOLE => "console",
+            Self::GRAPHICS => "graphics",
+            _ => "console, graphics",
+        }
     }
 }
 
 impl fmt::Display for Effects {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Empty => "effects()",
-            Self::Console => "effects(console)",
-        })
+        write!(f, "effects({})", self.names())
     }
 }
 
@@ -157,10 +168,18 @@ mod tests {
 
     #[test]
     fn effect_inclusion_is_distinct_from_nested_signature_equality() {
-        use super::Effects::{Console, Empty};
-        assert!(Console.includes(Empty));
-        assert!(Console.includes(Console));
-        assert!(!Empty.includes(Console));
+        use super::Effects;
+        let (empty, console, graphics) = (Effects::EMPTY, Effects::CONSOLE, Effects::GRAPHICS);
+        let both = console.union(graphics);
+        assert_eq!(both, graphics.union(console));
+        assert_eq!(both.to_string(), "effects(console, graphics)");
+        for set in [empty, console, graphics, both] {
+            assert_eq!(set.without(both), empty);
+            assert_eq!(set.without(set), empty);
+            assert_eq!(set.without(empty), set);
+        }
+        assert_eq!(both.without(console), graphics);
+        assert_eq!(both.without(graphics), console);
         let callable = |effects, captures| {
             Func(
                 Signature {
@@ -172,12 +191,12 @@ mod tests {
                 .into(),
             )
         };
-        let pure = callable(Empty, vec![]);
-        let output = callable(Console, vec![]);
+        let pure = callable(empty, vec![]);
+        let output = callable(console, vec![]);
         assert_ne!(pure, output);
         assert_eq!(output.to_string(), "func() -> unit effects(console)");
-        assert_ne!(callable(Empty, vec![pure]), callable(Empty, vec![output]));
-        assert_ne!(callable(Empty, vec![Bool]), callable(Console, vec![Bool]));
+        assert_ne!(callable(empty, vec![pure]), callable(empty, vec![output]));
+        assert_ne!(callable(graphics, vec![Bool]), callable(both, vec![Bool]));
     }
 
     #[test]
@@ -185,7 +204,7 @@ mod tests {
         let callable = |captures| {
             Func(
                 Signature {
-                    effects: crate::types::Effects::Empty,
+                    effects: crate::types::Effects::EMPTY,
                     captures,
                     params: vec![Bool],
                     result: Some(Int64),
@@ -212,7 +231,7 @@ mod tests {
     #[test]
     fn signatures_distinguish_source_types_order_arity_and_result() {
         let signature = |params, result| Signature {
-            effects: crate::types::Effects::Empty,
+            effects: crate::types::Effects::EMPTY,
             captures: vec![],
             params,
             result,
@@ -229,7 +248,7 @@ mod tests {
         let nested = |arg| {
             let inner = Func(
                 Signature {
-                    effects: crate::types::Effects::Empty,
+                    effects: crate::types::Effects::EMPTY,
                     captures: vec![],
                     params: vec![arg],
                     result: Some(Int64),
@@ -238,7 +257,7 @@ mod tests {
             );
             Func(
                 Signature {
-                    effects: crate::types::Effects::Empty,
+                    effects: crate::types::Effects::EMPTY,
                     captures: vec![],
                     params: vec![inner.clone(), Bool],
                     result: Some(inner),

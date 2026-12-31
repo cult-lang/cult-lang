@@ -41,7 +41,7 @@ fn frame(
             return None;
         };
         let f = &functions[i as usize];
-        if f.signature.effects != Effects::Empty {
+        if f.signature.effects != Effects::EMPTY {
             return None;
         }
         let ty = f.signature.result.as_ref()?;

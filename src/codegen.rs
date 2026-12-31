@@ -353,6 +353,37 @@ mod tests {
     }
 
     #[test]
+    fn graphics_imports_share_lowered_types_and_deduplicate_only_identical_targets() {
+        let p = crate::check(
+            "require func w()->int32 effects(graphics) from cult_graphics_v1.get_width;
+             require func h()->int32 effects(graphics) from cult_graphics_v1.get_height;
+             require func rect(x:int32,y:int32,w:int32,h:int32,c:int32)->unit effects(graphics) from cult_graphics_v1.fill_rect;
+             require func clear(c:int32)->unit effects(graphics) from cult_graphics_v1.clear;
+             require func log(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+             require func alias()->int32 effects(graphics) from cult_graphics_v1.get_width;
+             expose func start()->unit effects(console,graphics){
+                 log(alias()); clear(int32(-1)); rect(int32(1),int32(2),w(),h(),int32(3));
+             }",
+        ).unwrap();
+        let mut sections = Vec::new();
+        interface(&mut sections, &p);
+        let expected: &[&[u8]] = &[
+            &[
+                1, 20, 4, 0x60, 0, 1, 0x7f, 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0, 0x60, 1,
+                0x7f, 0, 0x60, 0, 0,
+            ],
+            b"\x02\x92\x01\x05\x10cult_graphics_v1\x09get_width\0\0",
+            b"\x10cult_graphics_v1\x0aget_height\0\0",
+            b"\x10cult_graphics_v1\x09fill_rect\0\x01",
+            b"\x10cult_graphics_v1\x05clear\0\x02",
+            b"\x0fcult_console_v1\x0dwhisper_int32\0\x02",
+            &[3, 2, 1, 3],
+            b"\x07\x09\x01\x05start\0\x05",
+        ];
+        assert_eq!(sections, expected.concat());
+    }
+
+    #[test]
     fn source_effects_are_erased_including_indirect_calls() {
         let source = "func f()->bool effects(){true}
                       require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(invoke(f));}";
@@ -362,10 +393,16 @@ mod tests {
             emit(&crate::check(&annotated).unwrap())
         );
         let empty = "expose func start()->unit effects(){}";
-        assert_eq!(
-            emit(&crate::check(empty).unwrap()),
-            emit(&crate::check(&empty.replace("effects()", "effects(console)")).unwrap())
-        );
+        for effects in [
+            "effects(console)",
+            "effects(graphics)",
+            "effects(graphics,console)",
+        ] {
+            assert_eq!(
+                emit(&crate::check(empty).unwrap()),
+                emit(&crate::check(&empty.replace("effects()", effects)).unwrap())
+            );
+        }
     }
 
     #[test]
@@ -671,7 +708,7 @@ mod tests {
         for n in (1..=128).chain([128]) {
             program.functions.push(Function {
                 signature: Signature {
-                    effects: crate::types::Effects::Empty,
+                    effects: crate::types::Effects::EMPTY,
                     captures: vec![],
                     params: vec![Type::Int32; n],
                     result: Some(Type::Int32),
