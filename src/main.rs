@@ -18,6 +18,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, ExitCode};
+use std::thread;
 
 fn check(source: &str) -> Result<Program, Vec<Diagnostic>> {
     let tokens = lexer::lex(source).map_err(|e| vec![e])?;
@@ -85,12 +86,17 @@ fn arguments(args: &[OsString]) -> Result<(&Path, Command), &'static str> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args == ["--version"] {
+        println!("cult {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let (input, command) = match arguments(&args) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!(
                 "cult: {e}
 usage: cult check <file>
+       cult --version
        cult fix <file>
        cult build <file> [-o path]
        cult run <file> [--host node|wasmi]
@@ -99,7 +105,18 @@ usage: cult check <file>
             return ExitCode::from(2);
         }
     };
-    run(input, command).unwrap_or_else(|err| {
+    // Debug builds can exhaust the 1 MiB Windows main stack before the parser
+    // reaches its 64-level limit. Give the whole compiler the same stack on all targets.
+    let result = thread::scope(|scope| {
+        let compiler = thread::Builder::new()
+            .name("compiler".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || run(input, command))?;
+        compiler
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    });
+    result.unwrap_or_else(|err| {
         eprintln!("cult: {err}");
         ExitCode::FAILURE
     })

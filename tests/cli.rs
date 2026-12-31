@@ -4,6 +4,15 @@ use std::process::{self, Command};
 
 mod hosts;
 
+#[test]
+fn version_reports_the_package_version_and_takes_no_arguments() {
+    hosts::assert_output(
+        Command::new(env!("CARGO_BIN_EXE_cult")).arg("--version"),
+        concat!("cult ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
+    );
+    Case::new("").cult(&["--version", "main.cult"], 2);
+}
+
 struct Case(PathBuf);
 
 impl Case {
@@ -1340,6 +1349,40 @@ fn a_type_error_in_an_unselected_arm_blocks_fix_and_highlights_that_arm() {
         )
     );
     assert_eq!(case.source(), source);
+}
+
+#[test]
+fn nested_initializers_respect_the_expression_depth_limit() {
+    let nested = |depth| {
+        format!(
+            "expose func value()->bool effects(){{{}\ntrue\n{}}}\n\
+             expose func start()->unit effects(){{}}",
+            "{const x:bool=".repeat(depth),
+            ";x}".repeat(depth),
+        )
+    };
+    let case = Case::new(&nested(64));
+    case.cult(&["build", "main.cult"], 0);
+    let wasm = case.0.join("main.wasm");
+    let previous = fs::read(&wasm).unwrap();
+
+    let source = nested(65);
+    fs::write(case.0.join("main.cult"), &source).unwrap();
+    for command in ["check", "fix", "build"] {
+        assert_eq!(
+            case.cult(&[command, "main.cult"], 1),
+            concat!(
+                "error[E0008]: expression nested too deeply\n",
+                " --> main.cult:2:1\n",
+                "  |\n",
+                "2 | true\n",
+                "  | ^^^^\n",
+                "  = help: split the expression into smaller declarations\n",
+            )
+        );
+        assert_eq!(case.source(), source);
+        assert_eq!(fs::read(&wasm).unwrap(), previous);
+    }
 }
 
 #[test]
