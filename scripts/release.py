@@ -103,6 +103,7 @@ def smoke(directory, target, version):
         if result.stdout != expected:
             raise ValueError(f"{args}: expected {expected!r}, got {result.stdout!r}")
 
+    check(cult, "version", expected=f"v{version}\n")
     check(cult, "--version", expected=f"cult {version}\n")
     check(cult, "check", source)
     check(cult, "build", source, "-o", "hello.wasm")
@@ -171,6 +172,7 @@ def formula(version, hashes):
       require func say(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
       expose func start() -> unit effects(console) {{ say(int32(42)); }}
     CULT
+    assert_equal "v#{{version}}", shell_output("#{{bin}}/cult version").strip
     assert_equal "cult #{{version}}", shell_output("#{{bin}}/cult --version").strip
     system bin/"cult", "check", "hello.cult"
     system bin/"cult", "build", "hello.cult"
@@ -205,6 +207,8 @@ if __name__ == "__main__":
     commands.add_parser("prepare")
     args = parser.parse_args()
     tag = os.environ["GITHUB_REF_NAME"] if os.getenv("GITHUB_REF_TYPE") == "tag" else None
+    if os.getenv("GITHUB_ACTIONS") and (os.getenv("GITHUB_EVENT_NAME") != "push" or tag is None):
+        raise ValueError("release packaging requires a tag push")
     version = cargo_version(tag)
     if args.command == "package":
         package(args.target, version)
