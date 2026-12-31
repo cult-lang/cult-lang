@@ -1,4 +1,4 @@
-use super::{Case, HOSTS, WASMI, adapter, assert_output, failure};
+use super::{Case, WASMI, failure};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -26,17 +26,34 @@ const TRACE: &[u8] =
 const UNAVAILABLE: &str = "graphics capability unavailable: cult_graphics_v1.";
 
 #[test]
-fn supplied_surfaces_observe_the_same_calls_and_return_values() {
+fn supplied_surface_records_ordered_calls_and_return_values() {
     let case = Case::new(APP);
     case.cult(&["check", "main.cult"], 0);
     case.cult(&["build", "main.cult"], 0);
-    let path = case.0.join("main.wasm");
-    assert_output(
-        Command::new("node").arg("tests/graphics.mjs").arg(&path),
-        TRACE,
-    );
-    #[cfg(feature = "wasmi-host")]
-    assert_eq!(mock::run(&fs::read(&path).unwrap()).unwrap(), TRACE);
+    let wasm = fs::read(case.0.join("main.wasm")).unwrap();
+    let (result, events) = mock::run(&wasm, 640, 480);
+    result.unwrap();
+    assert_eq!(events, TRACE);
+}
+
+#[test]
+fn negative_surface_results_trap_before_use() {
+    let case = Case::new(APP);
+    case.cult(&["build", "main.cult"], 0);
+    let wasm = fs::read(case.0.join("main.wasm")).unwrap();
+    for (width, height, expected) in [
+        (-1, 480, "7\nclear 89abcdef\nwidth\n"),
+        (640, -1, "7\nclear 89abcdef\nwidth\nheight\n"),
+    ] {
+        let (result, events) = mock::run(&wasm, width, height);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("nonnegative int32")
+        );
+        assert_eq!(events, expected.as_bytes());
+    }
 }
 
 #[test]
@@ -61,28 +78,28 @@ fn graphics_arguments_and_results_are_checked_before_launch() {
 
 #[test]
 fn negative_extent_is_rejected_before_calling_the_surface() {
-    let case = Case::new(
-        "require func rect(x:int32,y:int32,w:int32,h:int32,c:int32)->unit effects(graphics) from cult_graphics_v1.fill_rect;
-         expose func start()->unit effects(graphics){
-             rect(int32(-2),int32(-3),int32(0),int32(-1),int32(0));
-         }",
-    );
-    case.cult(&["build", "main.cult"], 0);
-    let path = case.0.join("main.wasm");
-    assert_output(
-        Command::new("node")
-            .arg("tests/graphics.mjs")
-            .arg(&path)
-            .arg("--negative"),
-        b"",
-    );
-    #[cfg(feature = "wasmi-host")]
-    assert!(
-        mock::run(&fs::read(path).unwrap())
-            .unwrap_err()
-            .to_string()
-            .contains("nonnegative int32")
-    );
+    for (w, h) in [(-1, 0), (0, -1)] {
+        let case = Case::new(&format!(
+            "require func rect(x:int32,y:int32,w:int32,h:int32,c:int32)->unit effects(graphics) from cult_graphics_v1.fill_rect;
+             expose func start()->unit effects(graphics){{
+                 rect(int32(-2),int32(-3),int32({w}),int32({h}),int32(0));
+             }}",
+        ));
+        case.cult(&["build", "main.cult"], 0);
+        let path = case.0.join("main.wasm");
+        failure(
+            Command::new(WASMI).arg(&path),
+            &format!("{UNAVAILABLE}fill_rect"),
+        );
+        let (result, events) = mock::run(&fs::read(path).unwrap(), 640, 480);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("nonnegative int32")
+        );
+        assert!(events.is_empty());
+    }
 }
 
 #[test]
@@ -91,23 +108,15 @@ fn console_launchers_reject_the_whole_module_before_start() {
     case.cult(&["build", "main.cult"], 0);
     let path = case.0.join("main.wasm");
     let wasm = fs::read(&path).unwrap();
-    for &host in HOSTS {
-        let err = case.cult(&["run", "main.cult", "--host", host], 1);
-        assert!(err.contains(UNAVAILABLE), "{err}");
-        failure(adapter(host).arg(&path), UNAVAILABLE);
-        case.cult(&["bundle", "main.cult", "--host", host, "-o", host], 0);
-        let dir = case.0.join(host);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
-        assert_eq!(fs::read(dir.join("app.wasm")).unwrap(), wasm);
-        let mut launcher = if host == "node" {
-            let mut cmd = Command::new("node");
-            cmd.arg(dir.join("host.mjs"));
-            cmd
-        } else {
-            Command::new(dir.join(Path::new(WASMI).file_name().unwrap()))
-        };
-        failure(&mut launcher, UNAVAILABLE);
-    }
+    let err = case.cult(&["run", "main.cult"], 1);
+    assert!(err.contains(UNAVAILABLE), "{err}");
+    failure(Command::new(WASMI).arg(&path), UNAVAILABLE);
+    case.cult(&["bundle", "main.cult"], 0);
+    let dir = case.0.join("main.bundle");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(fs::read(dir.join("app.wasm")).unwrap(), wasm);
+    let mut launcher = Command::new(dir.join(Path::new(WASMI).file_name().unwrap()));
+    failure(&mut launcher, UNAVAILABLE);
 }
 
 #[test]
@@ -126,9 +135,10 @@ fn even_an_uncalled_export_requires_a_surface_and_exact_imports() {
     let wasm = fs::read(&path).unwrap();
     let field = b"get_width\0\x01";
     let pos = wasm.windows(field.len()).position(|s| s == field).unwrap();
-    for &host in HOSTS {
-        failure(adapter(host).arg(&path), &format!("{UNAVAILABLE}get_width"));
-    }
+    failure(
+        Command::new(WASMI).arg(&path),
+        &format!("{UNAVAILABLE}get_width"),
+    );
     for replacement in [
         b"get_width\0\x02", // () -> ()
         b"get_width\0\x00", // (i32) -> ()
@@ -138,24 +148,14 @@ fn even_an_uncalled_export_requires_a_surface_and_exact_imports() {
         let mut malformed = wasm.clone();
         malformed[pos..pos + field.len()].copy_from_slice(replacement);
         fs::write(&path, &malformed).unwrap();
-        for &host in HOSTS {
-            let out = adapter(host).arg(&path).output().unwrap();
-            let err = String::from_utf8(out.stderr).unwrap();
-            assert!(!out.status.success() && out.stdout.is_empty());
-            assert!(
-                err.contains("import") && !err.contains(UNAVAILABLE),
-                "{err}"
-            );
-        }
-        assert_output(
-            Command::new("node")
-                .arg("tests/graphics.mjs")
-                .arg(&path)
-                .arg("--invalid"),
-            b"",
+        wasmi::Module::new(&wasmi::Engine::default(), &malformed).unwrap();
+        failure(
+            Command::new(WASMI).arg(&path),
+            "invalid import cult_graphics_v1.",
         );
-        #[cfg(feature = "wasmi-host")]
-        assert!(mock::run(&malformed).is_err());
+        let (result, events) = mock::run(&malformed, 640, 480);
+        assert!(result.is_err());
+        assert!(events.is_empty());
     }
 }
 
@@ -184,22 +184,24 @@ fn graphics_usage_and_fix_preserve_effectful_initializers() {
     assert_eq!(case.source(), unused);
 }
 
-#[cfg(feature = "wasmi-host")]
 #[path = "../../src/wasmi_adapter.rs"]
 mod wasmi_adapter;
 
-#[cfg(feature = "wasmi-host")]
 mod mock {
     use super::wasmi_adapter::{self, Graphics};
     use std::cell::RefCell;
     use std::io::{self, Write};
 
     // Both capabilities append to a single ordered trace.
-    struct Trace(RefCell<Vec<u8>>);
+    struct Trace {
+        events: RefCell<Vec<u8>>,
+        width: i32,
+        height: i32,
+    }
 
     impl Write for &Trace {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.borrow_mut().write(bytes)
+            self.events.borrow_mut().write(bytes)
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
@@ -215,21 +217,25 @@ mod mock {
         }
         fn get_width(&mut self) -> i32 {
             writeln!(self, "width").unwrap();
-            640
+            self.width
         }
         fn get_height(&mut self) -> i32 {
             writeln!(self, "height").unwrap();
-            480
+            self.height
         }
     }
 
-    pub fn run(bytes: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let trace = Trace(RefCell::default());
+    pub fn run(
+        bytes: &[u8],
+        width: i32,
+        height: i32,
+    ) -> (Result<(), Box<dyn std::error::Error>>, Vec<u8>) {
+        let trace = Trace {
+            events: RefCell::default(),
+            width,
+            height,
+        };
         let result = wasmi_adapter::run(bytes, &mut &trace, Some(&mut &trace));
-        let events = trace.0.into_inner();
-        if result.is_err() {
-            assert!(events.is_empty());
-        }
-        result.map(|()| events)
+        (result, trace.events.into_inner())
     }
 }

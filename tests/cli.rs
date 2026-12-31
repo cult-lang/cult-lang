@@ -40,11 +40,12 @@ fn help_lists_commands_and_usage_errors_stay_on_stderr() {
         "version",
         "--version",
         "help",
-        "--host node|wasmi",
+        "--host wasmi",
+        "cult-host-wasmi",
         "-o path",
         "hello.wasm",
         "hello.bundle",
-        "cult run examples/hello.cult --host wasmi",
+        "cult run examples/hello.cult",
     ] {
         assert!(help.contains(text), "{text}");
     }
@@ -80,6 +81,7 @@ impl Case {
     fn cult(&self, args: &[&str], code: i32) -> String {
         let output = Command::new(env!("CARGO_BIN_EXE_cult"))
             .current_dir(&self.0)
+            .env("PATH", "")
             .args(args)
             .output()
             .unwrap();
@@ -97,25 +99,7 @@ impl Case {
     }
 
     fn execute(&self, imports: &[&str]) -> String {
-        let result = Command::new("node")
-            .arg("tests/host.mjs")
-            .arg(self.0.join("main.wasm"))
-            .args(imports)
-            .output()
-            .expect("Node.js is required for Wasm execution tests");
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        // Compare both shipping adapters against the independent ABI checks.
-        for host in hosts::HOSTS {
-            hosts::assert_output(
-                hosts::adapter(host).arg(self.0.join("main.wasm")),
-                &result.stdout,
-            );
-        }
-        String::from_utf8(result.stdout).unwrap()
+        hosts::execute(self, imports, &["start"])
     }
 }
 
@@ -137,7 +121,8 @@ fn explicit_exports_run_independently_and_survive_fix() {
     assert_eq!(case.source(), source);
     case.cult(&["check", "main.cult"], 0);
     case.cult(&["build", "main.cult"], 0);
-    assert_eq!(case.execute(&["--callbacks", "whisper_int32"]), "42\n");
+    let exports = ["start", "next", "on_click", "Choose", "main"];
+    assert_eq!(hosts::execute(&case, &["whisper_int32"], &exports), "42\n");
 }
 
 #[test]
@@ -358,7 +343,7 @@ fn examples_are_compact_deterministic_and_executable() {
 }
 
 #[test]
-fn closure_instances_escape_pass_through_if_and_compose_in_node() {
+fn closure_instances_escape_pass_through_if_and_compose() {
     let case = Case::new(
         "func add(x:int32)->closure(int32)func(int32)->int32 effects() effects(){
              closure(x:int32)func(n:int32)->int32 effects(){x+n}
@@ -565,7 +550,7 @@ fn invalid_closures_preserve_source_and_existing_output() {
 }
 
 #[test]
-fn callable_parameters_results_globals_and_nested_targets_execute_in_node() {
+fn callable_parameters_results_globals_and_nested_targets_execute() {
     let case = Case::new(
         "func add(a:int64,b:int64)->int64 effects(){a+b}
          func sub(a:int64,b:int64)->int64 effects(){a-b}

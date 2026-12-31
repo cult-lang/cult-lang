@@ -1,7 +1,8 @@
 //! Wasmi bindings shared by the standalone launcher and embedding tests.
 use std::error::Error;
 use std::io::Write;
-use wasmi::{Caller, Config, Engine, ExternType, Linker, Module, Store, ValType::I32};
+use wasmi::ValType::{I32, I64};
+use wasmi::{Caller, Config, Engine, ExternType, Linker, Module, Store};
 
 const CONSOLE: &str = "cult_console_v1";
 const GRAPHICS: &str = "cult_graphics_v1";
@@ -73,6 +74,21 @@ pub fn run<'a>(
     // Reject automatic startup during validation, before instantiation.
     let engine = Engine::new(Config::default().allow_start_fn(false));
     let module = Module::new(&engine, bytes)?;
+    // Even callbacks the CLI never invokes must have a public Cult signature.
+    for export in module.exports() {
+        let ExternType::Func(ty) = export.ty() else {
+            return Err(format!("expected function export: {}", export.name()).into());
+        };
+        if ty.results().len() > 1
+            || !ty
+                .params()
+                .iter()
+                .chain(ty.results())
+                .all(|t| matches!(t, I32 | I64))
+        {
+            return Err(format!("invalid export signature: {}", export.name()).into());
+        }
+    }
     let mut linker = Linker::new(&engine);
     type Call<'a, 'b> = Caller<'a, Host<'b>>;
     linker.func_wrap(CONSOLE, "whisper_int32", |mut c: Call, n: i32| {

@@ -3,27 +3,13 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+mod abi;
 mod graphics;
+
+pub(super) use abi::execute;
 
 const CULT: &str = env!("CARGO_BIN_EXE_cult");
 const WASMI: &str = env!("CARGO_BIN_EXE_cult-host-wasmi");
-pub(super) const HOSTS: &[&str] = if cfg!(feature = "wasmi-host") {
-    &["node", "wasmi"]
-} else {
-    &["node"]
-};
-
-pub(super) fn adapter(host: &str) -> Command {
-    match host {
-        "node" => {
-            let mut cmd = Command::new("node");
-            cmd.arg("examples/run.mjs");
-            cmd
-        }
-        "wasmi" => Command::new(WASMI),
-        _ => unreachable!(),
-    }
-}
 
 pub(super) fn assert_output(cmd: &mut Command, expected: &[u8]) {
     let out = cmd.output().unwrap();
@@ -75,60 +61,36 @@ fn run_and_relocated_bundles_share_build_bytes_and_stdout() {
     let case = Case::new(APP);
     let dir = &case.0;
     fs::rename(dir.join("main.cult"), dir.join("my app.cult")).unwrap();
-    assert_output(
-        Command::new(CULT)
-            .current_dir(dir)
-            .args(["run", "my app.cult"]),
-        OUTPUT,
-    );
-    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    for options in [&[][..], &["--host", "wasmi"]] {
+        assert_output(
+            Command::new(CULT)
+                .current_dir(dir)
+                .env("PATH", "")
+                .args(["run", "my app.cult"])
+                .args(options),
+            OUTPUT,
+        );
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
     case.cult(&["build", "my app.cult"], 0);
     let wasm = fs::read(dir.join("my app.wasm")).unwrap();
     case.cult(&["bundle", "my app.cult"], 0);
-    assert_eq!(fs::read(dir.join("my app.bundle/app.wasm")).unwrap(), wasm);
-    assert_output(
-        Command::new("node")
-            .current_dir(dir)
-            .arg("my app.bundle/host.mjs"),
-        OUTPUT,
+    case.cult(
+        &["bundle", "my app.cult", "-o", "new dir", "--host", "wasmi"],
+        0,
     );
-
-    for &host in HOSTS {
-        let mut run = Command::new(CULT);
-        run.current_dir(dir)
-            .args(["run", "my app.cult", "--host", host]);
-        if host == "wasmi" {
-            run.env("PATH", dir);
-        }
-        assert_output(&mut run, OUTPUT);
-        case.cult(
-            &["bundle", "my app.cult", "-o", "new dir", "--host", host],
-            0,
-        );
-        let bundle = dir.join(format!("moved {host}"));
-        fs::rename(dir.join("new dir"), &bundle).unwrap();
+    fs::rename(dir.join("new dir"), dir.join("moved bundle")).unwrap();
+    for bundle in [dir.join("my app.bundle"), dir.join("moved bundle")] {
         assert_eq!(fs::read_dir(&bundle).unwrap().count(), 2);
         assert_eq!(fs::read(bundle.join("app.wasm")).unwrap(), wasm);
-        let mut launcher = if host == "node" {
-            let path = bundle.join("host.mjs");
-            assert_eq!(
-                fs::read(&path).unwrap(),
-                include_bytes!("../../examples/run.mjs")
-            );
-            let mut cmd = Command::new("node");
-            cmd.arg(path);
-            cmd
-        } else {
-            let path = bundle.join(Path::new(WASMI).file_name().unwrap());
-            assert_eq!(
-                fs::metadata(&path).unwrap().permissions(),
-                fs::metadata(WASMI).unwrap().permissions()
-            );
-            assert!(fs::read(&path).unwrap() == fs::read(WASMI).unwrap());
-            let mut cmd = Command::new(path);
-            cmd.env("PATH", dir);
-            cmd
-        };
+        let path = bundle.join(Path::new(WASMI).file_name().unwrap());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions(),
+            fs::metadata(WASMI).unwrap().permissions()
+        );
+        assert!(fs::read(&path).unwrap() == fs::read(WASMI).unwrap());
+        let mut launcher = Command::new(path);
+        launcher.env("PATH", "");
         assert_output(launcher.current_dir(dir), OUTPUT);
         fs::remove_file(bundle.join("app.wasm")).unwrap();
         assert_output(launcher.arg("my app.wasm"), OUTPUT);
@@ -166,16 +128,14 @@ fn requirements_and_effects_are_checked_before_launch_or_writes() {
         let case = Case::new(&src);
         let wasm = case.0.join("main.wasm");
         fs::write(&wasm, b"previous").unwrap();
-        for host in ["node", "wasmi"] {
-            for action in ["run", "bundle"] {
-                let err = case.cult(&[action, "main.cult", "--host", host], 1);
-                assert!(err.starts_with(&format!("error[{code}]")), "{src}: {err}");
-                if code == "E0061" {
-                    assert!(
-                        err.contains("expected `func(int32) -> unit effects(console)`"),
-                        "{err}"
-                    );
-                }
+        for action in ["run", "bundle"] {
+            let err = case.cult(&[action, "main.cult"], 1);
+            assert!(err.starts_with(&format!("error[{code}]")), "{src}: {err}");
+            if code == "E0061" {
+                assert!(
+                    err.contains("expected `func(int32) -> unit effects(console)`"),
+                    "{err}"
+                );
             }
         }
         case.cult(&["build", "main.cult"], 1);
@@ -200,9 +160,7 @@ fn effects_and_ordinary_whisper_names_grant_no_imports() {
     case.cult(&["fix", "main.cult"], 0);
     assert_eq!(case.source(), source);
     case.cult(&["build", "main.cult"], 0);
-    for host in HOSTS {
-        case.cult(&["run", "main.cult", "--host", host], 0);
-    }
+    case.cult(&["run", "main.cult"], 0);
     let bytes = fs::read(case.0.join("main.wasm")).unwrap();
     assert!(!bytes.windows(15).any(|w| w == b"cult_console_v1"));
 }
@@ -214,27 +172,29 @@ fn invalid_options_and_occupied_destinations_leave_files_intact() {
         &["run", "main.cult", "--host"][..],
         &["run", "main.cult", "--host", "browser"],
         &["bundle", "main.cult", "--host", "unknown"],
-        &["build", "main.cult", "--host", "node"],
+        &["build", "main.cult", "--host", "wasmi"],
         &["run", "main.cult", "-o", "out"],
         &["bundle", "main.cult", "-o"],
         &["bundle", "main.cult", "-o", "--host"],
         &["bundle", "main.cult", "-o", "out", "-o", "other"],
-        &["run", "main.cult", "--host", "node", "--host", "wasmi"],
+        &["run", "main.cult", "--host", "wasmi", "--host", "wasmi"],
     ] {
-        assert!(case.cult(args, 2).contains("--host node|wasmi"));
+        assert!(case.cult(args, 2).contains("--host wasmi"));
+    }
+    for action in ["run", "bundle"] {
+        let err = case.cult(&[action, "main.cult", "--host", "node"], 2);
+        assert!(err.starts_with("cult: invalid host; expected `wasmi`"));
     }
     assert_eq!(fs::read_dir(&case.0).unwrap().count(), 1);
     let dest = case.0.join("main.bundle");
     fs::create_dir(&dest).unwrap();
     case.cult(&["bundle", "main.cult"], 1);
     fs::write(dest.join("app.wasm"), b"keep").unwrap();
-    for host in HOSTS {
-        for path in ["main.bundle", "main.cult", "."] {
-            assert!(
-                case.cult(&["bundle", "main.cult", "--host", host, "-o", path], 1)
-                    .contains("already exists")
-            );
-        }
+    for path in ["main.bundle", "main.cult", "."] {
+        assert!(
+            case.cult(&["bundle", "main.cult", "--host", "wasmi", "-o", path], 1)
+                .contains("already exists")
+        );
     }
     #[cfg(unix)]
     {
@@ -258,45 +218,37 @@ fn isolated_compiler(dir: &Path) -> std::path::PathBuf {
     isolated
 }
 
-#[cfg(all(unix, feature = "wasmi-host"))]
+#[cfg(unix)]
 #[test]
-fn non_executable_companion_cannot_be_bundled() {
+fn non_executable_companion_cannot_run_or_be_bundled() {
     use std::os::unix::fs::PermissionsExt;
     let case = Case::new(APP);
     let isolated = isolated_compiler(&case.0);
     let adapter = case.0.join("cult-host-wasmi");
     fs::copy(WASMI, &adapter).unwrap();
     fs::set_permissions(&adapter, fs::Permissions::from_mode(0o600)).unwrap();
-    failure(
-        Command::new(isolated).current_dir(&case.0).args([
-            "bundle",
-            "main.cult",
-            "--host",
-            "wasmi",
-        ]),
-        "not executable",
-    );
+    for action in ["run", "bundle"] {
+        failure(
+            Command::new(&isolated)
+                .current_dir(&case.0)
+                .args([action, "main.cult"]),
+            "not executable",
+        );
+    }
     assert!(!case.0.join("main.bundle").exists());
 }
 
 #[test]
-fn missing_hosts_do_not_fall_back_or_create_output() {
+fn missing_companion_does_not_fall_back_or_create_output() {
     let case = Case::new(APP);
     let isolated = isolated_compiler(&case.0);
-    failure(
-        Command::new(&isolated)
-            .current_dir(&case.0)
-            .env("PATH", &case.0)
-            .args(["run", "main.cult"]),
-        "Node.js",
-    );
     // Even if the real companion is on PATH, isolated cult has no sibling.
     for action in ["run", "bundle"] {
         failure(
             Command::new(&isolated)
                 .current_dir(&case.0)
                 .env("PATH", Path::new(CULT).parent().unwrap())
-                .args([action, "main.cult", "--host", "wasmi"]),
+                .args([action, "main.cult"]),
             "missing Wasmi adapter",
         );
     }
@@ -309,26 +261,22 @@ fn missing_hosts_do_not_fall_back_or_create_output() {
 fn short_bundle_write_removes_only_its_partial_output() {
     let case = Case::new(include_str!("../../examples/hello.cult"));
     // Allow app.wasm, then fail writing the larger adapter with EFBIG.
-    for host in HOSTS {
-        failure(
-            Command::new("bash").current_dir(&case.0).args([
-                "-c",
-                "trap '' XFSZ; ulimit -f 1; exec \"$@\"",
-                "test",
-                CULT,
-                "bundle",
-                "main.cult",
-                "--host",
-                host,
-            ]),
-            "main.bundle",
-        );
-        assert_eq!(fs::read_dir(&case.0).unwrap().count(), 1);
-    }
+    failure(
+        Command::new("bash").current_dir(&case.0).args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 1; exec \"$@\"",
+            "test",
+            CULT,
+            "bundle",
+            "main.cult",
+        ]),
+        "main.bundle",
+    );
+    assert_eq!(fs::read_dir(&case.0).unwrap().count(), 1);
 }
 
 #[test]
-fn adapters_reject_incompatible_wasm_before_any_output() {
+fn adapter_rejects_incompatible_wasm_before_any_output() {
     let case = Case::new(
         "require func send(n:int64)->unit effects(console) from cult_console_v1.whisper_int64;
         expose func start()->unit effects(console){send(int64(42));}
@@ -351,11 +299,65 @@ fn adapters_reject_incompatible_wasm_before_any_output() {
         change(b"start\0\x01", b"start\0\x02"), // returns i32
         // Insert a valid automatic start section before code.
         change(b"other\0\x02", b"other\0\x02\x08\x01\x01"),
-        b"bad module".to_vec(),
     ] {
+        wasmi::Module::new(&wasmi::Engine::default(), &bytes).unwrap();
         fs::write(&path, &bytes).unwrap();
-        for &host in HOSTS {
-            failure(adapter(host).arg(&path), "Cult ");
-        }
+        failure(Command::new(WASMI).arg(&path), "Cult Wasmi host:");
     }
+    fs::write(&path, b"bad module").unwrap();
+    failure(Command::new(WASMI).arg(&path), "Cult Wasmi host:");
+}
+
+#[test]
+fn adapter_checks_even_unused_exports_before_start() {
+    let case = Case::new(
+        "require func log(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;
+         expose func start()->unit effects(console){invoke(log,int32(42));}
+         expose func other(x:int32)->int32 effects(){x}",
+    );
+    case.cult(&["build", "main.cult"], 0);
+    let path = case.0.join("main.wasm");
+    let original = fs::read(&path).unwrap();
+    for (from, to, error) in [
+        // Expose the private table instead of the callback.
+        (
+            &b"other\0\x02"[..],
+            &b"other\x01\0"[..],
+            "expected function export",
+        ),
+        // The identity body still validates with an f32 -> f32 signature.
+        (
+            b"\x60\x01\x7f\x01\x7f",
+            b"\x60\x01\x7d\x01\x7d",
+            "invalid export signature",
+        ),
+    ] {
+        let mut wasm = original.clone();
+        let pos = wasm.windows(from.len()).position(|w| w == from).unwrap();
+        wasm[pos..pos + from.len()].copy_from_slice(to);
+        wasmi::Module::new(&wasmi::Engine::default(), &wasm).unwrap();
+        fs::write(&path, wasm).unwrap();
+        failure(Command::new(WASMI).arg(&path), error);
+    }
+}
+
+#[test]
+fn adapter_rejects_noncanonical_bool_in_valid_wasm() {
+    let case = Case::new(
+        "require func flag(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
+         expose func start()->unit effects(console){flag(true);}",
+    );
+    case.cult(&["build", "main.cult"], 0);
+    let path = case.0.join("main.wasm");
+    let mut wasm = fs::read(&path).unwrap();
+    let pos = wasm
+        .windows(4)
+        .position(|w| w == b"\x41\x01\x10\x00")
+        .unwrap();
+    wasm[pos + 1] = 2; // i32.const 2; call whisper_bool
+    fs::write(&path, wasm).unwrap();
+    failure(
+        Command::new(WASMI).arg(path),
+        "expected bool encoded as 0 or 1",
+    );
 }

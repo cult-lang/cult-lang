@@ -31,7 +31,7 @@ An unused requirement is an error. Existing hosts must replace `env.whisper`,
 and in the first example. Rebuild old Wasm files.
 
 For older programs, replace `func main` with `expose func start` and update the host
-to call `instance.exports.start()`. `main` is now an ordinary name. Move any
+to call the `start` export. `main` is now an ordinary name. Move any
 top-level statements into `start`. Cult code cannot call, reference or shadow
 `start`. A `unit` function returns no value
 and can interleave typed local constants and direct or indirect
@@ -48,7 +48,7 @@ expose func on_click() -> unit effects(console) { whisper(int32(3)); }
 
 Use `expose func` to create a Wasm export under the function's exact name.
 Plain functions stay private. `import` and `export` are reserved for future Cult source modules.
-The host calls `instance.exports.on_click()` separately for each click.
+The host calls `on_click` separately for each click.
 Other than `start`, exported functions can also be called or used as typed
 relics in Cult, with the same effect checks as private helpers. Parameters
 and results can be `int32`, `int64` or `bool`; `unit` is also a valid result.
@@ -114,8 +114,9 @@ written as signed decimal `int32` values. Positions are signed pixels;
 width and height must be nonnegative.
 
 `cult build` produces portable Wasm for a host that supplies the callbacks.
-The [adapter tests](tests/hosts/graphics.rs) exercise both engines with recording
-callbacks. The shipped launchers have no renderer.
+The [adapter tests](tests/hosts/graphics.rs) record drawing calls and supply
+surface dimensions. The CLI has no renderer. The browser extension lives in
+a separate repository and consumes the same Wasm and versioned imports.
 
 ### Function relics
 
@@ -223,10 +224,11 @@ evaluation order and WebAssembly host interface.
 
 ## Try it
 
-### Homebrew (prepared, awaiting first publication)
+### Homebrew
 
-After the [first release](RELEASING.md), install on macOS or Linux
-(x86_64 or ARM64). Current Homebrew requires trust for third-party formulae:
+[v0.1.0](https://github.com/cult-lang/homebrew-cult/releases/tag/v0.1.0)
+is available for macOS and Linux (x86_64 or ARM64). Current Homebrew
+requires trust for third-party formulae:
 
 ```sh
 brew tap cult-lang/cult
@@ -238,18 +240,15 @@ brew test cult
 
 Alternatively, `brew install cult-lang/cult/cult` trusts just this formula.
 Homebrew installs `cult` and `cult-host-wasmi` together on all four platforms.
-On Linux and Apple Silicon, it also installs Node.js for the default `cult run` host.
-
-**Intel Macs:** `cult check`, `cult build` and `cult run file.cult --host wasmi`
-work without Node.js. For the default `cult run file.cult`, install the
-[official Node.js 24 macOS x64 binary](https://nodejs.org/en/download)
-separately and check that `node --version` works in your shell.
+With **v0.1.0**, use `cult run file.cult --host wasmi` and
+`cult bundle file.cult --host wasmi` to select the native host.
+The source tree below makes Wasmi the only CLI host. The dependency-free
+formula takes effect with the next release; the published formula is unchanged.
 
 Third-party notices are installed at
 `$(brew --prefix cult)/share/cult/THIRD-PARTY-NOTICES.html`.
 For direct downloads, including Windows
 x86_64, see [binary archives and verification](RELEASING.md#binary-archives).
-Until publication, use the source build below.
 
 Pull requests targeting `master` and pushes to `master` build and test Cult.
 Only pushing a new stable `vMAJOR.MINOR.PATCH` tag that matches `Cargo.toml`
@@ -257,52 +256,45 @@ starts [packaging, Homebrew testing and publication](RELEASING.md).
 
 ### Build from source
 
-Use stable Rust (edition 2024, Rust 1.88 or newer). The default Cargo build
-produces `cult` and `cult-host-wasmi` together. Node.js is required for
-the default host and integration tests. The native adapter embeds the
-[Wasmi](https://crates.io/crates/wasmi) interpreter and runs without Node.
+Use stable Rust (edition 2024, Rust 1.88 or newer). Cargo builds `cult`
+and `cult-host-wasmi` together. The companion embeds the
+[Wasmi](https://crates.io/crates/wasmi) interpreter. The installed pair
+needs no Rust toolchain or separate runtime.
 
 ```sh
 cargo build --release --locked
 target/release/cult check examples/hello.cult
 target/release/cult run examples/hello.cult
-target/release/cult run examples/hello.cult --host wasmi
 target/release/cult build examples/hello.cult
-node examples/run.mjs examples/hello.wasm
 target/release/cult-host-wasmi examples/hello.wasm
 ```
 
 To install both executables on your Cargo path, run `cargo install --path . --locked`.
-For just the compiler and embedded Node launcher, use
-`cargo build --release --locked --no-default-features` or add
-`--no-default-features` to the install command. This compiles no external
-crates. Cargo may still need registry metadata to resolve optional dependencies.
 Use `cargo fetch --locked` once to prepare for offline builds.
 
 ### Running and bundling
 
 `cult run` checks the source and pipes the same bytes as `cult build` directly
-to the chosen host. Node uses the installed `node` on `PATH` and an embedded
-script. Wasmi uses only the companion beside the running `cult` executable.
-Build both binaries first: `cargo run` selects `cult` alone. Neither host is
-downloaded, installed or built by `run` or `bundle`.
+to `cult-host-wasmi` beside the running `cult` executable. `cult bundle`
+copies that companion and writes the same bytes to `app.wasm`. Both commands
+accept `--host wasmi` for compatibility and work with an empty `PATH` when
+invoked by path. Build both binaries first: `cargo run` selects `cult` alone.
 
 ```sh
-cult bundle examples/hello.cult --host node -o "hello node"
-node "hello node/host.mjs" "hello node/app.wasm"
-cult bundle examples/hello.cult --host wasmi -o "hello native"
-"./hello native/cult-host-wasmi" "hello native/app.wasm"
+cult run examples/hello.cult
+cult bundle examples/hello.cult -o "hello native"
+"./hello native/cult-host-wasmi"
 ```
 
-Both commands create a **new** directory (default `examples/hello.bundle`).
-The parent must exist. Each launcher also accepts no argument to load its
-sibling `app.wasm`, or `-` for stdin. You can move the pair together or reuse
-the launcher with another Cult module. The native executable is specific to
+`bundle` creates a **new** directory (default `examples/hello.bundle`).
+The parent must exist. The companion loads its sibling `app.wasm` by
+default, or accepts a Wasm file path or `-` for stdin. You can move the pair
+together. The native executable is specific to
 its build platform (`cult-host-wasmi.exe` on Windows); `app.wasm` is portable.
-Both CLI hosts expose only console output. `cult bundle` still packages a
-module that imports graphics. `cult run` and the bundled launchers report
+The CLI host supplies only console output. `cult bundle` still packages a
+module that imports graphics. `cult run` and the bundled companion report
 `graphics capability unavailable` before `start` or any output. Use trusted Cult
-programs: the launchers do not enforce CPU or memory limits.
+programs: the host does not enforce CPU or memory limits.
 
 ### Example outputs
 
@@ -333,8 +325,8 @@ true
 | `cult --version` | Print the same version in the legacy format, for example `cult 0.1.0`. |
 | `cult check <file>` | Check the source without writing any files. |
 | `cult build <file> [-o path]` | Check and emit a binary. The default path replaces the source extension with `.wasm`. |
-| `cult run <file> [--host node\|wasmi]` | Run in memory; defaults to Node. |
-| `cult bundle <file> [--host node\|wasmi] [-o dir]` | Write `app.wasm` and one launcher; defaults to Node. |
+| `cult run <file> [--host wasmi]` | Run in memory with the Wasmi companion. |
+| `cult bundle <file> [--host wasmi] [-o dir]` | Write `app.wasm` and a copy of `cult-host-wasmi`. |
 | `cult fix <file>` | Remove eligible unused declarations in place and recheck before saving. |
 
 The build uses `git describe` with the nearest reachable stable `vMAJOR.MINOR.PATCH`
@@ -448,13 +440,14 @@ unused capture blocks edits; `cult fix` never rewrites a capture list.
 | [lexer](src/lexer.rs) | Recognize tokens and record their positions. |
 | [parser](src/parser.rs) | Build the statement and expression tree and check signed literal bounds. |
 | [types](src/types.rs) | Define types, literals, function signatures and operator rules. |
-| [host](src/host.rs) | Define the versioned Cult signatures and effects independently of either adapter. |
+| [host](src/host.rs) | Define the versioned Cult signatures and effects independently of the runtime. |
 | [analysis](src/analysis.rs) | Resolve names, check types, effects and usage, and produce typed stack operations. |
 | [eval](src/eval.rs) | Evaluate global initializers with bounded work and call depth. |
 | [codegen](src/codegen.rs) | Encode the Wasm binary sections and instructions directly in Rust. |
 | [fix](src/fix.rs) | Apply safe declaration deletions using their original spans. |
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
-| [launcher](src/launcher.rs) | Launch or bundle the selected adapter with compiled Wasm. |
+| [launcher](src/launcher.rs) | Run or bundle compiled Wasm with the sibling executable. |
+| [wasmi_adapter](src/wasmi_adapter.rs) | Validate, link and run a module in the companion or an embedding host. |
 
 Effects are checked statically and erased from Wasm signatures.
 The encoder emits `call` for direct calls and typed `call_indirect` for
@@ -464,31 +457,11 @@ private functions take the captures first. Returning or selecting a closure
 uses Wasm multi-value results. No linear memory, heap, GC or linked runtime
 is needed. The encoder preserves parameter
 order and groups each function's remaining locals by Wasm type. It uses
-native arithmetic and signed ordering, and emits `if` blocks with a result type. The
-[Node adapter](examples/run.mjs) and [Wasmi adapter](src/wasmi_adapter.rs)
-implement the [host ABI](SPEC.md#webassembly-host-abi) and call `start`.
-An embedding host can pass synchronous `cult_graphics_v1` methods as the
-third argument to Node's `runCult` or supply a `Graphics` implementation
-to the Wasmi adapter's `run`.
-Node prints `int32` as a signed `Number`, `int64` as a full decimal `BigInt`
-via `toString()`, and `bool` as `false` or `true`.
-
-### Local startup sample
-
-Linux x86-64, AMD EPYC 9V74, Rust 1.101.0 release build, Node 24.24.0,
-Wasmi 2.0.6. Both launchers read the same 94-byte `hello.wasm` and print
-`12` to redirected stdout (`/dev/null`). After three warmups each, a local
-driver alternated 30 fresh processes per adapter, timing from before `fork`
-through `wait4` with a monotonic clock and recording each child's peak RSS.
-
-| Launcher | File size | Median wall time (range) | Median peak RSS |
-| --- | ---: | ---: | ---: |
-| `node host.mjs hello.wasm` | 3,833 B script + installed Node (129,068,136 B executable here) | 100.10 ms (85.81–252.34) | 38,728 KiB |
-| `cult-host-wasmi hello.wasm` | 2,823,568 B executable | 2.14 ms (1.46–8.53) | 2,380 KiB |
-
-These warm-cache measurements include process startup, loading, validation,
-execution and exit. They exclude the compiler and shared library file sizes.
-This tiny program says little about sustained execution speed or other machines.
+native arithmetic and signed ordering, and emits `if` blocks with a result type.
+The companion implements the [host ABI](SPEC.md#webassembly-host-abi) and
+calls `start` once. It prints signed integers in full decimal precision and
+booleans as `false` or `true`. Embedders can supply a `Graphics` implementation
+to the Wasmi adapter's `run` function.
 
 ## Tests
 
@@ -506,10 +479,11 @@ CLI routing and truncated inputs.
 
 Run `cargo test --test cli` for [end-to-end tests](tests/cli.rs) of diagnostics,
 file preservation, fixes, deterministic output and module size. The
-[test adapter](tests/host.mjs) uses Node's standard WebAssembly engine to validate
-modules, inspect imports and exports, verify silent instantiation and compare two calls to `start`.
+[ABI tests](tests/hosts/abi.rs) inspect sections, imports and exports in binary
+order, instantiate modules silently in Wasmi, exercise typed callbacks and
+compare repeated calls to `start` with the standalone host's output.
 The [adapter tests](tests/hosts/mod.rs) cover real execution, portable bytes,
-relocation, failures and incompatible modules. Only integration tests require Node.
+relocation, failures and incompatible modules.
 
 ## Later
 

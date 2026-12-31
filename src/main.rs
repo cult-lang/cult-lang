@@ -12,7 +12,6 @@ mod types;
 
 use analysis::Program;
 use diagnostic::Diagnostic;
-use launcher::Host;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -28,8 +27,8 @@ fn check(source: &str) -> Result<Program, Vec<Diagnostic>> {
 
 enum Command {
     Check,
-    Run(Host),
-    Bundle(Host, PathBuf),
+    Run,
+    Bundle(PathBuf),
     Fix,
     Build(PathBuf),
 }
@@ -49,16 +48,15 @@ fn arguments(args: &[OsString]) -> Result<(&Path, Command), &'static str> {
         ("build", []) => Command::Build(input.with_extension("wasm")),
         ("build", [flag, output]) if flag == "-o" => Command::Build(output.into()),
         (action @ ("run" | "bundle"), mut rest) => {
-            let mut host = None;
+            let mut host_specified = false;
             let mut output = None;
             while let [flag, value, tail @ ..] = rest {
                 match flag.to_str() {
-                    Some("--host") if host.is_none() => {
-                        host = Some(match value.to_str() {
-                            Some("node") => Host::Node,
-                            Some("wasmi") => Host::Wasmi,
-                            _ => return Err("invalid host; expected `node` or `wasmi`"),
-                        });
+                    Some("--host") if !host_specified => {
+                        if value != "wasmi" {
+                            return Err("invalid host; expected `wasmi`");
+                        }
+                        host_specified = true;
                     }
                     Some("-o") if action == "bundle" && output.is_none() => {
                         if value.is_empty() || value == "--host" || value == "-o" {
@@ -73,14 +71,10 @@ fn arguments(args: &[OsString]) -> Result<(&Path, Command), &'static str> {
             if !rest.is_empty() {
                 return Err("unexpected option or missing option value");
             }
-            let host = host.unwrap_or(Host::Node);
             if action == "bundle" {
-                Command::Bundle(
-                    host,
-                    output.unwrap_or_else(|| input.with_extension("bundle")),
-                )
+                Command::Bundle(output.unwrap_or_else(|| input.with_extension("bundle")))
             } else {
-                Command::Run(host)
+                Command::Run
             }
         }
         _ => return Err("invalid command or options"),
@@ -94,25 +88,24 @@ Cult compiles a single source file to WebAssembly.
 
 Usage: cult <command> [arguments]
 
-  check <file>                         Check without writing files.
-  fix <file>                           Remove unused declarations in place.
-  build <file> [-o path]               Write a WebAssembly module.
-  run <file> [--host name]             Compile and run the program.
-  bundle <file> [--host name] [-o dir] Package app.wasm with a launcher.
-  version                              Print the build version (e.g. v0.1.0).
-  --version                            Use the legacy format (e.g. cult 0.1.0).
-  help                                 Show this help.
+  check <file>                          Check without writing files.
+  fix <file>                            Remove unused declarations in place.
+  build <file> [-o path]                Write a WebAssembly module.
+  run <file> [--host wasmi]             Compile and run the program.
+  bundle <file> [--host wasmi] [-o dir] Package app.wasm with cult-host-wasmi.
+  version                               Print the build version (e.g. v0.1.0).
+  --version                             Use the legacy format (e.g. cult 0.1.0).
+  help                                  Show this help.
 
 Options:
   -o path             Choose the output file (build) or a new directory (bundle).
                       By default, hello.cult becomes hello.wasm or hello.bundle.
-  --host node|wasmi   Use Node.js (default) or the cult-host-wasmi executable
-                      installed beside cult.
+  --host wasmi        Optional. Run and bundle use cult-host-wasmi beside cult.
 
 Examples:
   cult check examples/hello.cult
   cult build examples/hello.cult -o hello.wasm
-  cult run examples/hello.cult --host wasmi
+  cult run examples/hello.cult
   cult bundle examples/hello.cult -o hello.bundle";
 
 fn main() -> ExitCode {
@@ -137,8 +130,8 @@ fn main() -> ExitCode {
 usage: cult check <file>
        cult fix <file>
        cult build <file> [-o path]
-       cult run <file> [--host node|wasmi]
-       cult bundle <file> [--host node|wasmi] [-o dir]
+       cult run <file> [--host wasmi]
+       cult bundle <file> [--host wasmi] [-o dir]
        cult version
        cult --version
        cult help"
@@ -168,9 +161,9 @@ fn run(input: &Path, command: Command) -> io::Result<ExitCode> {
     match check(&source) {
         Ok(program) => match command {
             Command::Check | Command::Fix => {}
-            Command::Run(host) => host.run(&codegen::emit(&program))?,
-            Command::Bundle(host, dir) => {
-                host.bundle(&dir, &codegen::emit(&program))
+            Command::Run => launcher::run(&codegen::emit(&program))?,
+            Command::Bundle(dir) => {
+                launcher::bundle(&dir, &codegen::emit(&program))
                     .map_err(|e| path_error(&dir, e))?;
             }
             Command::Build(output) => {
@@ -242,13 +235,10 @@ mod tests {
             command
         };
         assert!(matches!(route(&["check", "dir/a.b.cult"]), Command::Check));
-        assert!(matches!(
-            route(&["run", "dir/a.b.cult"]),
-            Command::Run(Host::Node)
-        ));
+        assert!(matches!(route(&["run", "dir/a.b.cult"]), Command::Run));
         assert!(
             matches!(route(&["bundle", "dir/a.b.cult", "--host", "wasmi"]),
-            Command::Bundle(Host::Wasmi, path) if path == Path::new("dir/a.b.bundle"))
+            Command::Bundle(path) if path == Path::new("dir/a.b.bundle"))
         );
         assert!(matches!(route(&["fix", "dir/a.b.cult"]), Command::Fix));
         assert!(matches!(route(&["build", "dir/a.b.cult"]),
