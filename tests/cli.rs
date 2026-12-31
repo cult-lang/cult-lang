@@ -4,6 +4,15 @@ use std::process::{self, Command};
 
 mod hosts;
 
+#[test]
+fn version_reports_the_package_version_and_takes_no_arguments() {
+    hosts::assert_output(
+        Command::new(env!("CARGO_BIN_EXE_cult")).arg("--version"),
+        concat!("cult ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
+    );
+    Case::new("").cult(&["--version", "main.cult"], 2);
+}
+
 struct Case(PathBuf);
 
 impl Case {
