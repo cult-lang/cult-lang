@@ -146,10 +146,13 @@ mod tests {
 
     #[test]
     fn effect_names_are_contextual() {
-        let tokens = lex("effects(console)").unwrap();
+        let tokens = lex("effects(console, graphics) cult_graphics_v1.fill_rect").unwrap();
         assert_eq!(tokens[0].kind, Name("effects"));
         assert_eq!(tokens[2].kind, Name("console"));
         assert_eq!(tokens[2].span, Span { start: 8, end: 15 });
+        assert_eq!(tokens[4].kind, Name("graphics"));
+        assert_eq!(tokens[6].kind, Name("cult_graphics_v1"));
+        assert_eq!(tokens[8].kind, Name("fill_rect"));
     }
 
     #[test]

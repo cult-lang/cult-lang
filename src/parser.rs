@@ -226,19 +226,20 @@ impl<'a> Parser<'_, 'a> {
         }
         self.advance();
         self.expect('(')?;
-        let mut effects = Effects::Empty;
+        let mut effects = Effects::EMPTY;
         self.list(|p| {
-            let token = p.peek();
-            match token.kind {
-                Kind::Name("console") => (),
+            let effect = match p.peek().kind {
+                Kind::Name("console") => Effects::CONSOLE,
+                Kind::Name("graphics") => Effects::GRAPHICS,
                 Kind::Name(other) => return Err(p.error(Error::UnknownEffect(other.into()))),
                 _ => return Err(p.error(Error::ExpectedEffect)),
-            }
-            if effects == Effects::Console {
-                return Err(p.error(Error::DuplicateEffect));
+            };
+            let combined = effects.union(effect);
+            if combined == effects {
+                return Err(p.error(Error::DuplicateEffect(effect.names())));
             }
             p.advance();
-            effects = Effects::Console;
+            effects = combined;
             Ok(())
         })?;
         Ok((ty, effects))
@@ -704,7 +705,7 @@ mod tests {
         assert_eq!(params[0].ty, Type::Bool);
         assert_eq!(params[1].ty, Type::Int64);
         assert_eq!(*result, Some(Type::Int32));
-        assert_eq!(*effects, Effects::Empty);
+        assert_eq!(*effects, Effects::EMPTY);
         assert_eq!(&source[span.start..span.end], source.trim());
     }
 
@@ -951,8 +952,18 @@ mod tests {
             ),
             (
                 "const f:func()->unit effects(console,console)=x;",
-                Error::DuplicateEffect,
+                Error::DuplicateEffect("console"),
                 "console",
+            ),
+            (
+                "expose func start()->unit effects(graphics,console,graphics){}",
+                Error::DuplicateEffect("graphics"),
+                "graphics",
+            ),
+            (
+                "func f()->unit effects(graphics,Graphics){}",
+                Error::UnknownEffect("Graphics".into()),
+                "Graphics",
             ),
             (
                 "expose func start()->unit effects(console,){}",
@@ -963,7 +974,7 @@ mod tests {
             let d = parse(&lex(source).unwrap()).unwrap_err();
             assert_eq!(d.error, error, "{source}");
             assert_eq!(&source[d.span.start..d.span.end], token);
-            if error == Error::DuplicateEffect {
+            if matches!(error, Error::DuplicateEffect(_)) {
                 assert_eq!(d.span.start, source.rfind(token).unwrap());
             }
         }
@@ -1206,7 +1217,7 @@ mod tests {
                 name,
                 body: FunctionBody::Value(Type::Bool, body),
                 span,
-                effects: Effects::Empty,
+                effects: Effects::EMPTY,
                 exposed: false,
             },
             start,

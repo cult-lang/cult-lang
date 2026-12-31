@@ -2,35 +2,11 @@
 use std::env;
 use std::error::Error;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::process::ExitCode;
-use wasmi::{Config, Engine, Linker, Module, Store};
 
-const CONSOLE: &str = "cult_console_v1";
-
-fn output<T: std::fmt::Display>(value: T) -> Result<(), wasmi::Error> {
-    writeln!(io::stdout().lock(), "{value}").map_err(|e| wasmi::Error::new(e.to_string()))
-}
-
-fn run(bytes: &[u8]) -> Result<(), Box<dyn Error>> {
-    // Reject automatic startup during validation, before instantiation.
-    let engine = Engine::new(Config::default().allow_start_fn(false));
-    let module = Module::new(&engine, bytes)?;
-    let mut store = Store::new(&engine, ());
-    let mut linker = Linker::new(&engine);
-    linker.func_wrap(CONSOLE, "whisper_int32", output::<i32>)?;
-    linker.func_wrap(CONSOLE, "whisper_int64", output::<i64>)?;
-    linker.func_wrap(CONSOLE, "whisper_bool", |n: i32| match n {
-        0 | 1 => output(n == 1),
-        _ => Err(wasmi::Error::new("expected bool encoded as 0 or 1")),
-    })?;
-    let instance = linker.instantiate_and_start(&mut store, &module)?;
-    let start = instance
-        .get_typed_func::<(), ()>(&store, "start")
-        .map_err(|e| format!("expected exported start: () -> (): {e}"))?;
-    start.call(&mut store, ())?;
-    Ok(())
-}
+#[path = "../wasmi_adapter.rs"]
+mod adapter;
 
 fn load() -> Result<Vec<u8>, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
@@ -48,7 +24,7 @@ fn load() -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 fn main() -> ExitCode {
-    match load().and_then(|bytes| run(&bytes)) {
+    match load().and_then(|bytes| adapter::run(&bytes, &mut io::stdout().lock(), None)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("Cult Wasmi host: {e}");
