@@ -1,11 +1,18 @@
 # Releasing Cult
 
 **Prepared only.** The public tap still needs to be created and the first
-release published. Keep `cult-lang/cult-lang` private. All pull requests
-targeting `master` and pushes to `master` run [the workflow](.github/workflows/release.yml)
-through Homebrew testing and leave artifacts in private Actions storage.
-Other branch pushes skip the matrix. Only a new `vMAJOR.MINOR.PATCH` tag
-matching Cargo's version in the private repository can publish.
+release published. Keep `cult-lang/cult-lang` private. Pull requests targeting
+`master` and pushes to `master` run [native builds and Rust checks](.github/workflows/release.yml)
+on all five targets, plus Python tests once on Linux. These runs skip packaging,
+artifact uploads, Homebrew and publication. Other branch pushes skip the matrix.
+
+Pushing a new stable `vMAJOR.MINOR.PATCH` tag runs the same checks. Before
+packaging, each runner verifies that the tag matches `[package].version` in
+`Cargo.toml` exactly. Native builds fetch full history and tags. In each
+extracted archive and Homebrew installation, `cult version` must print the
+exact tag and `cult --version` must print `cult MAJOR.MINOR.PATCH`. Only the
+private repository's `publish` job can publish, through the protected
+`tap-release` environment.
 
 ## One-time setup
 
@@ -126,19 +133,26 @@ have no developer signing or notarization step.
 
 ## Local checks
 
-With stable Rust (including the library copyright report and licenses),
-Node.js and Python 3.12+, from the source root:
+With stable Rust, Git, Node.js and Python 3.12+, from the source root:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
+cargo test --locked --no-default-features
 cargo build --locked --release --bins --target-dir target
-python3 scripts/release.py package "$(rustc -vV | sed -n 's/^host: //p')"
 python3 -m unittest discover -s scripts -v
 ```
 
+The Python tests use a disposable Git repository, temporary archives and a
+simulated GitHub API. To smoke test a release locally, build at the matching
+tag in a clean checkout with Rust's library copyright report and licenses
+installed, then run:
+
+```sh
+python3 scripts/release.py package "$(rustc -vV | sed -n 's/^host: //p')"
+```
+
 Packaging runs `examples/hello.cult` from the extracted binaries. To regenerate
-the formula locally, unpack all five `archive-*` Actions artifacts into
-`target/dist/` and run `python3 scripts/release.py prepare`. The Python tests
-use temporary archives and a simulated GitHub API.
+the formula locally, unpack all five `archive-*` artifacts from the same tag
+run into `target/dist/` and run `python3 scripts/release.py prepare`.

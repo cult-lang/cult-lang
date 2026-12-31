@@ -5,12 +5,61 @@ use std::process::{self, Command};
 mod hosts;
 
 #[test]
-fn version_reports_the_package_version_and_takes_no_arguments() {
-    hosts::assert_output(
-        Command::new(env!("CARGO_BIN_EXE_cult")).arg("--version"),
-        concat!("cult ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
-    );
-    Case::new("").cult(&["--version", "main.cult"], 2);
+fn version_is_built_in_and_legacy_output_matches() {
+    let version = env!("CULT_VERSION");
+    for (arg, expected) in [
+        ("version", format!("{version}\n")),
+        (
+            "--version",
+            format!("cult {}\n", version.strip_prefix('v').unwrap()),
+        ),
+    ] {
+        hosts::assert_output(
+            Command::new(env!("CARGO_BIN_EXE_cult"))
+                .env("PATH", "")
+                .arg(arg),
+            expected.as_bytes(),
+        );
+    }
+}
+
+#[test]
+fn help_lists_commands_and_usage_errors_stay_on_stderr() {
+    let out = Command::new(env!("CARGO_BIN_EXE_cult"))
+        .arg("help")
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty());
+    let help = String::from_utf8(out.stdout).unwrap();
+    for text in [
+        "check <file>",
+        "fix <file>",
+        "build <file>",
+        "run <file>",
+        "bundle <file>",
+        "version",
+        "--version",
+        "help",
+        "--host node|wasmi",
+        "-o path",
+        "hello.wasm",
+        "hello.bundle",
+        "cult run examples/hello.cult --host wasmi",
+    ] {
+        assert!(help.contains(text), "{text}");
+    }
+    let case = Case::new("");
+    for args in [
+        &[][..],
+        &["--help"],
+        &["help", "check"],
+        &["version", "--help"],
+        &["--version", "main.cult"],
+        &["run", "main.cult", "--host", "other"],
+    ] {
+        let err = case.cult(args, 2);
+        assert!(err.starts_with("cult: ") && err.contains("usage:") && err.contains("cult help"));
+    }
 }
 
 struct Case(PathBuf);
