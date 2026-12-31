@@ -191,6 +191,36 @@ evaluation order and WebAssembly host interface.
 
 ## Try it
 
+### Homebrew (prepared, awaiting first publication)
+
+After the [first release](RELEASING.md), install on macOS or Linux
+(x86_64 or ARM64). Current Homebrew requires trust for third-party formulae:
+
+```sh
+brew tap cult-lang/cult
+brew trust --formula cult-lang/cult/cult
+brew install cult
+cult --version
+brew test cult
+```
+
+Alternatively, `brew install cult-lang/cult/cult` trusts just this formula.
+Homebrew installs `cult` and `cult-host-wasmi` together on all four platforms.
+On Linux and Apple Silicon, it also installs Node.js for the default `cult run` host.
+
+**Intel Macs:** `cult check`, `cult build` and `cult run file.cult --host wasmi`
+work without Node.js. For the default `cult run file.cult`, install the
+[official Node.js 24 macOS x64 binary](https://nodejs.org/en/download)
+separately and check that `node --version` works in your shell.
+
+Third-party notices are installed at
+`$(brew --prefix cult)/share/cult/THIRD-PARTY-NOTICES.html`.
+For direct downloads, including Windows
+x86_64, see [binary archives and verification](RELEASING.md#binary-archives).
+Until publication, use the source build below.
+
+### Build from source
+
 Use stable Rust (edition 2024, Rust 1.88 or newer). The default Cargo build
 produces `cult` and `cult-host-wasmi` together. Node.js is required for
 the default host and integration tests. The native adapter embeds the
@@ -260,6 +290,7 @@ true
 
 | Command | Effect |
 | --- | --- |
+| `cult --version` | Print the compiler package version. |
 | `cult check <file>` | Check the source without writing any files. |
 | `cult build <file> [-o path]` | Check and emit a binary. The default path replaces the source extension with `.wasm`. |
 | `cult run <file> [--host node\|wasmi]` | Run in memory; defaults to Node. |
