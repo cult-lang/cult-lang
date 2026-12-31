@@ -194,6 +194,12 @@ Specify and test each step independently:
 7. **Dispatch clicks and show a native alert.** Route a user click to the typed `on_click` export. Handle `alert` through Chromium's native dialog machinery in the browser process. Preserve user activation, the document's origin and the renderer sandbox across the process boundary.
 8. **Test the full Chromium build.** Serve the demo over HTTPS and verify the color, button and native alert end to end. No HTML or JavaScript may be served or executed for the Wasm page. Test malformed modules, invalid imports, traps, resource limits and compatibility with normal navigation, including with the flag off.
 
+### Future UI library color type
+
+This design is unimplemented and the syntax is tentative. The UI library should define `Color` as a distinct nominal typed relic, with no new compiler primitive. Pack unpremultiplied RGBA into 32 bits, 8 bits per channel. Require explicit construction, validate each channel against `0..255` and disallow implicit numeric conversions and arithmetic on colors.
+
+The initial low-level drawing ABI can specify a 32-bit `0xRRGGBBAA` value. The host would translate it to native Skia ARGB without parsing CSS strings. The minimal canvas drawing proof of concept can keep using raw `int32` until the language supports the library type.
+
 ### Optional standalone host experiment
 
 A separate Rust host could embed Wasmtime and use a native UI toolkit without HTML or JavaScript. This experiment is optional and independent of the Chromium fork. It can explore isolation and host capabilities without taking on full web compatibility.
