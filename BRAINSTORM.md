@@ -100,7 +100,8 @@ For every milestone, update the specification, add unit tests for each affected 
 5. **Typed effects (implemented).** Require explicit effect declarations and reject undeclared effects through chains of calls. See [effects.cult](examples/effects.cult), which prints `42` in 161 bytes of Wasm.
 6. **Explicit Wasm exports (implemented).** Every program must explicitly expose its entry, for example `expose func start() -> unit effects() {}`. Browser, server and CLI hosts instantiate the module and call `start` explicitly. There is no automatic Wasm start section. Hosts can call other exposed functions such as `on_click` independently. Each export is a usage root. Only scalar values cross this boundary; `unit` means no result. See [exports.cult](examples/exports.cult).
    - **Source modules (future).** Reserve `import` and `export` for Cult modules. Only `expose` grants host access. Plain functions stay private. WASI support is also deferred.
-7. **Explicit typed host imports (implemented).** Bind each host function with `require func`. Check the versioned target, exact signature, effects and usage. `whisper` is an ordinary local name. Only the three scalar console outputs are available. [Run or bundle](README.md#running-and-bundling) with Node (default) or the native Wasmi interpreter. Browser packaging remains future work.
+7. **Explicit typed host imports (implemented).** Bind each host function with `require func`. Check the versioned target, exact signature, effects and usage. `whisper` is an ordinary local name. [Run or bundle](README.md#running-and-bundling) with Node (default) or the native Wasmi interpreter. Browser packaging remains future work.
+   - **First surface ABI (implemented).** `cult_graphics_v1` supports `clear`, `fill_rect`, `get_width` and `get_height` through explicit [host bindings](SPEC.md#webassembly-host-abi). Tests supply recording callbacks; CLI hosts remain console-only. Rendering and a nominal UI library `Color` type are future work.
 8. **Linear memory and typed pointers.** Start with read-only static data in Wasm linear memory. Specify its layout, pointer types and bounds before adding general allocation.
 9. **UTF-8 string literals.** Represent a literal by a pointer and byte length. Test empty strings and multibyte characters across the host boundary.
 10. **Minimal browser bindings.** Declare just the operations to set a background color, create a button and show an alert. Test each binding against a mock host.
@@ -117,7 +118,7 @@ func add(a: int32, b: int32) -> int32 effects() { a + b }
 expose func start() -> unit effects(console) { whisper(add(int32(10), int32(20))); }
 ```
 
-`effects()` means pure. `console` is the sole effect and the required function above declares it. The caller must cover the callee's declared effects, including for `invoke` and in either branch of an `if`. Each closure uses its own declaration. An unused effect is allowed. Constructing a console relic is pure; invoking it requires `console`. These checks leave Wasm signatures unchanged.
+`effects()` means pure. A function may declare `console`, `graphics` or both. The caller must cover the callee's declared effects, including for `invoke` and in either branch of an `if`. Each closure uses its own declaration. An unused effect is allowed. Constructing a console relic is pure; invoking it requires `console`. These checks leave Wasm signatures unchanged.
 
 An effect describes what a computation may do. A declaration alone grants no host permission: the host still decides which capabilities to supply.
 

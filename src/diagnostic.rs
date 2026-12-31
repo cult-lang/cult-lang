@@ -1,5 +1,5 @@
 use crate::source::Span;
-use crate::types::Type;
+use crate::types::{Effects, Type};
 use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,8 +77,8 @@ pub enum Error {
     MissingEffects,
     UnknownEffect(String),
     ExpectedEffect,
-    DuplicateEffect,
-    UndeclaredEffect,
+    DuplicateEffect(&'static str),
+    UndeclaredEffect(Effects),
     UnusedEffectfulLocal(String),
     UnusedEffectfulFunction(String),
     StartReference,
@@ -383,27 +383,32 @@ impl Diagnostic {
             Error::MissingEffects => (
                 "E0051",
                 "missing effect declaration".into(),
-                "write `effects()` or `effects(console)` after each function result type",
+                "write `effects()` or list the allowed effects, e.g. `effects(console, graphics)`, after the result type",
             ),
             Error::UnknownEffect(name) => (
                 "E0052",
                 format!("unknown effect `{name}`"),
-                "the only supported effect is `console`",
+                "supported effects are `console` and `graphics`",
             ),
             Error::ExpectedEffect => (
                 "E0052",
                 "expected an effect name".into(),
-                "the only supported effect is `console`",
+                "supported effects are `console` and `graphics`",
             ),
-            Error::DuplicateEffect => (
+            Error::DuplicateEffect(name) => (
                 "E0053",
-                "duplicate effect `console`".into(),
+                format!("duplicate effect `{name}`"),
                 "list each effect only once",
             ),
-            Error::UndeclaredEffect => (
+            Error::UndeclaredEffect(missing) => (
                 "E0054",
-                "operation requires undeclared effect `console`".into(),
-                "declare `effects(console)` on the enclosing function or closure",
+                match *missing {
+                    Effects::CONSOLE | Effects::GRAPHICS => {
+                        format!("operation requires undeclared effect `{}`", missing.names())
+                    }
+                    _ => "operation requires undeclared effects `console` and `graphics`".into(),
+                },
+                "add the missing effects to the enclosing function or closure",
             ),
             Error::UnusedEffectfulLocal(name) => (
                 "E0001",
@@ -582,7 +587,7 @@ impl Diagnostic {
             Error::GlobalEffect => (
                 "E0043",
                 "global initializer must be a pure expression".into(),
-                "only call value functions with `effects()`; move console operations into a function with `effects(console)`",
+                "only call value functions with `effects()`; move effectful calls into a function declaring those effects",
             ),
             Error::GlobalLimit => (
                 "E0044",
@@ -603,6 +608,35 @@ impl Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effect_diagnostics_name_the_duplicate_or_missing_effects() {
+        for (effects, message) in [
+            (
+                "graphics,console,graphics",
+                "E0053]: duplicate effect `graphics`",
+            ),
+            (
+                "console",
+                "E0054]: operation requires undeclared effect `graphics`",
+            ),
+            (
+                "graphics",
+                "E0054]: operation requires undeclared effect `console`",
+            ),
+            (
+                "",
+                "E0054]: operation requires undeclared effects `console` and `graphics`",
+            ),
+        ] {
+            let source = format!(
+                "func f()->unit effects(graphics,console){{}}
+                expose func start()->unit effects({effects}){{f();}}"
+            );
+            let d = &crate::check(&source).unwrap_err()[0];
+            assert!(d.render(Path::new("test.cult"), &source).contains(message));
+        }
+    }
 
     #[test]
     fn higher_order_argument_diagnostic_names_the_source_signatures() {
@@ -723,8 +757,8 @@ mod tests {
             (MissingEffects, "E0051"),
             (UnknownEffect("x".into()), "E0052"),
             (ExpectedEffect, "E0052"),
-            (DuplicateEffect, "E0053"),
-            (UndeclaredEffect, "E0054"),
+            (DuplicateEffect("graphics"), "E0053"),
+            (UndeclaredEffect(Effects::GRAPHICS), "E0054"),
             (UnusedEffectfulLocal("x".into()), "E0001"),
             (UnusedEffectfulFunction("x".into()), "E0021"),
             (StartReference, "E0025"),

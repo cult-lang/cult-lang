@@ -3,6 +3,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+mod graphics;
+
 const CULT: &str = env!("CARGO_BIN_EXE_cult");
 const WASMI: &str = env!("CARGO_BIN_EXE_cult-host-wasmi");
 pub(super) const HOSTS: &[&str] = if cfg!(feature = "wasmi-host") {
