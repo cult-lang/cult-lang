@@ -509,4 +509,4 @@ programs, a `Result`-like sum type
 with explicit propagation could carry typed failures without repeated Go-style
 `if err != nil` checks. Error values and propagation syntax remain unimplemented.
 
-thee end
+the end
