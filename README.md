@@ -205,8 +205,15 @@ brew test cult
 ```
 
 Alternatively, `brew install cult-lang/cult/cult` trusts just this formula.
-Homebrew installs Node.js for the default `cult run` and places
-`cult-host-wasmi` beside `cult`. Third-party notices are installed at
+Homebrew installs `cult` and `cult-host-wasmi` together on all four platforms.
+On Linux and Apple Silicon, it also installs Node.js for the default `cult run` host.
+
+**Intel Macs:** `cult check`, `cult build` and `cult run file.cult --host wasmi`
+work without Node.js. For the default `cult run file.cult`, install the
+[official Node.js 24 macOS x64 binary](https://nodejs.org/en/download)
+separately and check that `node --version` works in your shell.
+
+Third-party notices are installed at
 `$(brew --prefix cult)/share/cult/THIRD-PARTY-NOTICES.html`.
 For direct downloads, including Windows
 x86_64, see [binary archives and verification](RELEASING.md#binary-archives).

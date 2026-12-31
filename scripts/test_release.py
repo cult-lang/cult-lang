@@ -94,7 +94,7 @@ class Distribution(unittest.TestCase):
         )
         ruby = (self.dist / "cult.rb").read_text()
         self.assertIn('version "1.10.0"', ruby)
-        self.assertIn('depends_on "node"', ruby)
+        self.assertEqual(ruby.count('depends_on "node"'), 3)
         self.assertIn('bin.install "cult", "cult-host-wasmi"', ruby)
         self.assertIn(f'pkgshare.install "{notices.NAME}"', ruby)
         self.assertIn(f'assert_path_exists pkgshare/"{notices.NAME}"', ruby)
@@ -105,9 +105,21 @@ class Distribution(unittest.TestCase):
             for cpu, arch in [("arm", "aarch64"), ("intel", "x86_64")]:
                 name = f"cult-1.10.0-{arch}-{platform}.tar.gz"
                 url = f"https://github.com/cult-lang/homebrew-cult/releases/download/v1.10.0/{name}"
-                self.assertIn(
-                    f'on_{cpu} do\n      url "{url}"\n      sha256 "{self.hashes[name]}"', block
-                )
+                route = block.split(f"on_{cpu} do\n")[1].split("\n    end")[0]
+                self.assertIn(f'url "{url}"\n      sha256 "{self.hashes[name]}"', route)
+                self.assertEqual('depends_on "node"' in route, (os, cpu) != ("macos", "intel"))
+
+    def test_intel_mac_node_caveat_and_host_tests(self):
+        ruby = (self.dist / "cult.rb").read_text()
+        intel_mac = "OS.mac? && Hardware::CPU.intel?"
+        caveats, tests = ruby.split("  def caveats\n")[1].split("  test do\n")
+        self.assertIn(f"return unless {intel_mac}", caveats)
+        self.assertIn("https://nodejs.org/en/download", caveats)
+        self.assertIn("cult run file.cult --host wasmi", caveats)
+        common, with_node = tests.split(f"unless {intel_mac}\n")
+        self.assertIn("cult-host-wasmi hello.wasm", common)
+        self.assertIn("cult run hello.cult --host wasmi", common)
+        self.assertIn('cult run hello.cult"', with_node)
 
     def test_archives_contain_only_the_executable_pair_and_notices(self):
         for target in release.TARGETS:
