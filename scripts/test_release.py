@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -78,15 +79,25 @@ class Distribution(unittest.TestCase):
         (self.dist / "SHA256SUMS").write_bytes(sums)
         (self.dist / "cult.rb").write_bytes(ruby)
 
-    def test_tag_must_match_cargo_exactly(self):
-        version = release.cargo_version()
-        self.assertEqual(release.cargo_version(f"v{version}"), version)
-        for tag in [version, "v" + version + "-rc.1", "v" + version + "\n", "v99.0.0"]:
-            with self.assertRaises(ValueError):
-                release.cargo_version(tag)
-        for version in ["01.0.0", "1.0", "1.2.3+git", "1.0.0-rc.1"]:
-            with self.assertRaises(ValueError):
-                release.version_key(version)
+    @patch("publish.publish")
+    @patch("release.subprocess.check_output")
+    def test_publish_requires_stable_tag_push_at_head(self, tags, publish_dist):
+        push = dict(GITHUB_EVENT_NAME="push", GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v0.1.1",
+                    GITHUB_REF="refs/tags/v0.1.1", CULT_TAP_TOKEN="test")
+        tags.return_value = "v0.1.1\n"
+        for env in [dict(CULT_TAP_TOKEN="test"), dict(push, GITHUB_EVENT_NAME="pull_request"),
+                    dict(push, GITHUB_REF_TYPE="branch"), dict(push, GITHUB_REF="refs/tags/v0.1.0")]:
+            with patch.dict(os.environ, env, clear=True), self.assertRaises(ValueError):
+                publish.main()
+        for tag in ["", "0.1.1", "v01.0.0", "v1.0", "v1.2.3+git", "v1.0.0-rc.1", "v1.2.3\n"]:
+            tags.return_value = tag + "\n"
+            env = dict(push, GITHUB_REF_NAME=tag, GITHUB_REF=f"refs/tags/{tag}")
+            with patch.dict(os.environ, env, clear=True), self.assertRaises(ValueError):
+                publish.main()
+        tags.return_value = "v0.1.0\n"
+        with patch.dict(os.environ, push, clear=True), self.assertRaises(ValueError):
+            publish.main()
+        publish_dist.assert_not_called()
 
     @patch("release.subprocess.run")
     def test_archive_requires_exact_version_and_legacy_output(self, run):

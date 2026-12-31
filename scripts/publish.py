@@ -6,7 +6,7 @@ import json
 import os
 import re
 
-from release import DIST, TAP, cargo_version, sha256, verify, version_key
+from release import DIST, TAP, release_version, sha256, verify, version_key
 
 FORMULA = "/contents/Formula/cult.rb"
 
@@ -119,11 +119,13 @@ def publish(dist, version):
         )
 
 
-if __name__ == "__main__":
-    version = cargo_version(os.environ["GITHUB_REF_NAME"])
-    if os.environ["GITHUB_REF"] != f"refs/tags/v{version}":
-        raise ValueError("publishing requires a version tag")
+def main():
+    version = release_version(publishing=True)
     if not os.getenv("CULT_TAP_TOKEN"):
         raise ValueError("CULT_TAP_TOKEN is required in the tap-release environment")
     publish(DIST, version)
     print(f"Verified {TAP} release v{version} and Formula/cult.rb")
+
+
+if __name__ == "__main__":
+    main()

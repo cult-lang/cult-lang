@@ -9,7 +9,6 @@ import re
 import subprocess
 import tarfile
 import tempfile
-import tomllib
 import zipfile
 
 import notices
@@ -24,18 +23,29 @@ WINDOWS = "x86_64-pc-windows-msvc"
 TARGETS = (MAC_ARM, MAC_INTEL, LINUX_ARM, LINUX_INTEL, WINDOWS)
 
 
+STABLE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
+
+
 def version_key(version):
-    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", version):
+    if not STABLE.fullmatch(version):
         raise ValueError(f"expected a stable MAJOR.MINOR.PATCH version: {version}")
     return tuple(map(int, version.split(".")))
 
 
-def cargo_version(tag=None):
-    version = tomllib.loads(Path("Cargo.toml").read_text("utf-8"))["package"]["version"]
-    version_key(version)
-    if tag is not None and tag != f"v{version}":
-        raise ValueError(f"expected tag v{version}, got {tag}")
-    return version
+def release_version(*, publishing=False):
+    tags = subprocess.check_output(["git", "tag", "--points-at", "HEAD", "--list", "v*"],
+                                   text=True).splitlines()
+    stable = [tag for tag in tags if tag.startswith("v") and STABLE.fullmatch(tag[1:])]
+    if publishing or os.getenv("GITHUB_ACTIONS") or os.getenv("GITHUB_REF_TYPE"):
+        tag = os.getenv("GITHUB_REF_NAME", "")
+        if (os.getenv("GITHUB_EVENT_NAME") != "push" or os.getenv("GITHUB_REF_TYPE") != "tag"
+                or os.getenv("GITHUB_REF") != f"refs/tags/{tag}" or tag not in stable):
+            raise ValueError(f"expected a stable tag push pointing at HEAD, got {tag!r}")
+    else:
+        if len(stable) != 1:
+            raise ValueError(f"expected exactly one stable tag on HEAD, found {stable}")
+        tag = stable[0]
+    return tag[1:]
 
 
 def filename(version, target):
@@ -203,10 +213,7 @@ if __name__ == "__main__":
     commands.add_parser("package").add_argument("target", choices=TARGETS)
     commands.add_parser("prepare")
     args = parser.parse_args()
-    tag = os.environ["GITHUB_REF_NAME"] if os.getenv("GITHUB_REF_TYPE") == "tag" else None
-    if os.getenv("GITHUB_ACTIONS") and (os.getenv("GITHUB_EVENT_NAME") != "push" or tag is None):
-        raise ValueError("release packaging requires a tag push")
-    version = cargo_version(tag)
+    version = release_version()
     if args.command == "package":
         package(args.target, version)
     else:
