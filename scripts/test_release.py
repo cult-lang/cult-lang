@@ -45,7 +45,7 @@ class Distribution(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.dist = Path(temp.name)
+        self.dist = Path(temp.name).resolve()
         self.version = "1.10.0"
         self.hashes = {}
         # Small fixtures keep the archive and publisher tests independent of Rust.
@@ -98,6 +98,42 @@ class Distribution(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.smoke(self.dist, release.LINUX_INTEL, self.version)
 
+    @patch("release.subprocess.run")
+    def test_archive_smoke_uses_only_extracted_binaries(self, run):
+        bundle = self.dist / "hello.bundle"
+        bundle.mkdir()
+        (self.dist / "hello.wasm").write_bytes(b"module")
+        source = Path("examples/hello.cult").resolve()
+        for target in release.TARGETS:
+            cult, host = [self.dist / name for name in release.binaries(target)]
+            expected = [
+                ((cult, "version"), "v1.10.0\n"),
+                ((cult, "--version"), "cult 1.10.0\n"),
+                ((cult, "check", source), ""),
+                ((cult, "build", source, "-o", "hello.wasm"), ""),
+                ((host, "hello.wasm"), "12\n"),
+                ((cult, "run", source), "12\n"),
+                ((cult, "run", source, "--host", "wasmi"), "12\n"),
+                ((cult, "bundle", source, "-o", "hello.bundle"), ""),
+                ((bundle / host.name,), "12\n"),
+            ]
+            run.reset_mock()
+            run.side_effect = [subprocess.CompletedProcess(cmd, 0, stdout=out)
+                               for cmd, out in expected]
+            (bundle / "app.wasm").write_bytes(b"module")
+            release.smoke(self.dist, target, self.version)
+            self.assertEqual([call.args[0] for call in run.call_args_list],
+                             [cmd for cmd, _ in expected])
+            for call in run.call_args_list:
+                self.assertEqual(call.kwargs["env"]["PATH"], "")
+                self.assertTrue(call.kwargs["check"])
+
+        (bundle / "app.wasm").write_bytes(b"changed")
+        run.side_effect = [subprocess.CompletedProcess(cmd, 0, stdout=out)
+                           for cmd, out in expected]
+        with self.assertRaisesRegex(ValueError, "bundled Wasm"):
+            release.smoke(self.dist, target, self.version)
+
     def test_manifest_and_homebrew_routes(self):
         self.assertEqual(
             (self.dist / "SHA256SUMS").read_text().splitlines(),
@@ -107,7 +143,8 @@ class Distribution(unittest.TestCase):
         self.assertIn('version "1.10.0"', ruby)
         self.assertIn('assert_equal "v#{version}", shell_output("#{bin}/cult version").strip', ruby)
         self.assertIn('assert_equal "cult #{version}", shell_output("#{bin}/cult --version").strip', ruby)
-        self.assertEqual(ruby.count('depends_on "node"'), 3)
+        self.assertNotIn("depends_on", ruby)
+        self.assertNotIn("caveats", ruby)
         self.assertIn('bin.install "cult", "cult-host-wasmi"', ruby)
         self.assertIn(f'pkgshare.install "{notices.NAME}"', ruby)
         self.assertIn(f'assert_path_exists pkgshare/"{notices.NAME}"', ruby)
@@ -120,19 +157,18 @@ class Distribution(unittest.TestCase):
                 url = f"https://github.com/cult-lang/homebrew-cult/releases/download/v1.10.0/{name}"
                 route = block.split(f"on_{cpu} do\n")[1].split("\n    end")[0]
                 self.assertIn(f'url "{url}"\n      sha256 "{self.hashes[name]}"', route)
-                self.assertEqual('depends_on "node"' in route, (os, cpu) != ("macos", "intel"))
 
-    def test_intel_mac_node_caveat_and_host_tests(self):
+    def test_homebrew_tests_both_binaries_without_path_on_every_platform(self):
         ruby = (self.dist / "cult.rb").read_text()
-        intel_mac = "OS.mac? && Hardware::CPU.intel?"
-        caveats, tests = ruby.split("  def caveats\n")[1].split("  test do\n")
-        self.assertIn(f"return unless {intel_mac}", caveats)
-        self.assertIn("https://nodejs.org/en/download", caveats)
-        self.assertIn("cult run file.cult --host wasmi", caveats)
-        common, with_node = tests.split(f"unless {intel_mac}\n")
-        self.assertIn("cult-host-wasmi hello.wasm", common)
-        self.assertIn("cult run hello.cult --host wasmi", common)
-        self.assertIn('cult run hello.cult"', with_node)
+        tests = ruby.split("  test do\n")[1].split('ENV["PATH"] = ""')[1]
+        self.assertNotIn("OS.", tests)
+        self.assertNotIn("Hardware::CPU", tests)
+        self.assertIn("cult-host-wasmi hello.wasm", tests)
+        self.assertIn("cult run hello.cult --host wasmi", tests)
+        self.assertIn('cult run hello.cult"', tests)
+        self.assertIn('system bin/"cult", "bundle", "hello.cult"', tests)
+        self.assertIn("hello.bundle/app.wasm", tests)
+        self.assertIn("./hello.bundle/cult-host-wasmi", tests)
 
     def test_archives_contain_only_the_executable_pair_and_notices(self):
         for target in release.TARGETS:

@@ -450,9 +450,12 @@ one-based line and character column, highlighted source and help.
 - `cult build <file> [-o path]` checks before emitting Wasm. By default it
   replaces the input extension with `.wasm`. It refuses to overwrite the
   source. Failure preserves prior output.
-- `cult run <file> [--host node|wasmi]` pipes the same Wasm to one adapter.
-- `cult bundle <file> [--host node|wasmi] [-o dir]` creates a new directory
-  with `app.wasm` and one adapter. Both commands default to Node.
+- `cult run <file> [--host wasmi]` pipes the same Wasm to `cult-host-wasmi`
+  beside the compiler.
+- `cult bundle <file> [--host wasmi] [-o dir]` creates a new directory
+  with those bytes in `app.wasm` and a copy of the native companion.
+  Both commands accept only `wasmi` as an explicit host. Omitting the option
+  has the same effect. Neither command searches `PATH` for the companion.
 - `cult fix <file>` handles unused requirements (E0062), unused constants with pure initializers (E0001)
   and unused pure value functions (E0021). An unused initializer containing
   a direct or indirect call with a nonempty effect set blocks all edits, even in an
@@ -470,8 +473,9 @@ See the [CLI guide](README.md#try-it) for usage examples and exit codes.
 
 ## WebAssembly host ABI
 
-**Cult Host Interface v1** is shared by the [Node](examples/run.mjs) and
-[Wasmi](src/wasmi_adapter.rs) adapters. The version is part of the
+**Cult Host Interface v1** defines the portable contract for the
+[Wasmi adapter](src/wasmi_adapter.rs), the separately maintained browser
+extension and other embedding hosts. The version is part of the
 module name. The compiler emits a single function import for each distinct
 target in first declaration order, regardless of local alias or call order.
 An effect annotation alone adds no import. Only the following imports are
@@ -512,17 +516,17 @@ opaque red (`0xFF0000FF`) is `int32(-16776961)`. There is no color primitive
 or hexadecimal literal syntax.
 
 An embedding host must explicitly supply graphics callbacks. `cult check`,
-`build` and `bundle` accept these imports. Both CLI hosts, including bundled
-launchers, supply only console output. They reject a graphics import before
-`start`, even if only a different export uses it. They supply no default
+`build` and `bundle` accept these imports. The CLI companion supplies only
+console output, including when bundled. It rejects a graphics import before
+`start`, even if only a different export uses it. It supplies no default
 surface or dimensions.
 
 The export section lists exactly the `expose func` declarations in source order,
 each under its exact name. There is no Wasm start section. Instantiation runs
-no Cult code. The adapters reject automatic startup, incompatible imports
+no Cult code. Hosts must reject automatic startup, incompatible imports
 and a missing or mistyped entry before running guest code. By convention
 the host calls `start: () -> ()` explicitly and can invoke other
-exports such as `on_click` independently. The CLI adapters call only `start`,
+exports such as `on_click` independently. The CLI host calls only `start`,
 once. Each call executes the body afresh.
 Cult does not implement WASI or emit a WASI `_start` entry.
 

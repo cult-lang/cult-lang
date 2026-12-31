@@ -5,14 +5,8 @@ edition = "2024"
 publish = false
 default-run = "cult"
 
-[features]
-default = ["wasmi-host"]
-wasmi-host = ["dep:wasmi"]
-
 [dependencies]
-wasmi = { version = "=2.0.6", optional = true, default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
 
-[[bin]]
-name = "cult-host-wasmi"
-path = "src/bin/cult-host-wasmi.rs"
-required-features = ["wasmi-host"]
+[dev-dependencies]
+wasmparser = { version = "0.228", default-features = false }

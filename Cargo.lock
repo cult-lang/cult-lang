@@ -13,6 +13,7 @@ name = "cult"
 version = "0.1.0"
 dependencies = [
  "wasmi",
+ "wasmparser",
 ]
 
 [[package]]
