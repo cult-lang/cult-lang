@@ -240,3 +240,33 @@ Generate deterministic contract and integration tests directly from the architec
 - **Integration:** Given an empty database and queue, placing one valid order creates exactly one order row and publishes exactly one `OrderCreated` message with the same order ID.
 
 Run the tests whenever the architecture or implementation changes. Use failures to guide the agent’s next edits. Keep inputs and expected outcomes explicit and runs reproducible. Passing tests provide evidence for the specified cases, not formal proof of correctness.
+
+## Future design review: host imports and the CLI
+
+These proposals are unimplemented. Current behavior and release versions remain unchanged. The syntax, command names and user experience are open for review.
+
+### Declare a host import once
+
+Today the source repeats the host contract:
+
+```cult
+require func whisper(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+```
+
+Could the source instead name just the local binding and the registered import?
+
+```cult
+require whisper from cult_console_v1.whisper_int32;
+```
+
+The compiler would look up the exact module and field in a versioned ABI registry and bind `whisper` to the registered `(int32) -> unit` signature and `console` effect. Static type and effect checks would remain strict. Reject unknown imports, any mismatch with the exact registered contract and unused imports. Ordinary declarations would still require explicit annotations; this lookup introduces no general inference.
+
+`cult_console_v1` is the current Wasm import module namespace for version 1 of the console capability. `whisper_int32` is the typed field within that module. Should source code use those names directly, or could a shorter spelling such as `console.v1.whisper_int32` map to the same Wasm names? Review source ergonomics separately from ABI naming. Keep the version explicit and preserve compatibility with existing modules and hosts.
+
+### Review the CLI around portable Wasm
+
+- **`check`:** Keep it as is.
+- **`fix`:** Remove the command because maintaining automatic rewrites is costly. Keep precise diagnostics and actionable suggestions.
+- **`build`:** Consider renaming it to `compile`. Emit portable Wasm by default.
+- **`run`:** Accept a compiled Wasm file only. Require explicit host selection, for example `cult run source.wasm --host=wasmi`. Have `cult run` invoke the adapter so users need to call `cult-host-wasmi` directly only if a concrete use case requires it. The adapter could remain internal or ship as a native executable. Preserve the host interface and generated glue.
+- **`bundle`:** Consider replacing this command with `--with-glue` on `build` or `compile`. Make a target-specific distribution with generated glue an explicit opt-in.
