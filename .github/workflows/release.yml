@@ -73,6 +73,7 @@ jobs:
 
   homebrew:
     needs: prepare
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -101,15 +102,38 @@ jobs:
           mkdir -p "$formula_dir"
           cp dist/cult.rb "$formula_dir/cult.rb"
           brew trust --formula cult-lang/cult/cult
+          # Check the formula's dependencies even if the runner already has Node.
+          deps=$(brew deps --direct cult-lang/cult/cult)
+          if [[ "${{ matrix.target }}" == x86_64-apple-darwin ]]; then
+            test -z "$deps"
+          else
+            test "$deps" = node
+          fi
           cache=$(brew --cache --build-from-source cult-lang/cult/cult)
           mkdir -p "$(dirname "$cache")"
           cp dist/cult-*-${{ matrix.target }}.tar.gz "$cache"
           brew install cult
           brew test cult
-          test -L "$(brew --prefix)/bin/cult"
-          test -L "$(brew --prefix)/bin/cult-host-wasmi"
-          echo 'expose func start() -> unit effects() {}' > empty.cult
-          "$(brew --prefix)/bin/cult" run empty.cult --host wasmi
+          bin="$(brew --prefix)/bin"
+          test -L "$bin/cult"
+          test -L "$bin/cult-host-wasmi"
+          cat > hello.cult <<'CULT'
+          require func say(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
+          expose func start() -> unit effects(console) { say(int32(42)); }
+          CULT
+          output=$(PATH="" "$bin/cult" run hello.cult --host wasmi)
+          test "$output" = 42
+      - if: matrix.target == 'x86_64-apple-darwin'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Test the installed Cult with separately installed Node.js on Intel macOS
+        if: matrix.target == 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          output=$("$(brew --prefix)/bin/cult" run hello.cult)
+          test "$output" = 42
 
   publish:
     needs: homebrew

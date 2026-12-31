@@ -128,9 +128,11 @@ def package(target, version):
 def formula(version, hashes):
     def resource(cpu, target):
         name = filename(version, target)
+        # Homebrew no longer builds new Intel macOS bottles for Node's dependencies.
+        node = "" if target == MAC_INTEL else '\n      depends_on "node"'
         return f'''    on_{cpu} do
       url "https://github.com/{TAP}/releases/download/v{version}/{name}"
-      sha256 "{hashes[name]}"
+      sha256 "{hashes[name]}"{node}
     end'''
 
     return f'''class Cult < Formula
@@ -148,11 +150,19 @@ def formula(version, hashes):
 {resource("intel", LINUX_INTEL)}
   end
 
-  depends_on "node"
-
   def install
     bin.install "cult", "cult-host-wasmi"
     pkgshare.install "{notices.NAME}"
+  end
+
+  def caveats
+    return unless OS.mac? && Hardware::CPU.intel?
+
+    <<~EOS
+      On Intel Macs, the default "cult run" host needs Node.js on your PATH.
+      Install the official Node.js 24 macOS x64 binary separately: https://nodejs.org/en/download
+      To run without Node.js, use "cult run file.cult --host wasmi".
+    EOS
   end
 
   test do
@@ -166,7 +176,9 @@ def formula(version, hashes):
     system bin/"cult", "build", "hello.cult"
     assert_equal "42", shell_output("#{{bin}}/cult-host-wasmi hello.wasm").strip
     assert_equal "42", shell_output("#{{bin}}/cult run hello.cult --host wasmi").strip
-    assert_equal "42", shell_output("#{{bin}}/cult run hello.cult").strip
+    unless OS.mac? && Hardware::CPU.intel?
+      assert_equal "42", shell_output("#{{bin}}/cult run hello.cult").strip
+    end
   end
 end
 '''

@@ -46,8 +46,17 @@ matching Cargo's version in the private repository can publish.
 3. Approve the environment deployment if prompted. Only a new `v` tag matching
    Cargo exactly can publish. CI rebuilds, tests and packages all five targets,
    verifies the per-archive SHA-256 files and generates `SHA256SUMS` and
-   `cult.rb`. Four native Homebrew jobs seed the download cache with the
-   corresponding archive and install and test that exact formula in a local tap.
+   `cult.rb`. Four native Homebrew jobs check the formula's dependencies,
+   seed the download cache with the corresponding archive and install and
+   test that exact formula in a local tap. Each job has a 20-minute timeout
+   and runs the linked `cult` with Wasmi and an empty `PATH`.
+
+   On Linux and Apple Silicon, `brew test cult` also exercises the default
+   host with Homebrew's Node.js. On Intel macOS,
+   [Homebrew no longer builds new bottles](https://docs.brew.sh/Support-Tiers),
+   so the formula leaves Node.js to the user. CI runs `brew install cult`
+   and `brew test cult` there before using `actions/setup-node` to install
+   Node.js 24 and checking the default `cult run` separately.
 4. The publisher rechecks the tested distribution, stages the five archives
    and `SHA256SUMS` in a draft on the public tap, checks GitHub's asset digests,
    publishes the release, then writes `Formula/cult.rb` on `main`. Verify
