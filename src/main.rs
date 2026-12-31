@@ -85,12 +85,17 @@ fn arguments(args: &[OsString]) -> Result<(&Path, Command), &'static str> {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args == ["--version"] {
+        println!("cult {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let (input, command) = match arguments(&args) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!(
                 "cult: {e}
 usage: cult check <file>
+       cult --version
        cult fix <file>
        cult build <file> [-o path]
        cult run <file> [--host node|wasmi]

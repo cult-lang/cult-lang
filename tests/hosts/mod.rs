@@ -244,14 +244,25 @@ fn invalid_options_and_occupied_destinations_leave_files_intact() {
     assert_eq!(case.source(), APP);
 }
 
+fn isolated_compiler(dir: &Path) -> std::path::PathBuf {
+    let isolated = dir.join(Path::new(CULT).file_name().unwrap());
+    // On Linux a parallel fork can inherit a writable descriptor to a copy
+    // and cause ETXTBSY. Elsewhere use a distinct file so current_exe cannot
+    // resolve another hard link back to the real companion.
+    #[cfg(target_os = "linux")]
+    fs::hard_link(CULT, &isolated).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    fs::copy(CULT, &isolated).unwrap();
+    isolated
+}
+
 #[cfg(all(unix, feature = "wasmi-host"))]
 #[test]
 fn non_executable_companion_cannot_be_bundled() {
     use std::os::unix::fs::PermissionsExt;
     let case = Case::new(APP);
-    let isolated = case.0.join("cult");
+    let isolated = isolated_compiler(&case.0);
     let adapter = case.0.join("cult-host-wasmi");
-    fs::hard_link(CULT, &isolated).unwrap();
     fs::copy(WASMI, &adapter).unwrap();
     fs::set_permissions(&adapter, fs::Permissions::from_mode(0o600)).unwrap();
     failure(
@@ -269,10 +280,7 @@ fn non_executable_companion_cannot_be_bundled() {
 #[test]
 fn missing_hosts_do_not_fall_back_or_create_output() {
     let case = Case::new(APP);
-    let isolated = case.0.join(Path::new(CULT).file_name().unwrap());
-    // A parallel test can fork while a copied executable is open for writing
-    // and temporarily keep it busy. A hard link needs no writable descriptor.
-    fs::hard_link(CULT, &isolated).unwrap();
+    let isolated = isolated_compiler(&case.0);
     failure(
         Command::new(&isolated)
             .current_dir(&case.0)
@@ -280,7 +288,7 @@ fn missing_hosts_do_not_fall_back_or_create_output() {
             .args(["run", "main.cult"]),
         "Node.js",
     );
-    // Even if the real companion is on PATH, this link to cult has no sibling.
+    // Even if the real companion is on PATH, isolated cult has no sibling.
     for action in ["run", "bundle"] {
         failure(
             Command::new(&isolated)
