@@ -1,7 +1,10 @@
 # Releasing Cult
 
-**Prepared only.** The public tap still needs to be created and the first
-release published. Keep `cult-lang/cult-lang` private. Pull requests targeting
+**v0.1.0 is published** in the [public tap](https://github.com/cult-lang/homebrew-cult/releases/tag/v0.1.0).
+The Wasmi-only CLI and dependency-free formula are for the next version.
+Leave the existing tag, archives and checksums intact.
+
+Keep `cult-lang/cult-lang` private. Pull requests targeting
 `master` and pushes to `master` run [native builds and Rust checks](.github/workflows/release.yml)
 on all five targets, plus Python tests once on Linux. These runs skip packaging,
 artifact uploads, Homebrew and publication. Other branch pushes skip the matrix.
@@ -14,15 +17,14 @@ exact tag and `cult --version` must print `cult MAJOR.MINOR.PATCH`. Only the
 private repository's `publish` job can publish, through the protected
 `tap-release` environment.
 
-## One-time setup
+## Release configuration
 
-1. Create **public** `cult-lang/homebrew-cult` on GitHub. Initialize `main`
-   with a README so there is a commit to tag. Use it only for the formula
+1. Keep `cult-lang/homebrew-cult` public. Use `main` for the formula
    and binary releases. Never fork, mirror or copy the compiler repository.
    GitHub's automatic source archives will contain only the tap's own files.
 2. In **private** `cult-lang/cult-lang`, restrict creation of `v*` tags to
    release maintainers and block their update/deletion with a tag ruleset.
-   Under **Settings → Environments**, create `tap-release`. Select deployment
+   Under **Settings → Environments**, review `tap-release`. Select deployment
    branches and tags, add **only** a tag rule `v*`, and require a reviewer
    where the plan supports it. Review the tagged workflow and scripts before
    authorizing a release.
@@ -42,33 +44,22 @@ private repository's `publish` job can publish, through the protected
    Set `[package].version` in `Cargo.toml` to a new stable `MAJOR.MINOR.PATCH`,
    update `Cargo.lock` and merge the reviewed change. Wait for green CI.
 2. From that exact reviewed commit in the private checkout, create and push
-   **one new tag**. For the current version, with `origin` pointing at the
-   private repository:
-
-   ```sh
-   git tag -a v0.1.0 -m "Cult 0.1.0"
-   git push origin refs/tags/v0.1.0
-   ```
-
+   **one new annotated tag** named `vMAJOR.MINOR.PATCH` to the private repository.
 3. Approve the environment deployment if prompted. Only a new `v` tag matching
    Cargo exactly can publish. CI rebuilds, tests and packages all five targets,
    verifies the per-archive SHA-256 files and generates `SHA256SUMS` and
-   `cult.rb`. Four native Homebrew jobs check the formula's dependencies,
+   `cult.rb`. Four native Homebrew jobs require an empty direct dependency list,
    seed the download cache with the corresponding archive and install and
    test that exact formula in a local tap. Each job has a 20-minute timeout
-   and runs the linked `cult` with Wasmi and an empty `PATH`.
-
-   On Linux and Apple Silicon, `brew test cult` also exercises the default
-   host with Homebrew's Node.js. On Intel macOS,
-   [Homebrew no longer builds new bottles](https://docs.brew.sh/Support-Tiers),
-   so the formula leaves Node.js to the user. CI runs `brew install cult`
-   and `brew test cult` there before using `actions/setup-node` to install
-   Node.js 24 and checking the default `cult run` separately.
+   and checks the linked `cult` and `cult-host-wasmi`. With an empty `PATH`,
+   `brew test cult` exercises both version formats, check, build, direct
+   execution, default run, explicit `--host wasmi` and a runnable bundle.
+   CI also runs and bundles through Homebrew's symlink with an empty `PATH`.
 4. The publisher rechecks the tested distribution, stages the five archives
    and `SHA256SUMS` in a draft on the public tap, checks GitHub's asset digests,
    publishes the release, then writes `Formula/cult.rb` on `main`. Verify
    [installation](README.md#try-it) on a clean machine and update the
-   first-publication notes. Existing users can run `brew update` and
+   release notes. Existing users can run `brew update` and
    `brew upgrade cult`.
 
 **Recovery:** Use **Re-run failed jobs** on the same tag run to reuse the
@@ -111,12 +102,13 @@ source files or substitute a generic license for missing notices.
 
 ## Binary archives
 
-After publication, download the matching archive and `SHA256SUMS` from
+Download the matching archive and `SHA256SUMS` from
 <https://github.com/cult-lang/homebrew-cult/releases>. Each archive contains
 only `cult` and `cult-host-wasmi` (`.exe` on Windows) and
 `THIRD-PARTY-NOTICES.html`. Keep the notices with the binaries and put their
-directory on `PATH`. Install Node.js for the default host; `cult run
-file.cult --host wasmi` works without it.
+directory on `PATH` or invoke the binaries by path. The companion embeds
+Wasmi. Use `--host wasmi` with `run` and `bundle` on v0.1.0; it is optional
+in the current source. Installation requires no Rust toolchain or Python.
 
 | Platform | Filename after `cult-<version>-` |
 | --- | --- |
@@ -133,13 +125,12 @@ have no developer signing or notarization step.
 
 ## Local checks
 
-With stable Rust, Git, Node.js and Python 3.12+, from the source root:
+With stable Rust, Git and Python 3.12+ for release tooling, from the source root:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
-cargo test --locked --no-default-features
 cargo build --locked --release --bins --target-dir target
 python3 -m unittest discover -s scripts -v
 ```
@@ -153,6 +144,8 @@ installed, then run:
 python3 scripts/release.py package "$(rustc -vV | sed -n 's/^host: //p')"
 ```
 
-Packaging runs `examples/hello.cult` from the extracted binaries. To regenerate
+Packaging checks the extracted binaries with an empty `PATH`, runs
+`examples/hello.cult`, compares the built and bundled Wasm byte for byte
+and executes the bundle. To regenerate
 the formula locally, unpack all five `archive-*` artifacts from the same tag
 run into `target/dist/` and run `python3 scripts/release.py prepare`.

@@ -75,19 +75,19 @@ Nested closures may explicitly copy a scalar or plain function from the enclosin
 
 ## Compiler and host
 
-The compiler and standalone Wasmi host use Rust. The compiler emits portable Wasm independently of the host. Node and Wasmi implement the same [Cult Host Interface v1](SPEC.md#webassembly-host-abi) and are tested against the same modules.
+The compiler and standalone Wasmi host use Rust. Wasmi is the only CLI host. The compiler emits portable Wasm for any host implementing [Cult Host Interface v1](SPEC.md#webassembly-host-abi), including the browser extension maintained in a separate repository.
 
 1. **Lexer:** turn source into tokens with source spans.
 2. **Parser:** build an abstract syntax tree (AST), preserving spans for diagnostics.
 3. **Semantic analysis:** resolve names, check types, and enforce rules for usage, mutation, and control flow.
 4. **Code generation:** encode checked stack operations directly as binary Wasm. Consider [wasm-encoder](https://docs.rs/wasm-encoder/latest/wasm_encoder/) and optimization passes if future features warrant them.
-5. **Validation:** execute modules with Node's WebAssembly engine and Wasmi. Inspect imports, exports and sections independently.
+5. **Validation:** inspect sections, imports and exports in binary order. Execute modules in Wasmi with test bindings and compare the results with the standalone host.
 
-Other targets could include browsers or Wasmtime. The host supplies capabilities through imports and calls exported functions. A custom host can [embed Wasmtime](https://docs.wasmtime.dev/lang.html); writing an execution engine is a separate, optional project.
+The host supplies capabilities through imports and calls exported functions. A custom host can [embed Wasmtime](https://docs.wasmtime.dev/lang.html); writing an execution engine is a separate, optional project.
 
 ## Language roadmap
 
-Build the language first, in small, independently testable PRs. The goal is to compile an entire `index.wasm` that sets a colored background, creates a button and requests a native browser alert when the user clicks it. Test the module against a mock host before starting browser work.
+Build the language in small, independently testable PRs. The goal is to compile an entire `index.wasm` that sets a colored background, creates a button and requests a native browser alert when the user clicks it. Test the module against a mock host before integrating the demo with a browser.
 
 For every milestone, update the specification, add unit tests for each affected compiler stage and exercise the change end to end. Include invalid inputs, source diagnostics and fix safety. Validate and execute generated Wasm, compare repeated builds byte for byte and track size on small examples.
 
@@ -100,8 +100,8 @@ For every milestone, update the specification, add unit tests for each affected 
 5. **Typed effects (implemented).** Require explicit effect declarations and reject undeclared effects through chains of calls. See [effects.cult](examples/effects.cult), which prints `42` in 161 bytes of Wasm.
 6. **Explicit Wasm exports (implemented).** Every program must explicitly expose its entry, for example `expose func start() -> unit effects() {}`. Browser, server and CLI hosts instantiate the module and call `start` explicitly. There is no automatic Wasm start section. Hosts can call other exposed functions such as `on_click` independently. Each export is a usage root. Only scalar values cross this boundary; `unit` means no result. See [exports.cult](examples/exports.cult).
    - **Source modules (future).** Reserve `import` and `export` for Cult modules. Only `expose` grants host access. Plain functions stay private. WASI support is also deferred.
-7. **Explicit typed host imports (implemented).** Bind each host function with `require func`. Check the versioned target, exact signature, effects and usage. `whisper` is an ordinary local name. [Run or bundle](README.md#running-and-bundling) with Node (default) or the native Wasmi interpreter. Browser packaging remains future work.
-   - **First surface ABI (implemented).** `cult_graphics_v1` supports `clear`, `fill_rect`, `get_width` and `get_height` through explicit [host bindings](SPEC.md#webassembly-host-abi). Tests supply recording callbacks; CLI hosts remain console-only. Rendering and a nominal UI library `Color` type are future work.
+7. **Explicit typed host imports (implemented).** Bind each host function with `require func`. Check the versioned target, exact signature, effects and usage. `whisper` is an ordinary local name. [Run or bundle](README.md#running-and-bundling) with the native Wasmi companion, or build a portable `.wasm` for another host.
+   - **First surface ABI (implemented).** `cult_graphics_v1` supports `clear`, `fill_rect`, `get_width` and `get_height` through explicit [host bindings](SPEC.md#webassembly-host-abi). Tests supply recording callbacks; the CLI host remains console-only. Rendering belongs to the embedding host. A nominal UI library `Color` type is future work.
 8. **Linear memory and typed pointers.** Start with read-only static data in Wasm linear memory. Specify its layout, pointer types and bounds before adding general allocation.
 9. **UTF-8 string literals.** Represent a literal by a pointer and byte length. Test empty strings and multibyte characters across the host boundary.
 10. **Minimal browser bindings.** Declare just the operations to set a background color, create a button and show an alert. Test each binding against a mock host.
