@@ -27,7 +27,7 @@ fn stable(tag: &str) -> bool {
         })
 }
 
-fn describe(dev: &str) -> Option<String> {
+fn describe(dev: &str, release: Option<&str>) -> Option<String> {
     // In a linked worktree HEAD and the index are local, but refs are shared.
     let mut paths = vec!["rev-parse"];
     for file in ["HEAD", "index", "refs", "packed-refs", "shallow"] {
@@ -52,7 +52,10 @@ fn describe(dev: &str) -> Option<String> {
         "--dirty",
         "--match=",
     ];
-    for tag in tags.lines().filter(|t| stable(t)) {
+    for tag in tags
+        .lines()
+        .filter(|t| stable(t) && release.is_none_or(|r| r == *t))
+    {
         args.extend(["--match", tag]);
     }
     let description = git(&args)?;
@@ -65,11 +68,21 @@ fn describe(dev: &str) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF_TYPE");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
+    let release = (std::env::var("GITHUB_REF_TYPE").as_deref() == Ok("tag"))
+        .then(|| std::env::var("GITHUB_REF_NAME").expect("missing release tag"));
     let dev = concat!("v", env!("CARGO_PKG_VERSION"), "-dev");
-    let version = describe(dev).unwrap_or_else(|| {
+    let version = describe(dev, release.as_deref()).unwrap_or_else(|| {
         // Retry discovery if an unpacked tree becomes a checkout.
         println!("cargo:rerun-if-changed=.git/HEAD");
         dev.to_owned()
     });
+    if let Some(tag) = release {
+        assert!(
+            stable(&tag) && version == tag,
+            "expected stable tag {tag} on clean HEAD, got {version}"
+        );
+    }
     println!("cargo:rustc-env=CULT_VERSION={version}");
 }
