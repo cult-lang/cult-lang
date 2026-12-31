@@ -138,7 +138,6 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            /Cargo.toml
             /scripts/notices.py
             /scripts/release.py
             /scripts/publish.py

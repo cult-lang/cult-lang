@@ -9,9 +9,14 @@ Keep `cult-lang/cult-lang` private. Pull requests targeting
 on all five targets, plus Python tests once on Linux. These runs skip packaging,
 artifact uploads, Homebrew and publication. Other branch pushes skip the matrix.
 
-Pushing a new stable `vMAJOR.MINOR.PATCH` tag runs the same checks. Before
-packaging, each runner verifies that the tag matches `[package].version` in
-`Cargo.toml` exactly. Native builds fetch full history and tags. In each
+Pushing a new stable `vMAJOR.MINOR.PATCH` tag runs the same checks. The tag
+alone sets the release version. For example, `v0.1.1` releases `0.1.1` even
+when `Cargo.toml` and `Cargo.lock` still say `0.1.0`. The Cargo version is
+only a development fallback when no stable tag is reachable.
+
+Native builds fetch full history and tags and select the pushed tag even if
+other tags point to the same commit. The build, packaging, preparation and
+publication steps check that the pushed tag points to `HEAD`. In each
 extracted archive and Homebrew installation, `cult version` must print the
 exact tag and `cult --version` must print `cult MAJOR.MINOR.PATCH`. Only the
 private repository's `publish` job can publish, through the protected
@@ -41,12 +46,12 @@ private repository's `publish` job can publish, through the protected
 ## Publish a version
 
 1. Complete the [distribution review](#distribution-review) before tagging.
-   Set `[package].version` in `Cargo.toml` to a new stable `MAJOR.MINOR.PATCH`,
-   update `Cargo.lock` and merge the reviewed change. Wait for green CI.
+   Merge the reviewed change and wait for green CI. No Cargo version bump
+   or lockfile edit is required for a release.
 2. From that exact reviewed commit in the private checkout, create and push
    **one new annotated tag** named `vMAJOR.MINOR.PATCH` to the private repository.
-3. Approve the environment deployment if prompted. Only a new `v` tag matching
-   Cargo exactly can publish. CI rebuilds, tests and packages all five targets,
+3. Approve the environment deployment if prompted. Only a new stable tag push
+   can publish. CI rebuilds, tests and packages all five targets,
    verifies the per-archive SHA-256 files and generates `SHA256SUMS` and
    `cult.rb`. Four native Homebrew jobs require an empty direct dependency list,
    seed the download cache with the corresponding archive and install and
@@ -136,9 +141,9 @@ python3 -m unittest discover -s scripts -v
 ```
 
 The Python tests use a disposable Git repository, temporary archives and a
-simulated GitHub API. To smoke test a release locally, build at the matching
-tag in a clean checkout with Rust's library copyright report and licenses
-installed, then run:
+simulated GitHub API. Local `package` and `prepare` require exactly one stable
+tag on `HEAD`. To smoke test a release locally, build in that clean checkout
+with Rust's library copyright report and licenses installed, then run:
 
 ```sh
 python3 scripts/release.py package "$(rustc -vV | sed -n 's/^host: //p')"

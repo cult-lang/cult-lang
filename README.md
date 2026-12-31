@@ -251,8 +251,9 @@ For direct downloads, including Windows
 x86_64, see [binary archives and verification](RELEASING.md#binary-archives).
 
 Pull requests targeting `master` and pushes to `master` build and test Cult.
-Only pushing a new stable `vMAJOR.MINOR.PATCH` tag that matches `Cargo.toml`
-starts [packaging, Homebrew testing and publication](RELEASING.md).
+Only pushing a new stable `vMAJOR.MINOR.PATCH` tag starts
+[packaging, Homebrew testing and publication](RELEASING.md). The tag sets
+the release version independently of `Cargo.toml` and `Cargo.lock`.
 
 ### Build from source
 
@@ -329,7 +330,8 @@ true
 | `cult bundle <file> [--host wasmi] [-o dir]` | Write `app.wasm` and a copy of `cult-host-wasmi`. |
 | `cult fix <file>` | Remove eligible unused declarations in place and recheck before saving. |
 
-The build uses `git describe` with the nearest reachable stable `vMAJOR.MINOR.PATCH`
+Release builds select the pushed tag on the checked-out commit. Other builds
+use `git describe` with the nearest reachable stable `vMAJOR.MINOR.PATCH`
 tag (annotated or lightweight). Five commits after `v0.1.0`, for example,
 `cult version` prints `v0.1.0-5-gabc1234`. With no reachable tag it prints
 `v<Cargo version>-dev-g<commit>`. Changes to tracked files append `-dirty`.
