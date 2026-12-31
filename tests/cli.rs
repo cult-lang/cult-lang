@@ -1352,6 +1352,40 @@ fn a_type_error_in_an_unselected_arm_blocks_fix_and_highlights_that_arm() {
 }
 
 #[test]
+fn nested_initializers_respect_the_expression_depth_limit() {
+    let nested = |depth| {
+        format!(
+            "expose func value()->bool effects(){{{}\ntrue\n{}}}\n\
+             expose func start()->unit effects(){{}}",
+            "{const x:bool=".repeat(depth),
+            ";x}".repeat(depth),
+        )
+    };
+    let case = Case::new(&nested(64));
+    case.cult(&["build", "main.cult"], 0);
+    let wasm = case.0.join("main.wasm");
+    let previous = fs::read(&wasm).unwrap();
+
+    let source = nested(65);
+    fs::write(case.0.join("main.cult"), &source).unwrap();
+    for command in ["check", "fix", "build"] {
+        assert_eq!(
+            case.cult(&[command, "main.cult"], 1),
+            concat!(
+                "error[E0008]: expression nested too deeply\n",
+                " --> main.cult:2:1\n",
+                "  |\n",
+                "2 | true\n",
+                "  | ^^^^\n",
+                "  = help: split the expression into smaller declarations\n",
+            )
+        );
+        assert_eq!(case.source(), source);
+        assert_eq!(fs::read(&wasm).unwrap(), previous);
+    }
+}
+
+#[test]
 fn invalid_programs_are_never_fixed_or_built() {
     let nested = format!("whisper({}true{});", "(".repeat(65), ")".repeat(65));
     let blocks = format!("whisper({}true{});", "{".repeat(10_000), "}".repeat(10_000));
