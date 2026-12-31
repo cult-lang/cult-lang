@@ -30,10 +30,6 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
-          package-manager-cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: matrix.runner == 'ubuntu-24.04' || github.ref_type == 'tag'
         with:
@@ -42,8 +38,6 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
-      - if: matrix.runner == 'ubuntu-24.04'
-        run: cargo test --locked --no-default-features
       - if: matrix.runner == 'ubuntu-24.04'
         run: python -m unittest discover -s scripts -v
       - run: cargo build --locked --release --bins --target-dir target
@@ -108,13 +102,8 @@ jobs:
           mkdir -p "$formula_dir"
           cp dist/cult.rb "$formula_dir/cult.rb"
           brew trust --formula cult-lang/cult/cult
-          # Check the formula's dependencies even if the runner already has Node.
           deps=$(brew deps --direct cult-lang/cult/cult)
-          if [[ "${{ matrix.target }}" == x86_64-apple-darwin ]]; then
-            test -z "$deps"
-          else
-            test "$deps" = node
-          fi
+          test -z "$deps"
           cache=$(brew --cache --build-from-source cult-lang/cult/cult)
           mkdir -p "$(dirname "$cache")"
           cp dist/cult-*-${{ matrix.target }}.tar.gz "$cache"
@@ -127,18 +116,10 @@ jobs:
           require func say(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
           expose func start() -> unit effects(console) { say(int32(42)); }
           CULT
-          output=$(PATH="" "$bin/cult" run hello.cult --host wasmi)
+          output=$(PATH="" "$bin/cult" run hello.cult)
           test "$output" = 42
-      - if: matrix.target == 'x86_64-apple-darwin'
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
-          package-manager-cache: false
-      - name: Test the installed Cult with separately installed Node.js on Intel macOS
-        if: matrix.target == 'x86_64-apple-darwin'
-        shell: bash
-        run: |
-          output=$("$(brew --prefix)/bin/cult" run hello.cult)
+          PATH="" "$bin/cult" bundle hello.cult
+          output=$(PATH="" ./hello.bundle/cult-host-wasmi)
           test "$output" = 42
 
   publish:

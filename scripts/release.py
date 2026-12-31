@@ -95,11 +95,13 @@ def verify_archive(path, target, extract_to=None):
 
 
 def smoke(directory, target, version):
+    directory = directory.resolve()
     cult, host = [directory / name for name in binaries(target)]
     source = Path("examples/hello.cult").resolve()
 
     def check(*args, expected=""):
-        result = subprocess.run(args, cwd=directory, stdout=subprocess.PIPE, text=True, check=True)
+        result = subprocess.run(args, cwd=directory, env={**os.environ, "PATH": ""},
+                                stdout=subprocess.PIPE, text=True, check=True)
         if result.stdout != expected:
             raise ValueError(f"{args}: expected {expected!r}, got {result.stdout!r}")
 
@@ -108,8 +110,13 @@ def smoke(directory, target, version):
     check(cult, "check", source)
     check(cult, "build", source, "-o", "hello.wasm")
     check(host, "hello.wasm", expected="12\n")
+    check(cult, "run", source, expected="12\n")
     check(cult, "run", source, "--host", "wasmi", expected="12\n")
-    check(cult, "run", source, expected="12\n")  # default Node launcher
+    check(cult, "bundle", source, "-o", "hello.bundle")
+    bundle = directory / "hello.bundle"
+    if (bundle / "app.wasm").read_bytes() != (directory / "hello.wasm").read_bytes():
+        raise ValueError("bundled Wasm differs from build output")
+    check(bundle / host.name, expected="12\n")
 
 
 def package(target, version):
@@ -129,11 +136,9 @@ def package(target, version):
 def formula(version, hashes):
     def resource(cpu, target):
         name = filename(version, target)
-        # Homebrew no longer builds new Intel macOS bottles for Node's dependencies.
-        node = "" if target == MAC_INTEL else '\n      depends_on "node"'
         return f'''    on_{cpu} do
       url "https://github.com/{TAP}/releases/download/v{version}/{name}"
-      sha256 "{hashes[name]}"{node}
+      sha256 "{hashes[name]}"
     end'''
 
     return f'''class Cult < Formula
@@ -156,31 +161,23 @@ def formula(version, hashes):
     pkgshare.install "{notices.NAME}"
   end
 
-  def caveats
-    return unless OS.mac? && Hardware::CPU.intel?
-
-    <<~EOS
-      On Intel Macs, the default "cult run" host needs Node.js on your PATH.
-      Install the official Node.js 24 macOS x64 binary separately: https://nodejs.org/en/download
-      To run without Node.js, use "cult run file.cult --host wasmi".
-    EOS
-  end
-
   test do
     assert_path_exists pkgshare/"{notices.NAME}"
     (testpath/"hello.cult").write <<~CULT
       require func say(n: int32) -> unit effects(console) from cult_console_v1.whisper_int32;
       expose func start() -> unit effects(console) {{ say(int32(42)); }}
     CULT
+    ENV["PATH"] = ""
     assert_equal "v#{{version}}", shell_output("#{{bin}}/cult version").strip
     assert_equal "cult #{{version}}", shell_output("#{{bin}}/cult --version").strip
     system bin/"cult", "check", "hello.cult"
     system bin/"cult", "build", "hello.cult"
     assert_equal "42", shell_output("#{{bin}}/cult-host-wasmi hello.wasm").strip
+    assert_equal "42", shell_output("#{{bin}}/cult run hello.cult").strip
     assert_equal "42", shell_output("#{{bin}}/cult run hello.cult --host wasmi").strip
-    unless OS.mac? && Hardware::CPU.intel?
-      assert_equal "42", shell_output("#{{bin}}/cult run hello.cult").strip
-    end
+    system bin/"cult", "bundle", "hello.cult"
+    assert_equal (testpath/"hello.wasm").binread, (testpath/"hello.bundle/app.wasm").binread
+    assert_equal "42", shell_output("./hello.bundle/cult-host-wasmi").strip
   end
 end
 '''
