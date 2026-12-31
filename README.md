@@ -232,7 +232,7 @@ After the [first release](RELEASING.md), install on macOS or Linux
 brew tap cult-lang/cult
 brew trust --formula cult-lang/cult/cult
 brew install cult
-cult --version
+cult version
 brew test cult
 ```
 
@@ -250,6 +250,10 @@ Third-party notices are installed at
 For direct downloads, including Windows
 x86_64, see [binary archives and verification](RELEASING.md#binary-archives).
 Until publication, use the source build below.
+
+Pull requests targeting `master` and pushes to `master` build and test Cult.
+Only pushing a new stable `vMAJOR.MINOR.PATCH` tag that matches `Cargo.toml`
+starts [packaging, Homebrew testing and publication](RELEASING.md).
 
 ### Build from source
 
@@ -324,12 +328,21 @@ true
 
 | Command | Effect |
 | --- | --- |
-| `cult --version` | Print the compiler package version. |
+| `cult help` | Show commands, options, defaults and examples. |
+| `cult version` | Print the version embedded at build time, for example `v0.1.0`. |
+| `cult --version` | Print the same version in the legacy format, for example `cult 0.1.0`. |
 | `cult check <file>` | Check the source without writing any files. |
 | `cult build <file> [-o path]` | Check and emit a binary. The default path replaces the source extension with `.wasm`. |
 | `cult run <file> [--host node\|wasmi]` | Run in memory; defaults to Node. |
 | `cult bundle <file> [--host node\|wasmi] [-o dir]` | Write `app.wasm` and one launcher; defaults to Node. |
 | `cult fix <file>` | Remove eligible unused declarations in place and recheck before saving. |
+
+The build uses `git describe` with the nearest reachable stable `vMAJOR.MINOR.PATCH`
+tag (annotated or lightweight). Five commits after `v0.1.0`, for example,
+`cult version` prints `v0.1.0-5-gabc1234`. With no reachable tag it prints
+`v<Cargo version>-dev-g<commit>`. Changes to tracked files append `-dirty`.
+Without Git or repository metadata, including in a source archive, the version
+is `v<Cargo version>-dev`. Running Cult never requires Git.
 
 Success exits with `0`, compiler, host or file errors with `1`, and incorrect command
 syntax with `2`. A failed build leaves any previous output intact. The CLI writes

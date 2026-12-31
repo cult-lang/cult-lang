@@ -36,7 +36,11 @@ enum Command {
 
 fn arguments(args: &[OsString]) -> Result<(&Path, Command), &'static str> {
     let [command, file, options @ ..] = args else {
-        return Err("expected a command and source file");
+        return Err(match args.first().and_then(|arg| arg.to_str()) {
+            None => "expected a command",
+            Some("check" | "fix" | "run" | "build" | "bundle") => "expected a source file",
+            _ => "unknown command",
+        });
     };
     let input = Path::new(file);
     let command = match (command.to_str().unwrap_or_default(), options) {
@@ -84,10 +88,45 @@ fn arguments(args: &[OsString]) -> Result<(&Path, Command), &'static str> {
     Ok((input, command))
 }
 
+const VERSION: &str = env!("CULT_VERSION");
+const HELP: &str = "\
+Cult compiles a single source file to WebAssembly.
+
+Usage: cult <command> [arguments]
+
+  check <file>                         Check without writing files.
+  fix <file>                           Remove unused declarations in place.
+  build <file> [-o path]               Write a WebAssembly module.
+  run <file> [--host name]             Compile and run the program.
+  bundle <file> [--host name] [-o dir] Package app.wasm with a launcher.
+  version                              Print the build version (e.g. v0.1.0).
+  --version                            Use the legacy format (e.g. cult 0.1.0).
+  help                                 Show this help.
+
+Options:
+  -o path             Choose the output file (build) or a new directory (bundle).
+                      By default, hello.cult becomes hello.wasm or hello.bundle.
+  --host node|wasmi   Use Node.js (default) or the cult-host-wasmi executable
+                      installed beside cult.
+
+Examples:
+  cult check examples/hello.cult
+  cult build examples/hello.cult -o hello.wasm
+  cult run examples/hello.cult --host wasmi
+  cult bundle examples/hello.cult -o hello.bundle";
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args == ["help"] {
+        println!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if args == ["version"] {
+        println!("{VERSION}");
+        return ExitCode::SUCCESS;
+    }
     if args == ["--version"] {
-        println!("cult {}", env!("CARGO_PKG_VERSION"));
+        println!("cult {}", VERSION.trim_start_matches('v'));
         return ExitCode::SUCCESS;
     }
     let (input, command) = match arguments(&args) {
@@ -96,11 +135,13 @@ fn main() -> ExitCode {
             eprintln!(
                 "cult: {e}
 usage: cult check <file>
-       cult --version
        cult fix <file>
        cult build <file> [-o path]
        cult run <file> [--host node|wasmi]
-       cult bundle <file> [--host node|wasmi] [-o dir]"
+       cult bundle <file> [--host node|wasmi] [-o dir]
+       cult version
+       cult --version
+       cult help"
             );
             return ExitCode::from(2);
         }

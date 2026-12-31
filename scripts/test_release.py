@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -87,6 +88,16 @@ class Distribution(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.version_key(version)
 
+    @patch("release.subprocess.run")
+    def test_archive_requires_exact_version_and_legacy_output(self, run):
+        for version, legacy in [("v1.10.0-dirty", "cult 1.10.0-dirty"),
+                                ("v1.10.0-5-gabc1234", "cult 1.10.0"),
+                                ("v1.10.0", "cult 1.9.0")]:
+            run.side_effect = [subprocess.CompletedProcess([], 0, stdout=line + "\n")
+                               for line in (version, legacy)]
+            with self.assertRaises(ValueError):
+                release.smoke(self.dist, release.LINUX_INTEL, self.version)
+
     def test_manifest_and_homebrew_routes(self):
         self.assertEqual(
             (self.dist / "SHA256SUMS").read_text().splitlines(),
@@ -94,6 +105,8 @@ class Distribution(unittest.TestCase):
         )
         ruby = (self.dist / "cult.rb").read_text()
         self.assertIn('version "1.10.0"', ruby)
+        self.assertIn('assert_equal "v#{version}", shell_output("#{bin}/cult version").strip', ruby)
+        self.assertIn('assert_equal "cult #{version}", shell_output("#{bin}/cult --version").strip', ruby)
         self.assertEqual(ruby.count('depends_on "node"'), 3)
         self.assertIn('bin.install "cult", "cult-host-wasmi"', ruby)
         self.assertIn(f'pkgshare.install "{notices.NAME}"', ruby)
