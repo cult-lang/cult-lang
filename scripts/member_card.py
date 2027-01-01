@@ -1,9 +1,11 @@
-"""Post a Cult Member card for a closed pull_request_target event."""
+"""Post Cult Member cards for PRs merged by a master push."""
 
-from http.client import HTTPException
+from collections import Counter
 import json
 import os
 import re
+import subprocess
+import time
 from urllib.request import Request, urlopen
 
 
@@ -37,20 +39,25 @@ def pages(path):
         page += 1
 
 
-def display_name(author):
-    try:
-        profile, _ = request("/users/" + author["login"])
-    except (OSError, HTTPException, ValueError):
-        return None
-    if not isinstance(profile, dict) or profile.get("id") != author["id"]:
-        return None
-    name = profile.get("name")
-    if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9 .'-]+", name):
-        return name.strip() or None
-    return None
+def introduced(event):
+    if event.get("ref") != "refs/heads/master" or any(
+            event.get(flag) for flag in ("created", "deleted", "forced")):
+        return set()
+    before, after = event.get("before"), event.get("after")
+    for sha in (before, after):
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+            raise ValueError("Invalid push SHA")
+        if sha == "0" * 40:
+            return set()
+    check = subprocess.run(["git", "merge-base", "--is-ancestor", before, after])
+    if check.returncode == 1:
+        return set()
+    check.check_returncode()
+    commits = subprocess.check_output(["git", "rev-list", f"{before}..{after}"], text=True)
+    return set(commits.splitlines())
 
 
-def render(login, name, count):
+def render(login, count):
     emblem = [
         "_________",
         ".'         '.",
@@ -60,8 +67,7 @@ def render(login, name, count):
         "CULT MEMBER",
         "",
     ]
-    fields = [f"NAME        {name}"] if name else []
-    fields.extend([f"GITHUB      @{login}", f"MERGED PRS  {count}"])
+    fields = [f"GITHUB      @{login}", f"MERGED PRS  {count}"]
     field_width = max(map(len, fields))
     lines = emblem + [field.ljust(field_width) for field in fields]
     lines.extend(["", "ONE LANGUAGE. ONE CULT."])
@@ -75,26 +81,35 @@ def render(login, name, count):
 
 
 def post(event, repository):
-    pr = event["pull_request"]
-    if (event["action"] != "closed" or pr["merged"] is not True
-            or pr["base"]["ref"] != "master"):
+    commits = introduced(event)
+    if not commits:
         return
-    author = pr.get("user") or {}
-    login = author.get("login") or ""
-    if (author.get("type") != "User" or not author.get("id")
-            or login.lower() == "ghost" or not re.fullmatch(r"[A-Za-z0-9_-]+", login)):
-        return
-
     repo = f"/repos/{repository}"
-    # The closed list can lag behind the webhook.
-    merged = {pr["id"]}
-    for item in pages(repo + "/pulls?state=closed&base=master"):
-        if (item["merged_at"] and item["base"]["ref"] == "master"
-                and (item["user"] or {}).get("id") == author["id"]):
-            merged.add(item["id"])
+    # GitHub can expose different merges from one push at different times.
+    merged = {}
+    for attempt in range(3):
+        if attempt:
+            time.sleep(5)
+        for pr in pages(repo + "/pulls?state=closed&base=master"):
+            if not pr["merged_at"] or pr["base"]["ref"] != "master":
+                continue
+            author = pr.get("user") or {}
+            login = author.get("login")
+            if (author.get("type") != "User" or not author.get("id")
+                    or not isinstance(login, str) or login.lower() == "ghost"
+                    or not re.fullmatch(r"[A-Za-z0-9_-]+", login)):
+                continue
+            merged[pr["number"]] = (author["id"], login, pr["merge_commit_sha"])
 
-    body = {"body": render(login, display_name(author), len(merged))}
-    comments = f"{repo}/issues/{pr['number']}/comments"
+    counts = Counter(uid for uid, _, _ in merged.values())
+    for number, (uid, login, sha) in merged.items():
+        if sha in commits:
+            upsert(repo, number, render(login, counts[uid]))
+
+
+def upsert(repo, number, text):
+    body = {"body": text}
+    comments = f"{repo}/issues/{number}/comments"
     for comment in pages(comments):
         owner = comment.get("user") or {}
         if (owner.get("id") == ACTIONS_ID and owner.get("type") == "Bot"
