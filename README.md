@@ -495,4 +495,11 @@ programs, a `Result`-like sum type
 with explicit propagation could carry typed failures without repeated Go-style
 `if err != nil` checks. Error values and propagation syntax remain unimplemented.
 
+## Cult Member cards
+
+New merges into `master` trigger a GitHub Actions comment on the merged PR
+with the author's merged PR count and, when safe to display, public profile
+name. Rerun the workflow to refresh the card. It uses the built-in
+`GITHUB_TOKEN` and never posts to earlier PRs as a backfill.
+
 the end
