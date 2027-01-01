@@ -7,7 +7,7 @@ The type rule and language foundation below are agreed design decisions. See the
 - Compile directly to small, efficient WebAssembly modules. Stay close to Wasm’s execution and memory model.
 - Support typed pointers without garbage collection.
 - Favor functional programming and composition while allowing explicit mutation.
-- Start small. Treat strict checks, useful errors, safe automatic fixes, and tests as core features from day one.
+- Start small. Treat strict checks, useful errors, actionable suggestions, and tests as core features from day one.
 - Leave room for a custom Wasm host later.
 
 ## Relics
@@ -89,7 +89,7 @@ The host supplies capabilities through imports and calls exported functions. A c
 
 Build the language in small, independently testable PRs. The goal is to compile an entire `index.wasm` that sets a colored background, creates a button and requests a native browser alert when the user clicks it. Test the module against a mock host before integrating the demo with a browser.
 
-For every milestone, update the specification, add unit tests for each affected compiler stage and exercise the change end to end. Include invalid inputs, source diagnostics and fix safety. Validate and execute generated Wasm, compare repeated builds byte for byte and track size on small examples.
+For every milestone, update the specification, add unit tests for each affected compiler stage and exercise the change end to end. Include invalid inputs, source diagnostics and source preservation. Validate and execute generated Wasm, compare repeated builds byte for byte and track size on small examples.
 
 1. **Parameterless functions (implemented).** Require an explicit return type and one pure expression. Call earlier functions directly. See the [scope rules](SPEC.md#statements-and-name-scope) and [answer.cult](examples/answer.cult), which prints `42` in 88 bytes of Wasm.
 2. **Typed parameters (implemented).** Require each parameter's type. Check argument count, order and exact types at every call. See [add.cult](examples/add.cult), which prints `30` in 97 bytes of Wasm.
@@ -122,11 +122,11 @@ expose func start() -> unit effects(console) { whisper(add(int32(10), int32(20))
 
 An effect describes what a computation may do. A declaration alone grants no host permission: the host still decides which capabilities to supply.
 
-Purity does not guarantee totality. A pure computation may fail to terminate or exhaust resources such as the Wasm call stack. Optimizations and `cult fix` must preserve behavior. Never erase an effectful call or initializer merely because its result is unused.
+Purity does not guarantee totality. A pure computation may fail to terminate or exhaust resources such as the Wasm call stack. Optimizations must preserve behavior. Never erase an effectful call or initializer merely because its result is unused.
 
 ### Broader language and host ideas
 
-1. **Core language:** build on `int32`, `int64`, `bool`, locals, arithmetic, conditionals, imports and exports. Explore 32- and 64-bit floats, functions and basic loops. Include strict checks, diagnostics, safe fixes, and tests.
+1. **Core language:** build on `int32`, `int64`, `bool`, locals, arithmetic, conditionals, imports and exports. Explore 32- and 64-bit floats, functions and basic loops. Include strict checks, diagnostics, and tests.
 2. **Data and memory:** add structs, typed pointers, explicit memory operations, then manual allocation and deallocation once lifetime rules are clear.
 3. **Functional features:** build on function relics and closures with composition helpers, sum types and pattern matching.
 4. **Host integration:** build a custom host when concrete capability needs emerge.
@@ -146,7 +146,7 @@ expose func start() -> unit effects() {}
 - Produce byte-identical output on repeated builds with the same inputs and settings.
 - Exercise the remaining first-stage features in focused tests, including a call to a host import. Reject invalid programs with source-located errors.
 
-## Strict checks and fixes
+## Strict checks and diagnostics
 
 Treat unused constants, functions, variables, and imports, unreachable code, and implicit type coercions as errors. Require explicit mutation and pointer operations.
 
@@ -158,19 +158,19 @@ error[E0001]: unused constant `limit`
   |
 2 |     const limit: int32 = int32(10);
   |           ^^^^^
-  = help: use the value or remove the declaration with `cult fix`
+  = help: use the value or remove the declaration
 ```
 
-`cult check` reports errors, `cult fix` applies safe edits on request, and `cult build` emits Wasm. A future `cult test` could run tests.
+`cult check` reports errors and `cult build` emits Wasm. A future `cult test` could run tests.
 
-Automatic fixes must be deterministic, behavior-preserving, and idempotent: running `cult fix` twice should make no further edits. Removing the literal declaration above is safe. If an initializer might have side effects, leave it intact and suggest a manual fix.
+Report possible side effects in unused initializers so users can review them before removing a declaration.
 
 ## Tests from day one
 
 - Unit-test tokenization, source spans, and parsing.
 - Check valid and invalid programs against the semantic rules. Snapshot diagnostics, including highlights and suggestions.
 - Validate and execute generated Wasm, checking results as well as binary validity.
-- Test fix safety with side-effecting initializers and verify that a second pass changes nothing.
+- Test that diagnostics warn about possible side effects in unused initializers and leave source files unchanged.
 - Compare repeated builds byte for byte and track module sizes on small examples.
 
 ## Open design questions
@@ -266,7 +266,7 @@ The compiler would look up the exact module and field in a versioned ABI registr
 ### Review the CLI around portable Wasm
 
 - **`check`:** Keep it as is.
-- **`fix`:** Remove the command because maintaining automatic rewrites is costly. Keep precise diagnostics and actionable suggestions.
+- **`fix` (removed):** The compiler reports precise diagnostics and suggests manual changes. It no longer rewrites source files.
 - **`build`:** Consider renaming it to `compile`. Emit portable Wasm by default.
 - **`run`:** Accept a compiled Wasm file only. Require explicit host selection, for example `cult run source.wasm --host=wasmi`. Have `cult run` invoke the adapter so users need to call `cult-host-wasmi` directly only if a concrete use case requires it. The adapter could remain internal or ship as a native executable. Preserve the host interface and generated glue.
 - **`bundle`:** Consider replacing this command with `--with-glue` on `build` or `compile`. Make a target-specific distribution with generated glue an explicit opt-in.

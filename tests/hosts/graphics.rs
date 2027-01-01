@@ -160,7 +160,7 @@ fn even_an_uncalled_export_requires_a_surface_and_exact_imports() {
 }
 
 #[test]
-fn graphics_usage_and_fix_preserve_effectful_initializers() {
+fn graphics_usage_reports_unused_requirements_and_effectful_initializers() {
     let req = "require func w()->int32 effects(graphics) from cult_graphics_v1.get_width;";
     let alias = req.replace("func w", "func alias");
     let live = format!(
@@ -172,13 +172,11 @@ fn graphics_usage_and_fix_preserve_effectful_initializers() {
         case.cult(&["check", "main.cult"], 1)
             .contains("unused requirement `alias`")
     );
-    case.cult(&["fix", "main.cult"], 0);
-    assert_eq!(case.source(), live);
     let unused =
         format!("{req}expose func start()->unit effects(graphics){{const n:int32=invoke(w);}}");
     fs::write(case.0.join("main.cult"), &unused).unwrap();
     assert!(
-        case.cult(&["fix", "main.cult"], 1)
+        case.cult(&["check", "main.cult"], 1)
             .contains("initializer may have effects")
     );
     assert_eq!(case.source(), unused);

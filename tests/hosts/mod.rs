@@ -157,8 +157,8 @@ fn effects_and_ordinary_whisper_names_grant_no_imports() {
         case.cult(&["check", "main.cult"], 1)
             .contains("unused requirement `_out`")
     );
-    case.cult(&["fix", "main.cult"], 0);
-    assert_eq!(case.source(), source);
+    drop(case);
+    let case = Case::new(source);
     case.cult(&["build", "main.cult"], 0);
     case.cult(&["run", "main.cult"], 0);
     let bytes = fs::read(case.0.join("main.wasm")).unwrap();
