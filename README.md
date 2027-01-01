@@ -497,9 +497,10 @@ with explicit propagation could carry typed failures without repeated Go-style
 
 ## Cult Member cards
 
-New merges into `master` trigger a GitHub Actions comment on the merged PR
-with the author's merged PR count and, when safe to display, public profile
-name. Rerun the workflow to refresh the card. It uses the built-in
-`GITHUB_TOKEN` and never posts to earlier PRs as a backfill.
+On each fast-forward push to `master`, GitHub Actions comments only on PRs
+whose merge commits the push introduced. Each card shows the author's GitHub
+@handle, merged PR count on `master`, and public profile link. No profile
+lookup is made. Rerunning the push workflow refreshes those cards using the
+built-in `GITHUB_TOKEN` without backfilling earlier PRs.
 
 the end
