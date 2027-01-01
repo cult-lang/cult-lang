@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/cult.png" width="320" alt="Cult logo">
+</p>
+
 # Cult
 
 Cult compiles one source file directly to WebAssembly. Each program declares
