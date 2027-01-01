@@ -85,6 +85,20 @@ The compiler and standalone Wasmi host use Rust. Wasmi is the only CLI host. The
 
 The host supplies capabilities through imports and calls exported functions. A custom host can [embed Wasmtime](https://docs.wasmtime.dev/lang.html); writing an execution engine is a separate, optional project.
 
+### Host lifecycle and Oxide compatibility (proposed, unimplemented)
+
+In a separate migration, rename the application entry-point convention from `start` to `start_app`. The existing `start` lifecycle remains implemented until then. Reserve `start_app` as an application entry-point convention, with an explicit `expose func start_app() -> unit effects(...)` declaration. Browser, CLI and server hosts require it when loading a module as an application. Libraries and plain portable Wasm modules may omit it: an exposed `add` alone should compile. The host calls `start_app` explicitly once per application instance; it does not use an automatic Wasm start section.
+
+`on_frame(dt_ms: int32) -> unit` and `on_timer(callback_id: int32) -> unit` are optional ordinary exports. The lifecycle introduces no compiler keywords, and explicit effect declarations and checks still apply. The host validates export signatures and owns scheduling. It calls `on_frame` only if it supports frame events and the callback is exported, and delivers timer events to `on_timer` only for scheduled timers and when the callback is exported. Both callback arguments cross the Wasm boundary as scalar `i32` values, with no result, to align with Oxide.
+
+The Chromium extension can use `requestAnimationFrame` and browser timers internally; a future native Chromium integration could use native scheduling. Evaluate an adapter for [Oxide](https://github.com/niklabh/oxide), which uses the same `start_app`, `on_frame` and `on_timer` names and renders with GPUI rather than Skia. Keep scheduling and graphics integration in host adapters so the language and compiler stay host-independent.
+
+Acceptance checks:
+
+- Compile and call an `add`-only portable module. Verify that application hosts reject a missing or malformed `start_app`, and that generated modules have no Wasm start section.
+- Verify one explicit startup call per instance, signature rejection for malformed callbacks, and successful startup without callbacks. Check that frames are dispatched only on supported hosts and timers only for scheduled events.
+- Smoke-test the Oxide adapter with the scalar callback ABI and a GPUI rendering call through the adapter.
+
 ## Language roadmap
 
 Build the language in small, independently testable PRs. The goal is to compile an entire `index.wasm` that sets a colored background, creates a button and requests a native browser alert when the user clicks it. Test the module against a mock host before integrating the demo with a browser.
