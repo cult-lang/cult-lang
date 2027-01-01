@@ -324,7 +324,7 @@ true
 | `cult help` | Show commands, options, defaults and examples. |
 | `cult version` | Print the version embedded at build time, for example `v0.1.0`. |
 | `cult --version` | Print the same version in the legacy format, for example `cult 0.1.0`. |
-| `cult check <file>` | Check the source without writing any files. |
+| `cult check <file>` | Check the source without emitting a Wasm file. |
 | `cult build <file> [-o path]` | Check and emit a binary. The default path replaces the source extension with `.wasm`. |
 | `cult run <file> [--host wasmi]` | Run in memory with the Wasmi companion. |
 | `cult bundle <file> [--host wasmi] [-o dir]` | Write `app.wasm` and a copy of `cult-host-wasmi`. |
