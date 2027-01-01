@@ -2,7 +2,6 @@ mod analysis;
 mod codegen;
 mod diagnostic;
 mod eval;
-mod fix;
 mod host;
 mod launcher;
 mod lexer;
@@ -29,7 +28,6 @@ enum Command {
     Check,
     Run,
     Bundle(PathBuf),
-    Fix,
     Build(PathBuf),
 }
 
@@ -37,14 +35,13 @@ fn arguments(args: &[OsString]) -> Result<(&Path, Command), &'static str> {
     let [command, file, options @ ..] = args else {
         return Err(match args.first().and_then(|arg| arg.to_str()) {
             None => "expected a command",
-            Some("check" | "fix" | "run" | "build" | "bundle") => "expected a source file",
+            Some("check" | "run" | "build" | "bundle") => "expected a source file",
             _ => "unknown command",
         });
     };
     let input = Path::new(file);
     let command = match (command.to_str().unwrap_or_default(), options) {
         ("check", []) => Command::Check,
-        ("fix", []) => Command::Fix,
         ("build", []) => Command::Build(input.with_extension("wasm")),
         ("build", [flag, output]) if flag == "-o" => Command::Build(output.into()),
         (action @ ("run" | "bundle"), mut rest) => {
@@ -89,7 +86,6 @@ Cult compiles a single source file to WebAssembly.
 Usage: cult <command> [arguments]
 
   check <file>                          Check without writing files.
-  fix <file>                            Remove unused declarations in place.
   build <file> [-o path]                Write a WebAssembly module.
   run <file> [--host wasmi]             Compile and run the program.
   bundle <file> [--host wasmi] [-o dir] Package app.wasm with cult-host-wasmi.
@@ -128,7 +124,6 @@ fn main() -> ExitCode {
             eprintln!(
                 "cult: {e}
 usage: cult check <file>
-       cult fix <file>
        cult build <file> [-o path]
        cult run <file> [--host wasmi]
        cult bundle <file> [--host wasmi] [-o dir]
@@ -160,7 +155,7 @@ fn run(input: &Path, command: Command) -> io::Result<ExitCode> {
     let source = fs::read_to_string(input).map_err(|e| path_error(input, e))?;
     match check(&source) {
         Ok(program) => match command {
-            Command::Check | Command::Fix => {}
+            Command::Check => {}
             Command::Run => launcher::run(&codegen::emit(&program))?,
             Command::Bundle(dir) => {
                 launcher::bundle(&dir, &codegen::emit(&program))
@@ -174,18 +169,6 @@ fn run(input: &Path, command: Command) -> io::Result<ExitCode> {
             }
         },
         Err(errors) => {
-            if matches!(command, Command::Fix)
-                && let Some(fixed) = fix::remove_unused(&source, &errors)
-            {
-                if check(&fixed).is_err() {
-                    return Err(io::Error::other(
-                        "fixed source failed to check; no changes made",
-                    ));
-                }
-                replace(&input.canonicalize()?, fixed.as_bytes())
-                    .map_err(|e| path_error(input, e))?;
-                return Ok(ExitCode::SUCCESS);
-            }
             for error in errors {
                 eprintln!("{}", error.render(input, &source));
             }
@@ -240,7 +223,6 @@ mod tests {
             matches!(route(&["bundle", "dir/a.b.cult", "--host", "wasmi"]),
             Command::Bundle(path) if path == Path::new("dir/a.b.bundle"))
         );
-        assert!(matches!(route(&["fix", "dir/a.b.cult"]), Command::Fix));
         assert!(matches!(route(&["build", "dir/a.b.cult"]),
             Command::Build(path) if path == Path::new("dir/a.b.wasm")));
         assert!(
@@ -256,7 +238,7 @@ mod tests {
             &["check"],
             &["run", "a.cult", "extra"],
             &["check", "a.cult", "-o", "out"],
-            &["fix", "a.cult", "extra"],
+            &["fix", "a.cult"],
             &["build", "a.cult", "-o"],
             &["build", "a.cult", "-x", "out"],
         ] {
