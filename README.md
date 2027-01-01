@@ -328,7 +328,6 @@ true
 | `cult build <file> [-o path]` | Check and emit a binary. The default path replaces the source extension with `.wasm`. |
 | `cult run <file> [--host wasmi]` | Run in memory with the Wasmi companion. |
 | `cult bundle <file> [--host wasmi] [-o dir]` | Write `app.wasm` and a copy of `cult-host-wasmi`. |
-| `cult fix <file>` | Remove eligible unused declarations in place and recheck before saving. |
 
 Release builds select the pushed tag on the checked-out commit. Other builds
 use `git describe` with the nearest reachable stable `vMAJOR.MINOR.PATCH`
@@ -342,7 +341,7 @@ Success exits with `0`, compiler, host or file errors with `1`, and incorrect co
 syntax with `2`. A failed build leaves any previous output intact. The CLI writes
 to a temporary file beside the destination and renames it on success.
 
-## Diagnostics and fixes
+## Diagnostics
 
 For `expose func start() -> unit effects() {}` followed by an unused declaration, the compiler reports:
 
@@ -352,7 +351,7 @@ error[E0001]: unused constant `limit`
   |
 2 |     const limit: int32 = int32(10);
   |           ^^^^^
-  = help: use the value or remove the declaration with `cult fix`
+  = help: use the value or remove the declaration
 ```
 
 Locations are one-based, with columns counted in Unicode characters. Source
@@ -422,17 +421,14 @@ spans are half-open UTF-8 byte ranges. The stable diagnostic codes are:
 | E0061 | Required signature or effects differ from the contract |
 | E0062 | Unused requirement |
 
-`cult fix` removes unused requirements, pure value functions and constants with pure initializers (E0062, E0021 and E0001),
-including chains of unused locals. It preserves every export and its dependencies,
-including referenced functions, arguments and both branches of an `if`.
-An unused unit or effectful helper blocks edits. So does an unused initializer
-that might call an effectful function, even in an unselected branch. Locals and parameters
-must contribute to the function result or a statement even in unused functions. A parameter
-read only by a dead local is unused and blocks all edits. Update the body
-or change the signature and calls manually. Each closure's own captures,
-parameters and locals are checked even when the closure is unused. An
-unused capture blocks edits; `cult fix` never rewrites a capture list.
-[Other errors also block edits](SPEC.md#compiler-limits-and-diagnostics).
+Cult reports unused declarations without editing the source. Use the value or
+remove the declaration manually. Review possible side effects before removing
+an initializer, including calls in either branch of an `if`.
+
+Locals and parameters must contribute to a result or statement even in unused
+functions. A parameter read only by a dead local is unused. Use it in the body
+or update the signature and all calls. Each closure's captures, parameters
+and locals are checked even when the closure is unused.
 
 ## Compiler and host
 
@@ -446,7 +442,6 @@ unused capture blocks edits; `cult fix` never rewrites a capture list.
 | [analysis](src/analysis.rs) | Resolve names, check types, effects and usage, and produce typed stack operations. |
 | [eval](src/eval.rs) | Evaluate global initializers with bounded work and call depth. |
 | [codegen](src/codegen.rs) | Encode the Wasm binary sections and instructions directly in Rust. |
-| [fix](src/fix.rs) | Apply safe declaration deletions using their original spans. |
 | [main](src/main.rs) | Parse CLI arguments, run the stages and handle file I/O. |
 | [launcher](src/launcher.rs) | Run or bundle compiled Wasm with the sibling executable. |
 | [wasmi_adapter](src/wasmi_adapter.rs) | Validate, link and run a module in the companion or an embedding host. |
@@ -476,11 +471,11 @@ cargo build --locked --offline
 
 Run `cargo test --bin cult` for Rust-only unit tests alongside each module:
 source positions and diagnostic codes, tokens and syntax, name resolution and
-usage, checked operations, exact Wasm bytes and LEB128 boundaries, safe edits,
+usage, checked operations, exact Wasm bytes and LEB128 boundaries,
 CLI routing and truncated inputs.
 
 Run `cargo test --test cli` for [end-to-end tests](tests/cli.rs) of diagnostics,
-file preservation, fixes, deterministic output and module size. The
+file preservation, deterministic output and module size. The
 [ABI tests](tests/hosts/abi.rs) inspect sections, imports and exports in binary
 order, instantiate modules silently in Wasmi, exercise typed callbacks and
 compare repeated calls to `start` with the standalone host's output.

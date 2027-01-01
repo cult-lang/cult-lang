@@ -52,13 +52,13 @@ pub struct Program {
 // Declaration IDs are independent of the per-body Wasm slots.
 #[derive(Clone)]
 enum Binding {
-    Global(usize, Span),
-    Local(u32, Type, Option<Span>),
+    Global(usize),
+    Local(u32, Type, bool),
     Parameter(u32, Type),
     Capture(u32, Type),
     Closure,
-    Function(u32, Span),
-    Required(u32, Span),
+    Function(u32),
+    Required(u32),
     Start,
 }
 
@@ -176,7 +176,7 @@ pub fn analyze(items: &[Item]) -> Result<Program, Vec<Diagnostic>> {
                 let decl = &analyzer.declarations[id];
                 let index = match decl.binding {
                     Binding::Start => 0,
-                    Binding::Function(i, _) => 1 + i,
+                    Binding::Function(i) => 1 + i,
                     _ => unreachable!("only functions can be exposed"),
                 };
                 (decl.name.text.to_owned(), index)
@@ -238,19 +238,17 @@ fn unused(
         }
         let name = decl.name.text.into();
         let error = match decl.binding {
-            Binding::Global(_, declaration) => Error::Unused { name, declaration },
-            Binding::Required(_, declaration) => Error::UnusedRequirement { name, declaration },
-            Binding::Local(_, _, Some(declaration)) => Error::UnusedLocal { name, declaration },
-            Binding::Local(_, _, None) => Error::UnusedEffectfulLocal(name),
-            Binding::Function(i, _) if functions[i as usize].signature.result.is_none() => {
+            Binding::Global(_) => Error::Unused(name),
+            Binding::Required(_) => Error::UnusedRequirement(name),
+            Binding::Local(_, _, false) => Error::UnusedLocal(name),
+            Binding::Local(_, _, true) => Error::UnusedEffectfulLocal(name),
+            Binding::Function(i) if functions[i as usize].signature.result.is_none() => {
                 Error::UnusedUnitFunction(name)
             }
-            Binding::Function(i, _)
-                if functions[i as usize].signature.effects != Effects::EMPTY =>
-            {
+            Binding::Function(i) if functions[i as usize].signature.effects != Effects::EMPTY => {
                 Error::UnusedEffectfulFunction(name)
             }
-            Binding::Function(_, declaration) => Error::UnusedFunction { name, declaration },
+            Binding::Function(_) => Error::UnusedFunction(name),
             Binding::Parameter(..) => Error::UnusedParameter(name),
             Binding::Capture(..) => Error::UnusedCapture(name),
             Binding::Closure => continue,
@@ -302,7 +300,6 @@ impl<'a> Analyzer<'a> {
                 effects,
                 module,
                 field,
-                span,
             } => {
                 let mut names = std::collections::HashSet::new();
                 for param in params {
@@ -345,11 +342,11 @@ impl<'a> Analyzer<'a> {
                         self.imports.push(function);
                         self.imports.len() - 1
                     });
-                let id = self.declare(*name, Binding::Required(index as u32, *span))?;
+                let id = self.declare(*name, Binding::Required(index as u32))?;
                 self.bind(id, vec![]);
             }
             Item::Const(c) => {
-                let id = self.declare(c.name, Binding::Global(self.globals.len(), c.span))?;
+                let id = self.declare(c.name, Binding::Global(self.globals.len()))?;
                 let mut body = Body::default();
                 let deps = self.initializer(c, &mut body)?;
                 let value = crate::eval::evaluate(
@@ -371,7 +368,6 @@ impl<'a> Analyzer<'a> {
                 params,
                 effects,
                 body,
-                span,
             } => {
                 let binding = if name.text == "start" {
                     if self.start.is_some() {
@@ -382,7 +378,7 @@ impl<'a> Analyzer<'a> {
                     }
                     Binding::Start
                 } else {
-                    Binding::Function(self.functions.len() as u32, *span)
+                    Binding::Function(self.functions.len() as u32)
                 };
                 let is_start = matches!(binding, Binding::Start);
                 let id = self.declare(*name, binding)?;
@@ -529,14 +525,12 @@ impl<'a> Analyzer<'a> {
 
     fn local(&mut self, c: &Constant<'a>, body: &mut Body) -> Result<(), Diagnostic> {
         let slot = body.slot(&c.ty, c.name.span)?;
-        let id = self.declare(c.name, Binding::Local(slot, c.ty.clone(), None))?;
+        let id = self.declare(c.name, Binding::Local(slot, c.ty.clone(), false))?;
         // Count across nested initializers and both arms, but not lifted bodies.
         let before = body.effectful_calls;
         let deps = self.initializer(c, body)?;
-        if before == body.effectful_calls
-            && let Binding::Local(_, _, removable) = &mut self.declarations[id].binding
-        {
-            *removable = Some(c.span);
+        if let Binding::Local(_, _, effectful) = &mut self.declarations[id].binding {
+            *effectful = before != body.effectful_calls;
         }
         body.store(slot, &c.ty);
         self.bind(id, deps);
@@ -716,11 +710,11 @@ impl<'a> Analyzer<'a> {
             return Ok(result);
         }
         let (sig, target) = match self.lookup(name, deps)? {
-            Some(Binding::Function(i, _)) => (
+            Some(Binding::Function(i)) => (
                 self.functions[i as usize].signature.clone(),
                 FunctionId::Defined(i),
             ),
-            Some(Binding::Required(i, _)) => (
+            Some(Binding::Required(i)) => (
                 self.imports[i as usize].signature.clone(),
                 FunctionId::Import(i),
             ),
@@ -731,7 +725,7 @@ impl<'a> Analyzer<'a> {
             ) => {
                 return Err(error(Error::DirectRelicCall));
             }
-            Some(Binding::Global(i, _)) if matches!(self.globals[i].0, Type::Func(_)) => {
+            Some(Binding::Global(i)) if matches!(self.globals[i].0, Type::Func(_)) => {
                 return Err(error(Error::DirectRelicCall));
             }
             Some(Binding::Parameter(..) | Binding::Capture(..)) => {
@@ -812,7 +806,7 @@ impl<'a> Analyzer<'a> {
                         body.ops.extend((i..i + ty.width()).map(Op::Read));
                         ty
                     }
-                    Some(Binding::Global(i, _)) => {
+                    Some(Binding::Global(i)) => {
                         let (ty, values) = &self.globals[i];
                         body.ops.extend(values.iter().map(|&v| match v {
                             Value::Scalar(v) => Op::Literal(v),
@@ -820,12 +814,12 @@ impl<'a> Analyzer<'a> {
                         }));
                         ty.clone()
                     }
-                    Some(Binding::Function(i, _)) => {
+                    Some(Binding::Function(i)) => {
                         let sig = &self.functions[i as usize].signature;
                         body.ops.push(Op::FunctionRef(FunctionId::Defined(i)));
                         Type::Func(sig.clone())
                     }
-                    Some(Binding::Required(i, _)) => {
+                    Some(Binding::Required(i)) => {
                         body.ops.push(Op::FunctionRef(FunctionId::Import(i)));
                         Type::Func(self.imports[i as usize].signature.clone())
                     }
@@ -1146,7 +1140,7 @@ mod tests {
             "{prefix}func dead()->unit effects(console){{show(int32(2));}}"
         ))
         .unwrap_err();
-        assert!(matches!(&errors[0].error, Error::UnusedRequirement {name,..} if name == "show"));
+        assert!(matches!(&errors[0].error, Error::UnusedRequirement(name) if name == "show"));
         let p = check(&format!(
             "{prefix}expose func live()->unit effects(console){{show(int32(2));}}"
         ))
@@ -1925,12 +1919,7 @@ mod tests {
         );
         assert_eq!(errors[2].error, Error::UnusedParameter("y".into()));
         for d in &errors[3..] {
-            let Error::UnusedLocal { name, declaration } = &d.error else {
-                panic!("{d:?}")
-            };
-            let text = &source[declaration.start..declaration.end];
-            assert!(text.starts_with(&format!("const {name}:")));
-            assert!(text.ends_with(';'));
+            assert!(matches!(d.error, Error::UnusedLocal(_)));
         }
     }
 
@@ -2009,8 +1998,8 @@ mod tests {
                       func g(x:bool,f:bool)->bool effects(){x==f} require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(g(true,false));}";
         let errors = check(source).unwrap_err();
         assert_eq!(errors.len(), 2);
-        assert!(matches!(errors[0].error, Error::Unused { .. }));
-        assert!(matches!(errors[1].error, Error::UnusedFunction { .. }));
+        assert!(matches!(errors[0].error, Error::Unused(_)));
+        assert!(matches!(errors[1].error, Error::UnusedFunction(_)));
 
         for (source, error) in [
             (
@@ -2108,8 +2097,8 @@ mod tests {
                       func live(x:bool,y:bool)->bool effects(){x} require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(live(true,false));}";
         let errors = check(source).unwrap_err();
         assert_eq!(errors.len(), 5);
-        assert!(matches!(errors[0].error, Error::UnusedFunction { .. }));
-        assert!(matches!(errors[1].error, Error::UnusedFunction { .. }));
+        assert!(matches!(errors[0].error, Error::UnusedFunction(_)));
+        assert!(matches!(errors[1].error, Error::UnusedFunction(_)));
         for (diagnostic, name) in errors[2..].iter().zip(["_", "_c", "y"]) {
             assert_eq!(diagnostic.error, Error::UnusedParameter(name.into()));
             assert_eq!(&source[diagnostic.span.start..diagnostic.span.end], name);
@@ -2247,8 +2236,8 @@ mod tests {
             .map(|d| &source[d.span.start..d.span.end])
             .collect::<Vec<_>>();
         assert_eq!(names, ["dead", "a", "_other"]);
-        assert!(matches!(errors[0].error, Error::UnusedFunction { .. }));
-        assert!(matches!(errors[1].error, Error::Unused { .. }));
+        assert!(matches!(errors[0].error, Error::UnusedFunction(_)));
+        assert!(matches!(errors[1].error, Error::Unused(_)));
     }
 
     #[test]
@@ -2340,19 +2329,12 @@ mod tests {
         let source = "const a:bool=false; const b:bool=a; const c:bool=b; require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(a);}";
         let errors = check(source).unwrap_err();
         assert_eq!(errors.len(), 2);
-        for (diagnostic, (expected, statement)) in errors
-            .iter()
-            .zip([("b", "const b:bool=a;"), ("c", "const c:bool=b;")])
-        {
-            let Error::Unused { name, declaration } = &diagnostic.error else {
-                panic!("unexpected diagnostic: {diagnostic:?}");
-            };
-            assert_eq!(name, expected);
+        for (diagnostic, expected) in errors.iter().zip(["b", "c"]) {
+            assert_eq!(diagnostic.error, Error::Unused(expected.into()));
             assert_eq!(
                 &source[diagnostic.span.start..diagnostic.span.end],
                 expected
             );
-            assert_eq!(&source[declaration.start..declaration.end], statement);
         }
     }
 
@@ -2527,5 +2509,193 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn dead_relics_do_not_count_as_requirement_uses() {
+        let dead =
+            "require func old(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;";
+        let live = "require func send(n:int32)->unit effects(console) from cult_console_v1.whisper_int32;\r\n\
+                    expose func start()->unit effects(console){send(int32(1));}";
+        let source =
+            format!("  {dead}\r\nconst gone:func(bool)->unit effects(console)=old;\r\n{live}");
+        let errors = check(&source).unwrap_err();
+        assert!(matches!(errors[0].error, Error::UnusedRequirement(_)));
+        assert_eq!(check(live).unwrap().imports.len(), 1);
+    }
+
+    #[test]
+    fn keeps_external_roots_and_their_private_dependencies() {
+        let live = "expose func start()->unit effects(){}
+const n:int32=int32(42);
+func helper()->int32 effects(){n}
+expose func answer()->int32 effects(){helper()}
+require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func on_click()->unit effects(console){whisper(n);}";
+        let src = format!("func dead()->bool effects(){{false}}\n{live}");
+        assert_eq!(check(&src).unwrap_err().len(), 1);
+        check(live).unwrap();
+    }
+
+    #[test]
+    fn unused_nested_initializers_report_declared_effects() {
+        for expr in [
+            "f()",
+            "invoke(f)",
+            "if true{false}else{f()}",
+            "{const x:bool=invoke(f);x}",
+            "{const x:bool=f();false}",
+        ] {
+            let src = format!(
+                "func f()->bool effects(console){{true}}
+                require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{
+                    const dead:bool=false; const gone:bool={expr}; whisper(f());
+                }}"
+            );
+            let errors = check(&src).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d.error == Error::UnusedEffectfulLocal("gone".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn storing_a_console_relic_is_effect_free() {
+        let src = "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; func f()->unit effects(console){whisper(true);}
+                   expose func start()->unit effects(console){const dead:func()->unit effects(console)=f;f();}";
+        assert_eq!(
+            check(src).unwrap_err()[0].error,
+            Error::UnusedLocal("dead".into())
+        );
+    }
+
+    #[test]
+    fn dead_closures_still_report_unused_captures() {
+        let src = "func old()->bool effects(){true}\r\nrequire func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){\r\n\
+                   \tconst x:bool=old();\r\n\
+                   \tconst gone:closure(bool)func()->bool effects()=closure(x:bool)func()->bool effects(){\r\n\
+                   \t\tconst dead:bool=true; x\r\n\t};\r\n\
+                   \tconst y:bool=false;\r\n\
+                   \twhisper(invoke(closure(y:bool)func()->bool effects(){const a:bool=true;y}));\r\n}";
+        let bad = src.replace("true; x", "x; true");
+        let errors = check(&bad).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.error == Error::UnusedCapture("x".into()))
+        );
+    }
+
+    #[test]
+    fn dead_references_do_not_retain_functions_or_hide_unused_parameters() {
+        let live = "func yes()->bool effects(){true}\nfunc no()->bool effects(){false}\n\
+                    const choice:func()->bool effects()=if true{yes}else{no};\n";
+        let dead = "func old()->bool effects(){false}\nfunc factory()->func()->bool effects() effects(){old}\n\
+                    const gone:func()->bool effects()=factory();\n";
+        let start = "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(invoke(choice));}";
+        let source = format!(
+            "{live}{dead}require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{const local:func()->bool effects()=gone;whisper(invoke(choice));}}"
+        );
+        let errors = check(&source).unwrap_err();
+        let names: Vec<_> = errors
+            .iter()
+            .map(|d| &source[d.span.start..d.span.end])
+            .collect();
+        assert_eq!(names, ["old", "factory", "gone", "local"]);
+
+        let source = format!(
+            "{live}func dead(f:func()->bool effects())->bool effects(){{const x:bool=invoke(f);true}}{start}"
+        );
+        let errors = check(&source).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|d| d.error == Error::UnusedParameter("f".into()))
+        );
+    }
+
+    #[test]
+    fn unused_diagnostics_include_nested_declarations_and_siblings() {
+        let source = concat!(
+            "func old()->bool effects(){const ignored:bool=false; true}\r\n",
+            "const outer:bool={const a:bool=true; const b:bool=a; b};\r\n",
+            "func live(p:bool)->bool effects(){\r\n",
+            "\tconst shared:bool=p;\r\n",
+            "\tconst dead:bool={const mid:bool={const inner:bool=shared; inner}; mid};\r\n",
+            "\tconst next:bool=dead;\r\n",
+            "\tif shared {const unused:bool=true; shared} else {false}\r\n",
+            "}\r\nrequire func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(live(true));}",
+        );
+        let errors = check(source).unwrap_err();
+        let names: Vec<_> = errors
+            .iter()
+            .map(|d| &source[d.span.start..d.span.end])
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "old", "ignored", "outer", "a", "b", "dead", "mid", "inner", "next", "unused"
+            ]
+        );
+    }
+
+    #[test]
+    fn parameter_read_only_in_a_dead_nested_chain_is_unused() {
+        for call in ["", "whisper(f(true));"] {
+            let source = format!(
+                "func f(p:bool)->bool effects(){{const dead:bool={{const x:bool=p; x}}; true}}require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{{call}}}"
+            );
+            let errors = check(&source).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d.error == Error::UnusedParameter("p".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn unused_parameters_are_reported_even_in_unused_functions() {
+        for call in ["", "whisper(f(true,false));"] {
+            let source = format!(
+                "const dead:bool=true; require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;
+                 func f(x:bool,_y:bool)->bool effects(){{x}} expose func start()->unit effects(console){{{call}}}"
+            );
+            let errors = check(&source).unwrap_err();
+            assert!(matches!(errors[0].error, Error::Unused(_)));
+            assert_eq!(
+                errors.last().unwrap().error,
+                Error::UnusedParameter("_y".into())
+            );
+        }
+    }
+
+    #[test]
+    fn argument_dependencies_follow_only_live_consumers() {
+        let live = "func id(x:bool)->bool effects(){x}\nfunc yes()->bool effects(){true}\nconst flag:bool=false;\n";
+        let dead = "func no()->bool effects(){false}\nfunc g(x:bool)->bool effects(){id(x==no())}\n\
+                    const extra:bool=true;\nconst unused:bool=g(id(extra));\n";
+        let output = "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(id(if flag {yes()} else {false}));}";
+        let source = format!("{live}{dead}{output}");
+        assert_eq!(check(&source).unwrap_err().len(), 4);
+    }
+
+    #[test]
+    fn reports_adjacent_unused_functions_and_constants() {
+        let live = "func live()->bool effects(){true}";
+        let source = format!(
+            "{live}require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; func dead()->bool effects(){{\r\n live()\r\n}}const x:bool=dead();expose func start()->unit effects(console){{whisper(live());}}"
+        );
+        let errors = check(&source).unwrap_err();
+        assert_eq!(errors.len(), 2);
+    }
+
+    #[test]
+    fn condition_and_both_arms_are_unused_with_their_only_consumer() {
+        let source = "const flag:bool=false;\nconst a:int64=int64(4);\nconst b:int64=int64(8);\n\
+                      const unused:int64=if flag { a } else { b };\nrequire func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){whisper(true);}";
+        let errors = check(source).unwrap_err();
+        assert_eq!(errors.len(), 4);
     }
 }

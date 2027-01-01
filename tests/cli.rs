@@ -31,9 +31,9 @@ fn help_lists_commands_and_usage_errors_stay_on_stderr() {
         .unwrap();
     assert!(out.status.success() && out.stderr.is_empty());
     let help = String::from_utf8(out.stdout).unwrap();
+    assert!(!help.contains("fix <file>"));
     for text in [
         "check <file>",
-        "fix <file>",
         "build <file>",
         "run <file>",
         "bundle <file>",
@@ -61,6 +61,86 @@ fn help_lists_commands_and_usage_errors_stay_on_stderr() {
         let err = case.cult(args, 2);
         assert!(err.starts_with("cult: ") && err.contains("usage:") && err.contains("cult help"));
     }
+}
+
+#[test]
+fn removed_fix_command_is_rejected_without_writing_source() {
+    let source = "const dead:bool=true;\r\nexpose func start()->unit effects(){}\r\n";
+    let case = Case::new(source);
+    for args in [
+        &["fix"][..],
+        &["fix", "main.cult"],
+        &["fix", "missing.cult"],
+    ] {
+        let usage = case.cult(args, 2);
+        assert!(usage.contains("usage: cult check") && !usage.contains("cult fix"));
+        assert_eq!(case.source(), source);
+        assert_eq!(fs::read_dir(&case.0).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn unused_declarations_keep_name_spans_and_manual_suggestions() {
+    let source = concat!(
+        "const old:bool=true;\n",
+        "func dead(arg:bool)->bool effects(){false}\n",
+        "require func send(n:bool)->unit effects(console) from cult_console_v1.whisper_bool;\n",
+        "expose func start()->unit effects(){}\n",
+    );
+    let case = Case::new(source);
+    let errors = case.cult(&["check", "main.cult"], 1);
+    assert_eq!(case.cult(&["build", "main.cult"], 1), errors);
+    assert_eq!(case.source(), source);
+    assert!(!errors.contains("cult fix"));
+    let mut diagnostics = errors.split("error[").skip(1);
+    for (code, kind, name, line, column, help) in [
+        (
+            "E0001",
+            "constant",
+            "old",
+            1,
+            7,
+            "use the value or remove the declaration",
+        ),
+        (
+            "E0021",
+            "function",
+            "dead",
+            2,
+            6,
+            "use the result or remove the declaration",
+        ),
+        (
+            "E0033",
+            "parameter",
+            "arg",
+            2,
+            11,
+            "use the parameter in the body or update the declaration and all calls manually",
+        ),
+        (
+            "E0062",
+            "requirement",
+            "send",
+            3,
+            14,
+            "use the host function or remove the requirement",
+        ),
+    ] {
+        let diagnostic = diagnostics.next().unwrap();
+        assert!(
+            diagnostic.starts_with(&format!(
+                "{code}]: unused {kind} `{name}`\n --> main.cult:{line}:{column}\n"
+            )),
+            "{diagnostic}"
+        );
+        let underline = " ".repeat(column - 1) + &"^".repeat(name.len());
+        assert!(
+            diagnostic.ends_with(&format!("  | {underline}\n  = help: {help}\n")),
+            "{diagnostic}"
+        );
+    }
+    assert!(diagnostics.next().is_none());
 }
 
 struct Case(PathBuf);
@@ -110,15 +190,13 @@ impl Drop for Case {
 }
 
 #[test]
-fn explicit_exports_run_independently_and_survive_fix() {
+fn explicit_exports_run_independently() {
     let source = concat!(
         include_str!("../examples/exports.cult"),
         "\nexpose func Choose(flag:bool,x:int64)->int64 effects(){if flag{x}else{-x}}
          expose func main(x:int32)->bool effects(){x==int32(42)}"
     );
-    let case = Case::new(&format!("const dead:bool=true;\n{source}"));
-    case.cult(&["fix", "main.cult"], 0);
-    assert_eq!(case.source(), source);
+    let case = Case::new(source);
     case.cult(&["check", "main.cult"], 0);
     case.cult(&["build", "main.cult"], 0);
     let exports = ["start", "next", "on_click", "Choose", "main"];
@@ -126,7 +204,7 @@ fn explicit_exports_run_independently_and_survive_fix() {
 }
 
 #[test]
-fn export_errors_are_actionable_and_block_edits() {
+fn export_errors_are_actionable_and_block_build() {
     for (src, code, help) in [
         (
             "func main()->unit effects(){}",
@@ -187,7 +265,7 @@ fn export_errors_are_actionable_and_block_edits() {
         ),
     ] {
         let case = Case::new(src);
-        for cmd in ["check", "build", "fix"] {
+        for cmd in ["check", "build"] {
             let text = case.cult(&[cmd, "main.cult"], 1);
             assert!(
                 text.starts_with(&format!("error[{code}]")) && text.contains(help),
@@ -225,7 +303,7 @@ fn console_relics_and_captured_unit_closures_only_run_when_invoked() {
 }
 
 #[test]
-fn effect_diagnostics_prevent_cli_edits() {
+fn effect_diagnostics_preserve_source() {
     for (src, code) in [
         ("expose func start()->unit{}", "E0051"),
         ("expose func start()->unit effects(net){}", "E0052"),
@@ -244,7 +322,7 @@ fn effect_diagnostics_prevent_cli_edits() {
         ),
     ] {
         let case = Case::new(src);
-        let text = case.cult(&["fix", "main.cult"], 1);
+        let text = case.cult(&["check", "main.cult"], 1);
         assert!(text.starts_with(&format!("error[{code}]")), "{text}");
         assert_eq!(case.source(), src);
     }
@@ -537,7 +615,7 @@ fn invalid_closures_preserve_source_and_existing_output() {
         let case = Case::new(&src);
         let output = case.0.join("main.wasm");
         fs::write(&output, "previous").unwrap();
-        for command in ["check", "build", "fix"] {
+        for command in ["check", "build"] {
             let text = case.cult(&[command, "main.cult"], 1);
             assert!(
                 text.contains(&format!("error[{code}]")) && text.contains(part),
@@ -613,7 +691,7 @@ fn global_indirect_calls_count_toward_both_evaluation_limits() {
             "const result:int32=invoke(f{depth});\nrequire func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){{whisper(result);}}"
         ));
         let case = Case::new(&source);
-        for cmd in ["check", "build", "fix"] {
+        for cmd in ["check", "build"] {
             let text = case.cult(&[cmd, "main.cult"], 1);
             assert!(text.starts_with("error[E0044]"), "{text}");
             assert_eq!(case.source(), source);
@@ -653,7 +731,7 @@ fn multibyte_table_slots_function_type_and_scratch_indices_are_deterministic() {
 }
 
 #[test]
-fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
+fn invalid_callable_uses_block_build_even_with_dead_declarations() {
     let prefix = "const unused:bool=true;
                   func b(x:bool)->bool effects(){x}
                   func n(x:int32)->int32 effects(){x}
@@ -722,7 +800,7 @@ fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
         let case = Case::new(&source);
         let path = case.0.join("main.wasm");
         fs::write(&path, b"old").unwrap();
-        for cmd in ["check", "build", "fix"] {
+        for cmd in ["check", "build"] {
             let text = case.cult(&[cmd, "main.cult"], 1);
             assert!(
                 text.starts_with(&format!("error[{code}]:")) && text.contains(message),
@@ -735,21 +813,13 @@ fn invalid_callable_uses_block_build_and_fix_even_with_dead_declarations() {
 }
 
 #[test]
-fn fix_follows_live_callable_results_arguments_and_branches() {
+fn execute_live_callable_results_arguments_and_branches() {
     let live = "func yes()->bool effects(){true}\nfunc no()->bool effects(){false}\n\
                 func choose(b:bool)->func()->bool effects() effects(){if b{yes}else{no}}\n\
                 require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; func show(f:func()->bool effects())->unit effects(console){whisper(invoke(f));}\n";
-    let dead = "func old()->bool effects(){false}\nconst gone:func()->bool effects()=old;\n";
     let case = Case::new(&format!(
-        "{live}{dead}expose func start()->unit effects(console){{const x:func()->bool effects()=gone;show(choose(true));}}"
+        "{live}expose func start()->unit effects(console){{show(choose(true));}}"
     ));
-    for _ in 0..2 {
-        case.cult(&["fix", "main.cult"], 0);
-        assert_eq!(
-            case.source(),
-            format!("{live}expose func start()->unit effects(console){{show(choose(true));}}")
-        );
-    }
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_bool"]), "true\n");
 }
@@ -809,7 +879,7 @@ fn legacy_output_has_an_exact_migration_diagnostic() {
         "  | \t^^^^^^^\n",
         "  = help: move this statement into `expose func start() -> unit effects(console) { ... }`\n"
     );
-    for cmd in ["check", "build", "fix"] {
+    for cmd in ["check", "build"] {
         assert_eq!(case.cult(&[cmd, "main.cult"], 1), expected);
         assert_eq!(case.source(), source);
         assert!(!case.0.join("main.wasm").exists());
@@ -905,7 +975,7 @@ fn entry_and_purity_errors_preserve_source_and_output() {
         } else {
             source.rfind(token).unwrap() + 1
         };
-        for cmd in ["check", "build", "fix"] {
+        for cmd in ["check", "build"] {
             let text = case.cult(&[cmd, "main.cult"], 1);
             assert!(text.starts_with(&format!("error[{code}]:")), "{text}");
             assert!(
@@ -919,7 +989,7 @@ fn entry_and_purity_errors_preserve_source_and_output() {
 }
 
 #[test]
-fn global_call_depth_is_checked_before_build_or_fix() {
+fn global_call_depth_is_checked_before_build() {
     let mut declarations = String::from("func f1()->bool effects(){true}\n");
     for i in 2..=65 {
         declarations.push_str(&format!("func f{i}()->bool effects(){{f{}()}}\n", i - 1));
@@ -928,7 +998,7 @@ fn global_call_depth_is_checked_before_build_or_fix() {
         "{declarations}const ok:bool=f65();\nrequire func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{whisper(ok);}}"
     );
     let case = Case::new(&source);
-    for cmd in ["check", "build", "fix"] {
+    for cmd in ["check", "build"] {
         assert_eq!(
             case.cult(&[cmd, "main.cult"], 1),
             concat!(
@@ -953,28 +1023,15 @@ fn global_call_depth_is_checked_before_build_or_fix() {
 }
 
 #[test]
-fn fix_keeps_unit_statements_and_live_arguments_byte_for_byte() {
+fn unit_statements_execute_in_order_with_shared_arguments() {
     let source = concat!(
         "const step:int32=int32(1);\r\n",
         "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; func show(x:int32)->unit effects(console){\r\n",
-        "\twhisper(x); const old:int32={const inner:int32=step;inner};\twhisper(x+step);\r\n",
+        "\twhisper(x); \twhisper(x+step);\r\n",
         "}\r\n",
-        "expose func start()->unit effects(console){show(step);const gone:bool=true;show(step+step);}\r\n",
+        "expose func start()->unit effects(console){show(step);show(step+step);}\r\n",
     );
     let case = Case::new(source);
-    for _ in 0..2 {
-        case.cult(&["fix", "main.cult"], 0);
-        assert_eq!(
-            case.source(),
-            concat!(
-                "const step:int32=int32(1);\r\n",
-                "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; func show(x:int32)->unit effects(console){\r\n",
-                "\twhisper(x); \twhisper(x+step);\r\n",
-                "}\r\n",
-                "expose func start()->unit effects(console){show(step);show(step+step);}\r\n",
-            )
-        );
-    }
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_int32"]), "1\n2\n2\n3\n");
 }
@@ -1335,7 +1392,7 @@ fn unused_prevents_build_and_preserves_existing_output() {
         "  |\n",
         "2 |     const limit: int32 = int32(10);\n",
         "  |           ^^^^^\n",
-        "  = help: use the value or remove the declaration with `cult fix`\n"
+        "  = help: use the value or remove the declaration\n"
     );
     assert_eq!(case.cult(&["check", "main.cult"], 1), expected);
     assert_eq!(case.cult(&["build", "main.cult"], 1), expected);
@@ -1368,11 +1425,11 @@ fn diagnostic_highlights_the_signed_literal() {
 }
 
 #[test]
-fn a_type_error_in_an_unselected_arm_blocks_fix_and_highlights_that_arm() {
+fn a_type_error_in_an_unselected_arm_highlights_that_arm() {
     let source = "const unused: int64 = if true { int64(0) } else {\r\n    int32(2) + int32(3)\r\n};\r\nexpose func start()->unit effects(console){}";
     let case = Case::new(source);
     assert_eq!(
-        case.cult(&["fix", "main.cult"], 1),
+        case.cult(&["check", "main.cult"], 1),
         concat!(
             "error[E0018]: `if` branch has type `int64` but `else` branch has type `int32`\n",
             " --> main.cult:2:5\n",
@@ -1402,7 +1459,7 @@ fn nested_initializers_respect_the_expression_depth_limit() {
 
     let source = nested(65);
     fs::write(case.0.join("main.cult"), &source).unwrap();
-    for command in ["check", "fix", "build"] {
+    for command in ["check", "build"] {
         assert_eq!(
             case.cult(&[command, "main.cult"], 1),
             concat!(
@@ -1420,7 +1477,7 @@ fn nested_initializers_respect_the_expression_depth_limit() {
 }
 
 #[test]
-fn invalid_programs_are_never_fixed_or_built() {
+fn invalid_programs_preserve_source_and_block_build() {
     let nested = format!("whisper({}true{});", "(".repeat(65), ")".repeat(65));
     let blocks = format!("whisper({}true{});", "{".repeat(10_000), "}".repeat(10_000));
     let calls = format!(
@@ -1644,7 +1701,6 @@ fn invalid_programs_are_never_fixed_or_built() {
             &["build", "main.cult"][..],
             &["build", "main.cult", "-o", "kept.wasm"],
             &["check", "main.cult"],
-            &["fix", "main.cult"],
         ] {
             let text = case.cult(args, 1);
             assert!(text.starts_with(&format!("error[{code}]")), "{text}");
@@ -1660,7 +1716,7 @@ fn invalid_programs_are_never_fixed_or_built() {
 }
 
 #[test]
-fn parameters_used_only_by_dead_locals_prevent_even_overlapping_edits() {
+fn parameters_used_only_by_dead_locals_are_unused() {
     for call in ["", "whisper(f(true));"] {
         let source = format!(
             "const old:bool=true;\nfunc f(p:bool)->bool effects(){{const x:bool={{const y:bool=p; y}}; false}}\nrequire func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; expose func start()->unit effects(console){{{call}}}"
@@ -1669,13 +1725,12 @@ fn parameters_used_only_by_dead_locals_prevent_even_overlapping_edits() {
         let errors = case.cult(&["check", "main.cult"], 1);
         assert!(errors.contains("error[E0033]: unused parameter `p`"));
         assert_eq!(errors.matches("unused local constant").count(), 2);
-        assert_eq!(case.cult(&["fix", "main.cult"], 1), errors);
         assert_eq!(case.source(), source);
     }
 }
 
 #[test]
-fn fix_handles_dead_nested_calls_and_keeps_shared_local_and_global_dependencies() {
+fn dead_nested_calls_do_not_hide_shared_local_and_global_dependencies() {
     let source = concat!(
         "func id(x:int32)->int32 effects(){x}\n",
         "func dead(x:int32)->int32 effects(){const unused:int32=x; id(x)}\n",
@@ -1708,28 +1763,23 @@ fn fix_handles_dead_nested_calls_and_keeps_shared_local_and_global_dependencies(
     );
     assert_eq!(case.cult(&["build", "main.cult"], 1), errors);
     assert!(!case.0.join("main.wasm").exists());
-    for _ in 0..2 {
-        case.cult(&["fix", "main.cult"], 0);
-        assert_eq!(
-            case.source(),
-            concat!(
-                "func id(x:int32)->int32 effects(){x}\n",
-                "func pick(n:int32)->int32 effects(){\n",
-                "  const shared:int32=id(n);\n",
-                "  if false {const n:int32=shared; n} else {shared}\n",
-                "}\n",
-                "const value:int32=int32(7);\n",
-                "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(pick(value)+{id(value)});}",
-            )
-        );
-    }
+    drop(case);
+    let case = Case::new(concat!(
+        "func id(x:int32)->int32 effects(){x}\n",
+        "func pick(n:int32)->int32 effects(){\n",
+        "  const shared:int32=id(n);\n",
+        "  if false {const n:int32=shared; n} else {shared}\n",
+        "}\n",
+        "const value:int32=int32(7);\n",
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(pick(value)+{id(value)});}",
+    ));
     case.cult(&["check", "main.cult"], 0);
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_int32"]), "14\n");
 }
 
 #[test]
-fn unused_parameters_block_all_edits_even_in_dead_functions() {
+fn unused_parameters_are_errors_even_in_dead_functions() {
     for call in ["", "whisper(f(true, false));"] {
         let source = format!(
             "require func whisper(n:bool)->unit effects(console) from cult_console_v1.whisper_bool; const dead:bool=true;\nfunc f(x:bool,_y:bool)->bool effects(){{x}}\nexpose func start()->unit effects(console){{{call}}}"
@@ -1749,73 +1799,46 @@ fn unused_parameters_block_all_edits_even_in_dead_functions() {
             "  = help: use the parameter in the body or update the declaration and all calls manually\n",
         )), "{errors}");
         assert_eq!(case.cult(&["build", "main.cult"], 1), errors);
-        assert_eq!(case.cult(&["fix", "main.cult"], 1), errors);
         assert_eq!(case.source(), source);
         assert_eq!(fs::read(output).unwrap(), b"original");
     }
 }
 
 #[test]
-fn fix_preserves_live_argument_reads_and_nested_calls_in_both_branches() {
+fn argument_reads_and_nested_calls_in_both_branches() {
     let live = "func id(n:int32)->int32 effects(){n}\nfunc a()->int32 effects(){int32(3)}\n\
                 func b()->int32 effects(){int32(5)}\nfunc choose(flag:bool)->int32 effects(){id(if flag{a()}else{b()})}\n\
                 const flag:bool=false;\nconst fallback:int32=int32(9);\n";
-    let dead = "func old()->int32 effects(){int32(1)}\nfunc g(x:int32)->int32 effects(){id(old()+x)}\n\
-                const extra:int32=id(a());\nconst unused:int32=g(id(extra));\n";
     let output = "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(id(if true{choose(flag)}else{fallback}));}";
-    let case = Case::new(&format!("{live}{dead}{output}"));
-    for _ in 0..2 {
-        case.cult(&["fix", "main.cult"], 0);
-        assert_eq!(case.source(), format!("{live}{output}"));
-    }
+    let case = Case::new(&format!("{live}{output}"));
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_int32"]), "5\n");
 }
 
 #[test]
-fn fix_removes_only_dead_chains_and_is_idempotent() {
+fn crlf_source_builds_and_runs() {
     let case = Case::new(concat!(
         "const a:int32 = int32(3);\r\n",
-        "  const b:int32 = a +\r\n  int32(2147483647);\r\n",
-        "const c:int32 = b - int32(1);\r\n",
-        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(a);const d:int32 = int32(0);whisper(a + int32(1));}\r\n",
+        "require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(a);whisper(a + int32(1));}\r\n",
     ));
-    for _ in 0..2 {
-        case.cult(&["fix", "main.cult"], 0);
-        assert_eq!(
-            case.source(),
-            "const a:int32 = int32(3);\r\nrequire func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){whisper(a);whisper(a + int32(1));}\r\n"
-        );
-    }
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_int32"]), "3\n4\n");
 }
 
 #[test]
-fn fix_keeps_transitive_condition_and_branch_dependencies() {
+fn transitive_condition_and_branch_dependencies_are_live() {
     let live = "const n:int32=int32(1);\nconst choice:bool=n==int32(1);\n\
                 const left:int64=int64(3);\nconst right:int64=int64(4);\n\
                 const result:int64=if choice { left } else { right };\n";
-    let dead = "const other:int64=int64(5);\n\
-                const unused:int64=if choice {\nother\n} else { right };\n";
     let case = Case::new(&format!(
-        "{live}{dead}require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){{whisper(result);}}"
+        "{live}require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){{whisper(result);}}"
     ));
-    for _ in 0..2 {
-        case.cult(&["fix", "main.cult"], 0);
-        assert_eq!(
-            case.source(),
-            format!(
-                "{live}require func whisper(n:int64)->unit effects(console) from cult_console_v1.whisper_int64; expose func start()->unit effects(console){{whisper(result);}}"
-            )
-        );
-    }
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_int64"]), "3\n");
 }
 
 #[test]
-fn fix_removes_dead_calls_and_constants_together_and_keeps_shared_dependencies() {
+fn dead_calls_and_constants_are_reported_together() {
     let live = "func flag()->bool effects(){false}\r\nfunc a()->int32 effects(){int32(1)}\r\nfunc b()->int32 effects(){int32(2)}\r\n\
                 func choose()->int32 effects(){if flag() {a()} else {b()}}\r\nconst n:int32=choose();\r\n";
     let dead = "func leaf()->int32 effects(){int32(3)}\r\n  func unused()->int32 effects(){\r\n    leaf()+a()\r\n  }\r\n\
@@ -1837,29 +1860,17 @@ fn fix_removes_dead_calls_and_constants_together_and_keeps_shared_dependencies()
             "error[E0001]: unused constant `y`",
         ]
     );
-    for _ in 0..2 {
-        case.cult(&["fix", "main.cult"], 0);
-        assert_eq!(
-            case.source(),
-            format!(
-                "{live}require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){{whisper(n);}}"
-            )
-        );
-    }
+    drop(case);
+    let case = Case::new(&format!(
+        "{live}require func whisper(n:int32)->unit effects(console) from cult_console_v1.whisper_int32; expose func start()->unit effects(console){{whisper(n);}}"
+    ));
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(case.execute(&["whisper_int32"]), "2\n");
 }
 
 #[test]
-fn fix_can_leave_an_empty_start() {
-    let case = Case::new(
-        "const a:bool=true;\nconst b:bool=a;\nexpose func start()->unit effects(console){}",
-    );
-    case.cult(&["fix", "main.cult"], 0);
-    assert_eq!(
-        case.source(),
-        "expose func start()->unit effects(console){}"
-    );
+fn empty_start_builds_a_minimal_module() {
+    let case = Case::new("expose func start()->unit effects(console){}");
     case.cult(&["build", "main.cult"], 0);
     assert_eq!(fs::metadata(case.0.join("main.wasm")).unwrap().len(), 35);
     assert_eq!(case.execute(&[]), "");

@@ -4,14 +4,8 @@ use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
-    Unused {
-        name: String,
-        declaration: Span,
-    },
-    UnusedLocal {
-        name: String,
-        declaration: Span,
-    },
+    Unused(String),
+    UnusedLocal(String),
     InvalidToken(char),
     ExpectedSymbol(char),
     ExpectedSeparator,
@@ -62,10 +56,7 @@ pub enum Error {
     },
     MissingElse,
     ExpectedBoolLiteral,
-    UnusedFunction {
-        name: String,
-        declaration: Span,
-    },
+    UnusedFunction(String),
     MissingReturnType,
     ReturnMismatch {
         expected: Type,
@@ -90,10 +81,7 @@ pub enum Error {
         expected: Type,
         found: Type,
     },
-    UnusedRequirement {
-        name: String,
-        declaration: Span,
-    },
+    UnusedRequirement(String),
     MissingTarget,
     InvalidTarget(Type),
     RelicOperand,
@@ -140,15 +128,15 @@ pub struct Diagnostic {
 impl Diagnostic {
     pub fn render(&self, path: &Path, source: &str) -> String {
         let (code, message, help) = match &self.error {
-            Error::Unused { name, .. } => (
+            Error::Unused(name) => (
                 "E0001",
                 format!("unused constant `{name}`"),
-                "use the value or remove the declaration with `cult fix`",
+                "use the value or remove the declaration",
             ),
-            Error::UnusedLocal { name, .. } => (
+            Error::UnusedLocal(name) => (
                 "E0001",
                 format!("unused local constant `{name}`"),
-                "use the value in a result or statement, or remove the declaration with `cult fix`",
+                "use the value in a result or statement, or remove the declaration",
             ),
             Error::InvalidToken(c) => (
                 "E0002",
@@ -350,10 +338,10 @@ impl Diagnostic {
                 "expected a boolean literal".into(),
                 "write `true` or `false`; `bool` is a declaration type",
             ),
-            Error::UnusedFunction { name, .. } => (
+            Error::UnusedFunction(name) => (
                 "E0021",
                 format!("unused function `{name}`"),
-                "use the result or remove the declaration with `cult fix`",
+                "use the result or remove the declaration",
             ),
             Error::MissingReturnType => (
                 "E0022",
@@ -445,10 +433,10 @@ impl Diagnostic {
                 format!("host signature mismatch: expected `{expected}`, found `{found}`"),
                 "match the host parameter types, result and effects exactly",
             ),
-            Error::UnusedRequirement { name, .. } => (
+            Error::UnusedRequirement(name) => (
                 "E0062",
                 format!("unused requirement `{name}`"),
-                "use the host function or remove the requirement with `cult fix`",
+                "use the host function or remove the requirement",
             ),
             Error::MissingTarget => (
                 "E0045",
@@ -662,7 +650,7 @@ mod tests {
                 "  |\n",
                 "2 | \tconst old:bool=true;\n",
                 "  | \t      ^^^\n",
-                "  = help: use the value in a result or statement, or remove the declaration with `cult fix`"
+                "  = help: use the value in a result or statement, or remove the declaration"
             )
         );
     }
@@ -683,13 +671,7 @@ mod tests {
         use Error::*;
         let span = Span { start: 0, end: 1 };
         for (error, code) in [
-            (
-                Unused {
-                    name: "x".into(),
-                    declaration: span,
-                },
-                "E0001",
-            ),
+            (Unused("x".into()), "E0001"),
             (InvalidToken('*'), "E0002"),
             (ExpectedSymbol(';'), "E0003"),
             (ExpectedSeparator, "E0003"),
@@ -735,13 +717,7 @@ mod tests {
             ),
             (MissingElse, "E0019"),
             (ExpectedBoolLiteral, "E0020"),
-            (
-                UnusedFunction {
-                    name: "x".into(),
-                    declaration: span,
-                },
-                "E0021",
-            ),
+            (UnusedFunction("x".into()), "E0021"),
             (MissingReturnType, "E0022"),
             (
                 ReturnMismatch {
@@ -773,13 +749,7 @@ mod tests {
                 },
                 "E0061",
             ),
-            (
-                UnusedRequirement {
-                    name: "x".into(),
-                    declaration: Span { start: 0, end: 1 },
-                },
-                "E0062",
-            ),
+            (UnusedRequirement("x".into()), "E0062"),
             (MissingTarget, "E0045"),
             (InvalidTarget(Type::Int32), "E0045"),
             (RelicOperand, "E0046"),
@@ -846,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn unused_function_highlights_only_the_name_and_suggests_fix() {
+    fn unused_function_highlights_only_the_name_and_suggests_using_the_result() {
         let source =
             "func old() -> bool effects() { false }\nexpose func start()->unit effects(console){}";
         let errors = crate::check(source).unwrap_err();
@@ -858,7 +828,7 @@ mod tests {
                 "  |\n",
                 "1 | func old() -> bool effects() { false }\n",
                 "  |      ^^^\n",
-                "  = help: use the result or remove the declaration with `cult fix`"
+                "  = help: use the result or remove the declaration"
             )
         );
     }

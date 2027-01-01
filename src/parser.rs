@@ -20,7 +20,6 @@ pub struct Constant<'a> {
     pub name: Name<'a>,
     pub ty: Type,
     pub value: Expr<'a>,
-    pub span: Span,
 }
 
 #[derive(Debug)]
@@ -48,7 +47,6 @@ pub enum Item<'a> {
         effects: Effects,
         module: Name<'a>,
         field: Name<'a>,
-        span: Span,
     },
     Function {
         exposed: bool,
@@ -56,7 +54,6 @@ pub enum Item<'a> {
         params: Vec<Parameter<'a>>,
         effects: Effects,
         body: FunctionBody<'a>,
-        span: Span,
     },
 }
 
@@ -359,7 +356,6 @@ impl<'a> Parser<'_, 'a> {
             // `func` remains a valid name in existing constant declarations.
             Kind::Require | Kind::Expose | Kind::Name("func") => {
                 let first = self.advance();
-                let start = first.span.start;
                 let exposed = first.kind == Kind::Expose;
                 let required = first.kind == Kind::Require;
                 if exposed || required {
@@ -395,7 +391,7 @@ impl<'a> Parser<'_, 'a> {
                     let module = self.name()?;
                     self.expect('.')?;
                     let field = self.name()?;
-                    let end = self.expect(';')?.end;
+                    self.expect(';')?;
                     return Ok(Item::Require {
                         name,
                         params,
@@ -403,7 +399,6 @@ impl<'a> Parser<'_, 'a> {
                         effects,
                         module,
                         field,
-                        span: Span { start, end },
                     });
                 }
                 let unit = self.peek().kind == Kind::Unit;
@@ -413,14 +408,13 @@ impl<'a> Parser<'_, 'a> {
                         error: Error::StartSignature,
                     });
                 }
-                let (effects, body, end) = self.function_body(0)?;
+                let (effects, body, _) = self.function_body(0)?;
                 Ok(Item::Function {
                     exposed,
                     name,
                     params,
                     effects,
                     body,
-                    span: Span { start, end },
                 })
             }
             Kind::Invoke => Err(self.error(Error::TopLevelStatement)),
@@ -471,7 +465,7 @@ impl<'a> Parser<'_, 'a> {
     }
 
     fn constant(&mut self, depth: usize) -> Result<Constant<'a>, Diagnostic> {
-        let start = self.advance().span.start;
+        self.advance();
         let name = self.binding_name()?;
         if self.peek().kind != Kind::Symbol(':') {
             return Err(self.error(Error::MissingAnnotation));
@@ -480,13 +474,8 @@ impl<'a> Parser<'_, 'a> {
         let ty = self.ty(0)?;
         self.expect('=')?;
         let value = self.expression(depth)?;
-        let end = self.expect(';')?.end;
-        Ok(Constant {
-            name,
-            ty,
-            value,
-            span: Span { start, end },
-        })
+        self.expect(';')?;
+        Ok(Constant { name, ty, value })
     }
 
     fn block(&mut self, depth: usize) -> Result<Block<'a>, Diagnostic> {
@@ -680,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn requirement_keeps_source_signature_path_and_deletion_span() {
+    fn requirement_keeps_source_signature_path() {
         let source =
             "  require func whisper(a:bool,b:int64)->int32 effects() from device_v2 . read; ";
         let ast = parse(&lex(source).unwrap()).unwrap();
@@ -692,7 +681,6 @@ mod tests {
                 effects,
                 module,
                 field,
-                span,
             },
         ] = ast.as_slice()
         else {
@@ -706,7 +694,6 @@ mod tests {
         assert_eq!(params[1].ty, Type::Int64);
         assert_eq!(*result, Some(Type::Int32));
         assert_eq!(*effects, Effects::EMPTY);
-        assert_eq!(&source[span.start..span.end], source.trim());
     }
 
     #[test]
@@ -1029,7 +1016,6 @@ mod tests {
             Item::Function {
                 name,
                 body: FunctionBody::Unit(statements),
-                span,
                 exposed: true,
                 ..
             },
@@ -1038,7 +1024,6 @@ mod tests {
             panic!()
         };
         assert_eq!(name.text, "start");
-        assert_eq!(&source[span.start..span.end], source);
         let [
             Statement::Call(print, args),
             Statement::Const(n),
@@ -1050,7 +1035,7 @@ mod tests {
         };
         assert_eq!(&source[print.span.start..print.span.end], "print");
         assert_eq!(&source[args[0].span.start..args[0].span.end], "true");
-        assert_eq!(&source[n.span.start..n.span.end], "const n:int32=int32(2);");
+        assert_eq!(&source[n.name.span.start..n.name.span.end], "n");
         assert_eq!(&source[values[0].span.start..values[0].span.end], "n");
         assert_eq!(finish.text, "finish");
         assert!(empty.is_empty());
@@ -1140,7 +1125,6 @@ mod tests {
         let [x] = body.locals.as_slice() else {
             panic!()
         };
-        assert_eq!(text(x.span), "const x:bool={ true };");
         assert_eq!(text(x.name.span), "x");
         assert_eq!(text(x.value.span), "{ true }");
         let ExprKind::Block(inner) = &x.value.kind else {
@@ -1151,7 +1135,7 @@ mod tests {
             panic!()
         };
         assert_eq!(text(yes.span), "{const y:bool=x; y}");
-        assert_eq!(text(yes.locals[0].span), "const y:bool=x;");
+        assert_eq!(text(yes.locals[0].name.span), "y");
         assert_eq!(text(yes.result.span), "y");
         assert_eq!(text(no.span), "{false}");
         assert_eq!(
@@ -1208,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn function_and_call_spans_include_delimiters_but_names_do_not() {
+    fn call_spans_include_delimiters_but_names_do_not() {
         let source = "func ready() -> bool effects() { true }\nexpose func start()->unit effects(console){whisper(ready ( ));}";
         let ast = parse(&lex(source).unwrap()).unwrap();
         let [
@@ -1216,7 +1200,6 @@ mod tests {
                 params,
                 name,
                 body: FunctionBody::Value(Type::Bool, body),
-                span,
                 effects: Effects::EMPTY,
                 exposed: false,
             },
@@ -1225,10 +1208,6 @@ mod tests {
         else {
             panic!("{ast:?}");
         };
-        assert_eq!(
-            &source[span.start..span.end],
-            "func ready() -> bool effects() { true }"
-        );
         assert_eq!(&source[name.span.start..name.span.end], "ready");
         assert!(params.is_empty());
         assert_eq!(

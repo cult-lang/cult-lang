@@ -443,8 +443,9 @@ The compiler tokenizes the file, parses it, then checks names and types.
 It stops at the first error in these stages. On success it reports all
 unused constants (E0001), functions (E0021), parameters (E0033), captures (E0050) and requirements (E0062) in
 declaration order. Source diagnostics go to standard error with a stable
-[error code](README.md#diagnostics-and-fixes),
-one-based line and character column, highlighted source and help.
+[error code](README.md#diagnostics),
+one-based line and character column, highlighted source and help. The compiler
+never edits the source file.
 
 - `cult check <file>` checks without writing files.
 - `cult build <file> [-o path]` checks before emitting Wasm. By default it
@@ -456,18 +457,6 @@ one-based line and character column, highlighted source and help.
   with those bytes in `app.wasm` and a copy of the native companion.
   Both commands accept only `wasmi` as an explicit host. Omitting the option
   has the same effect. Neither command searches `PATH` for the companion.
-- `cult fix <file>` handles unused requirements (E0062), unused constants with pure initializers (E0001)
-  and unused pure value functions (E0021). An unused initializer containing
-  a direct or indirect call with a nonempty effect set blocks all edits, even in an
-  unselected arm. Creating a closure does not execute its body.
-  The command removes unused chains in one pass, including local
-  constants. Deleting an enclosing declaration
-  also removes all declarations inside it. The compiler preserves shared
-  dependencies and reachable statements and rechecks before
-  saving in place. Unused unit or effectful helpers (also E0021), unused parameters, unused captures and
-  all other errors block edits.
-   It never rewrites signatures, capture lists or arguments. Running it
-  again leaves the file unchanged.
 
 See the [CLI guide](README.md#try-it) for usage examples and exit codes.
 
