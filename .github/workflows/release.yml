@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [master]
   push:
-    branches: [master]
+    branches: [master, "doov/candidate-*"]
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
 
 permissions:
