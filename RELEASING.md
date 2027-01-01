@@ -4,12 +4,25 @@
 The Wasmi-only CLI and dependency-free formula are for the next version.
 Leave the existing tag, archives and checksums intact.
 
-Keep `cult-lang/cult-lang` private. Pull requests targeting
-`master` and pushes to `master` run [native builds and Rust checks](.github/workflows/release.yml)
-on all five targets, plus Python tests once on Linux. These runs skip packaging,
-artifact uploads, Homebrew and publication. Other branch pushes skip the matrix.
+Keep `cult-lang/cult-lang` private. [CI](.github/workflows/ci.yml) runs on pull
+requests targeting `master` and pushes to `master` and `doov/candidate-*`.
+It runs Rust formatting, Clippy, Rust tests, Python release tests and a debug
+binary build on Linux x64.
 
-Pushing a new stable `vMAJOR.MINOR.PATCH` tag runs the same checks. The tag
+Doov requires GitHub Actions to be enabled and permission to push its
+`doov/candidate-*` branches so candidate pushes trigger CI. Both Doov
+`prerequisites` and `candidate` lists must retain only the existing Linux
+check. In the Cult repository's Doov configuration:
+
+```yaml
+prerequisites: &cult_checks
+  - {name: 'build (ubuntu-24.04, x86_64-unknown-linux-gnu)', app: 15368}
+candidate: *cult_checks
+```
+
+Only a newly pushed stable `vMAJOR.MINOR.PATCH` tag runs the
+[release workflow](.github/workflows/release.yml), including native checks and
+packaging on all five targets. The tag
 alone sets the release version. For example, `v0.1.1` releases `0.1.1` even
 when `Cargo.toml` and `Cargo.lock` still say `0.1.0`. The Cargo version is
 only a development fallback when no stable tag is reachable.
