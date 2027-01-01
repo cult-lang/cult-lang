@@ -1,8 +1,7 @@
 name: Cult Member card
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [master]
 
 permissions:
@@ -11,13 +10,13 @@ permissions:
 
 jobs:
   card:
-    if: github.event.pull_request.merged == true
+    if: ${{ !github.event.created && !github.event.deleted && !github.event.forced }}
     runs-on: ubuntu-latest
-    concurrency: member-card-${{ github.event.pull_request.number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/heads/master
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Post or update member card
         env:
