@@ -343,6 +343,8 @@ to a temporary file beside the destination and renames it on success.
 
 ## Diagnostics
 
+Apply diagnostic suggestions manually; Cult never rewrites your source.
+
 For `expose func start() -> unit effects() {}` followed by an unused declaration, the compiler reports:
 
 ```text
